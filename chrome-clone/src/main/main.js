@@ -1249,6 +1249,30 @@ function extensionIconDataUrl(ext, manifest) {
   }
 }
 
+// UI-facing extension metadata shared by the browser shell (toolbar actions and
+// the extensions dropdown) and chrome://extensions. Shell state normally omits
+// internal page data, so extensions must be included explicitly.
+function extensionShellList() {
+  return (store && store.data && Array.isArray(store.data.extensions) ? store.data.extensions : []).map((ext) => {
+    let manifest = null;
+    try { manifest = extensionCompat.readManifest(ext.path); } catch { /* ignore */ }
+    const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
+    const rawActionTitle = manifest && manifest.action && manifest.action.default_title ? manifest.action.default_title : '';
+    // Manifests often use __MSG_*__ placeholders; show the extension's real
+    // name instead of the raw placeholder in toolbar tooltips.
+    const actionTitle = rawActionTitle && !/^__MSG_/i.test(rawActionTitle) ? rawActionTitle : (ext.name || '');
+    const actionPopup = manifest && manifest.action && manifest.action.default_popup ? manifest.action.default_popup : '';
+    return {
+      ...ext,
+      optionsPage: optionsPage || '',
+      actionTitle,
+      actionPopup,
+      actionIcon: extensionIconDataUrl(ext, manifest),
+      hasAction: Boolean(manifest && manifest.action),
+    };
+  });
+}
+
 const syncExtensionRuntime = {
   loadExtension: async (dir, id, runtimeId) => {
     const ses = session.fromPartition(PERSIST_PARTITION);
@@ -3436,6 +3460,7 @@ class BrowserWindowController {
       settings: { ...store.settings },
       account: this.incognito ? null : (store.data.account ? { ...store.data.account } : null),
       sync: syncPublicState(),
+      extensions: extensionShellList(),
       window: {
         maximized: this.win.isMaximized(),
         fullScreen: this.win.isFullScreen(),
@@ -3540,21 +3565,7 @@ class BrowserWindowController {
       bookmarks: [...store.data.bookmarks],
       history: [...store.data.history],
       downloads: [...this.allDownloads()],
-      extensions: (store.data.extensions || []).map((ext) => {
-        let manifest = null;
-        try { manifest = extensionCompat.readManifest(ext.path); } catch { /* ignore */ }
-        const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
-        const actionTitle = manifest && manifest.action && manifest.action.default_title ? manifest.action.default_title : '';
-        const actionPopup = manifest && manifest.action && manifest.action.default_popup ? manifest.action.default_popup : '';
-        return {
-          ...ext,
-          optionsPage: optionsPage || '',
-          actionTitle,
-          actionPopup,
-          actionIcon: extensionIconDataUrl(ext, manifest),
-          hasAction: Boolean(manifest && manifest.action),
-        };
-      }),
+      extensions: extensionShellList(),
       shortcuts: [...store.data.shortcuts],
       favicons: store.faviconMap(),
       zoomLevels: { ...store.data.zoomLevels },

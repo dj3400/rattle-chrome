@@ -46,6 +46,7 @@
   const profileLabel = $('profileLabel');
   const omniAiModeBtn = $('omniAiModeBtn');
   const menuBtn = $('menuBtn');
+  const extensionsMenu = $('extensionsMenu');
   const menu = $('menu');
   const downloadsBubble = $('downloadsBubble');
   const bookmarksBar = $('bookmarksBar');
@@ -85,6 +86,7 @@
 
   let menuOpen = false;
   let menuStack = [];
+  let extensionsMenuOpen = false;
   let downloadsOpen = false;
   let tabSearchOpen = false;
   let tabSearchSelected = 0;
@@ -227,7 +229,7 @@
   // exactly like Chrome's overlays. Closing the last popup restores the live view.
 
   function popupVisible() {
-    return !menu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
+    return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
       || !tabSearchPanel.hidden || !tabContextMenu.hidden || !permissionPrompt.hidden
       || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden;
   }
@@ -412,6 +414,7 @@
     }
 
     if (menuOpen) renderMenu();
+    if (extensionsMenuOpen) renderExtensionsMenu();
     if (downloadsOpen) renderDownloadsBubble();
     if (tabSearchOpen) renderTabSearchList();
 
@@ -1088,9 +1091,15 @@
     closePopups();
     showToast('This page can’t be installed as an app yet.');
   });
-  extensionsBtn.addEventListener('click', () => {
-    closePopups();
-    api.command({ type: 'nav:go', input: 'chrome://extensions/' });
+  extensionsBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (extensionsMenuOpen) {
+      closePopups();
+      return;
+    }
+    closePopups('extensions');
+    extensionsMenuOpen = true;
+    renderExtensionsMenu();
   });
   mediaBtn.addEventListener('click', () => {
     closePopups();
@@ -1321,6 +1330,10 @@
       menuStack = [];
       menu.hidden = true;
     }
+    if (except !== 'extensions' && extensionsMenuOpen) {
+      extensionsMenuOpen = false;
+      extensionsMenu.hidden = true;
+    }
     if (except !== 'downloads' && downloadsOpen) {
       downloadsOpen = false;
       downloadsBubble.hidden = true;
@@ -1438,6 +1451,77 @@
       handleMenuAction(item.action);
     });
     return node;
+  }
+
+  function renderExtensionsMenu() {
+    if (!extensionsMenuOpen) {
+      extensionsMenu.hidden = true;
+      return;
+    }
+    extensionsMenu.hidden = false;
+    extensionsMenu.textContent = '';
+    // Anchor the bubble under the puzzle button, like Chrome's extensions menu.
+    try {
+      const rect = extensionsBtn.getBoundingClientRect();
+      extensionsMenu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    } catch { /* ignore */ }
+    const exts = state && Array.isArray(state.extensions) ? state.extensions : [];
+    const enabled = exts.filter((ext) => ext && ext.enabled);
+    if (enabled.length === 0) {
+      const empty = el('div', 'extensions-menu-empty');
+      empty.appendChild(svgIcon('i-puzzle', 'icon icon-18'));
+      empty.appendChild(el('span', '', 'No extensions enabled'));
+      extensionsMenu.appendChild(empty);
+    } else {
+      for (const ext of enabled) {
+        const row = el('div', 'extensions-menu-row');
+        row.setAttribute('role', 'menuitem');
+        row.title = ext.actionTitle || ext.name || 'Extension';
+        const icon = el('span', 'extensions-menu-icon');
+        if (ext.actionIcon) {
+          const img = document.createElement('img');
+          img.src = ext.actionIcon;
+          img.alt = '';
+          img.width = 20;
+          img.height = 20;
+          icon.appendChild(img);
+        } else {
+          icon.appendChild(svgIcon('i-puzzle', 'icon icon-18'));
+        }
+        row.appendChild(icon);
+        const nameWrap = el('span', 'extensions-menu-name-wrap');
+        nameWrap.appendChild(el('span', 'extensions-menu-name', ext.name || ext.actionTitle || 'Extension'));
+        row.appendChild(nameWrap);
+        if (ext.optionsPage) {
+          const options = document.createElement('button');
+          options.type = 'button';
+          options.className = 'extensions-menu-option-btn';
+          options.title = `${ext.name || 'Extension'} options`;
+          options.setAttribute('aria-label', `${ext.name || 'Extension'} options`);
+          options.appendChild(svgIcon('i-settings', 'icon icon-16'));
+          options.addEventListener('click', (event) => {
+            event.stopPropagation();
+            closePopups();
+            api.command({ type: 'internal:action', action: 'extensions.options', payload: { id: ext.id } });
+          });
+          row.appendChild(options);
+        }
+        row.addEventListener('click', () => {
+          closePopups();
+          if (ext.hasAction) {
+            api.command({ type: 'internal:action', action: 'extensions.action', payload: { id: ext.id } });
+          } else if (ext.optionsPage) {
+            api.command({ type: 'internal:action', action: 'extensions.options', payload: { id: ext.id } });
+          } else {
+            api.command({ type: 'nav:go', input: 'chrome://extensions/' });
+          }
+        });
+        extensionsMenu.appendChild(row);
+      }
+    }
+    extensionsMenu.appendChild(el('div', 'menu-separator'));
+    extensionsMenu.appendChild(buildMenuItem({ label: 'Manage Extensions', icon: 'i-puzzle', action: 'extensions' }));
+    extensionsMenu.appendChild(buildMenuItem({ label: 'Visit Chrome Web Store', icon: 'i-globe', action: 'webstore' }));
   }
 
   function renderMenu() {
@@ -1894,6 +1978,10 @@
       menuStack = [];
       menu.hidden = true;
     }
+    if (extensionsMenuOpen && !extensionsMenu.contains(target) && !extensionsBtn.contains(target)) {
+      extensionsMenuOpen = false;
+      extensionsMenu.hidden = true;
+    }
     if (downloadsOpen && !downloadsBubble.contains(target) && !downloadsBtn.contains(target)) {
       downloadsOpen = false;
       downloadsBubble.hidden = true;
@@ -2033,7 +2121,7 @@
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, omniboxDropdown, downloadsBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu]) {
     popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
