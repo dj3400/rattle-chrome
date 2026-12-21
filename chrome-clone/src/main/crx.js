@@ -1,0 +1,334 @@
+'use strict';
+
+/*
+ * Chrome Web Store CRX helpers for Rattle Chrome.
+ *
+ * Pure Node module (built-in modules only, no Electron, no npm packages).
+ * Electron's session.loadExtension() only accepts an unpacked directory, so a
+ * store download is handled in three steps:
+ *   1. downloadCrx()       fetch the CRX3/CRX2 package from Google's update endpoint
+ *   2. parseCrxHeader()    strip the CRX header to get at the ZIP payload
+ *   3. installCrxBuffer()  extract that ZIP into a fresh directory
+ *
+ * The caller (main.js) then loads the returned directory with
+ * session.loadExtension(destDir) and persists its own metadata.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+
+const EXTENSION_ID_RE = /^[a-p]{32}$/;
+const CRX_MAGIC = 'Cr24';
+const CRX_UPDATE_ENDPOINT = 'https://clients2.google.com/service/update2/crx';
+const DEFAULT_PROD_VERSION = '156.0.0.0';
+
+// ---------------------------------------------------------------------------
+// Extension ID / URL parsing
+// ---------------------------------------------------------------------------
+
+function idFromStoreUrl(url) {
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  const segments = url.pathname.split('/').filter(Boolean);
+  let rest;
+  if (host === 'chromewebstore.google.com') {
+    if (segments[0] !== 'detail') return null;
+    rest = segments.slice(1);
+  } else if (host === 'chrome.google.com') {
+    if (segments[0] !== 'webstore' || segments[1] !== 'detail') return null;
+    rest = segments.slice(2);
+  } else {
+    return null;
+  }
+  // /detail/<slug>/<id> is the canonical form; /detail/<id> (no slug) is also
+  // produced by some share links. Anything longer is not a detail page.
+  if (rest.length < 1 || rest.length > 2) return null;
+  const candidate = rest[rest.length - 1];
+  return EXTENSION_ID_RE.test(candidate) ? candidate : null;
+}
+
+/**
+ * Normalise user input to a 32-character Chrome extension ID.
+ * Accepts a raw ID (surrounding whitespace is ignored) or a Chrome Web Store
+ * detail URL from chromewebstore.google.com or chrome.google.com/webstore.
+ * Returns the ID or null when the input is not recognised.
+ */
+function parseExtensionId(input) {
+  if (typeof input !== 'string') return null;
+  const value = input.trim();
+  if (!value) return null;
+  if (EXTENSION_ID_RE.test(value)) return value;
+
+  let url = null;
+  try {
+    url = new URL(value);
+  } catch {
+    // Allow scheme-less store links such as "chromewebstore.google.com/detail/slug/id".
+    if (/^(?:www\.)?(?:chromewebstore|chrome)\.google\.com\//i.test(value)) {
+      try { url = new URL(`https://${value}`); } catch { return null; }
+    } else {
+      return null;
+    }
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  return idFromStoreUrl(url);
+}
+
+/**
+ * Standard Chrome Web Store CRX update URL. Google answers with a redirect to
+ * the signed CRX3 (or legacy CRX2) package for the given extension ID.
+ */
+function storeDownloadUrl(id, prodVersion = DEFAULT_PROD_VERSION) {
+  const extensionId = typeof id === 'string' ? id.trim() : '';
+  if (!EXTENSION_ID_RE.test(extensionId)) {
+    throw new Error('Invalid extension ID: expected 32 characters in the range a-p');
+  }
+  const version = prodVersion == null ? DEFAULT_PROD_VERSION : String(prodVersion).trim();
+  const prod = version || DEFAULT_PROD_VERSION;
+  const x = encodeURIComponent(`id=${extensionId}&uc`);
+  return `${CRX_UPDATE_ENDPOINT}?response=redirect&prodversion=${encodeURIComponent(prod)}&acceptformat=crx2,crx3&x=${x}`;
+}
+
+// ---------------------------------------------------------------------------
+// CRX header parsing
+// ---------------------------------------------------------------------------
+
+function toBuffer(buffer) {
+  if (Buffer.isBuffer(buffer)) return buffer;
+  if (buffer instanceof Uint8Array) return Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  throw new TypeError('CRX data must be a Buffer or Uint8Array');
+}
+
+function looksLikeZip(buffer, offset) {
+  const remaining = buffer.length - offset;
+  if (remaining < 22) return false; // 22 bytes is the smallest possible ZIP (empty EOCD)
+  if (buffer[offset] !== 0x50 || buffer[offset + 1] !== 0x4b) return false; // "PK"
+  const third = buffer[offset + 2];
+  const fourth = buffer[offset + 3];
+  // Local file header (03 04, 30-byte header), empty archive EOCD (05 06,
+  // 22 bytes) or spanned archive marker (07 08, 26 bytes).
+  if (third === 0x03 && fourth === 0x04) return remaining >= 30;
+  if (third === 0x05 && fourth === 0x06) return remaining >= 22;
+  if (third === 0x07 && fourth === 0x08) return remaining >= 26;
+  return false;
+}
+
+/**
+ * Validate a CRX2/CRX3 header and return the embedded ZIP payload.
+ * Returns { version: 2 | 3, zipOffset, zip: Buffer } where `zip` is a view
+ * into the input buffer starting at the ZIP local file header.
+ * Throws an Error for truncated, malformed or non-CRX data.
+ */
+function parseCrxHeader(buffer) {
+  const buf = toBuffer(buffer);
+  if (buf.length < 12) {
+    throw new Error('Truncated CRX file: header is shorter than 12 bytes');
+  }
+  if (buf.toString('latin1', 0, 4) !== CRX_MAGIC) {
+    throw new Error('Not a CRX file: missing "Cr24" magic bytes');
+  }
+  const version = buf.readUInt32LE(4);
+  if (version !== 2 && version !== 3) {
+    throw new Error(`Unsupported CRX version: ${version} (expected 2 or 3)`);
+  }
+
+  let zipOffset;
+  if (version === 3) {
+    const headerSize = buf.readUInt32LE(8);
+    zipOffset = 12 + headerSize;
+    if (zipOffset > buf.length) {
+      throw new Error('Truncated CRX3 file: header extends past the end of the data');
+    }
+  } else {
+    if (buf.length < 16) {
+      throw new Error('Truncated CRX2 file: missing public key and signature lengths');
+    }
+    const publicKeyLength = buf.readUInt32LE(8);
+    const signatureLength = buf.readUInt32LE(12);
+    zipOffset = 16 + publicKeyLength + signatureLength;
+    if (zipOffset > buf.length) {
+      throw new Error('Truncated CRX2 file: public key and signature extend past the end of the data');
+    }
+  }
+
+  if (zipOffset >= buf.length || !looksLikeZip(buf, zipOffset)) {
+    throw new Error('Invalid CRX file: ZIP archive payload is missing or not a ZIP');
+  }
+
+  return { version, zipOffset, zip: buf.subarray(zipOffset) };
+}
+
+// ---------------------------------------------------------------------------
+// ZIP extraction (bundled bsdtar on Windows / system tar elsewhere)
+// ---------------------------------------------------------------------------
+
+function resolveTarExecutable(override) {
+  if (override) return override;
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+    const bundled = path.join(systemRoot, 'System32', 'tar.exe');
+    return fs.existsSync(bundled) ? bundled : 'tar.exe';
+  }
+  return 'tar';
+}
+
+/**
+ * True when a ZIP entry name stays inside the extraction directory:
+ * relative, no drive letter, no NUL, no ".." segment, not absolute.
+ */
+function isSafeZipEntryName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  if (name.includes('\0')) return false;
+  const normalized = name.replace(/\\/g, '/');
+  if (normalized.startsWith('/')) return false;
+  if (/^[a-zA-Z]:/.test(normalized)) return false;
+  return !normalized.split('/').some((part) => part === '..');
+}
+
+/**
+ * Extract a ZIP file into destDir (created if needed) using tar.exe/bsdtar.
+ * Options (all optional, mainly for tests): tarPath, spawnSyncImpl,
+ * execFileSyncImpl. Returns the resolved destination directory.
+ */
+function extractZip(zipPath, destDir, options = {}) {
+  if (typeof zipPath !== 'string' || !zipPath.trim()) throw new Error('extractZip requires a ZIP file path');
+  if (typeof destDir !== 'string' || !destDir.trim()) throw new Error('extractZip requires a destination directory');
+  const opts = options && typeof options === 'object' ? options : {};
+  const zip = path.resolve(zipPath);
+  const dest = path.resolve(destDir);
+  fs.mkdirSync(dest, { recursive: true });
+
+  const tar = resolveTarExecutable(opts.tarPath);
+  const args = ['-xf', zip, '-C', dest];
+  const spawnOptions = { windowsHide: true, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 };
+
+  if (typeof opts.execFileSyncImpl === 'function') {
+    try {
+      opts.execFileSyncImpl(tar, args, spawnOptions);
+    } catch (error) {
+      const detail = String((error && (error.stderr || error.message)) || error).trim();
+      throw new Error(`Could not extract extension archive: ${detail || 'tar failed'}`);
+    }
+    return dest;
+  }
+
+  const spawn = typeof opts.spawnSyncImpl === 'function' ? opts.spawnSyncImpl : spawnSync;
+  const result = spawn(tar, args, spawnOptions);
+  if (!result || result.error) {
+    const detail = result && result.error ? result.error.message : 'failed to start tar';
+    throw new Error(`Could not extract extension archive: ${detail}`);
+  }
+  if (result.status !== 0) {
+    const stderr = result.stderr ? String(result.stderr).trim() : '';
+    const stdout = result.stdout ? String(result.stdout).trim() : '';
+    const detail = stderr || stdout || `tar exited with code ${result.status}`;
+    throw new Error(`Could not extract extension archive: ${detail}`);
+  }
+  return dest;
+}
+
+// ---------------------------------------------------------------------------
+// CRX installation (header strip + extract to a fresh directory)
+// ---------------------------------------------------------------------------
+
+/**
+ * Install a CRX buffer into destDir. The destination is emptied first so a
+ * reinstall never leaves stale files behind; on failure the partial directory
+ * is removed and the temporary ZIP is always cleaned up.
+ * Returns { version, destDir }. Throws if the CRX is invalid or the archive
+ * has no manifest.json at its root.
+ */
+function installCrxBuffer(buffer, destDir, options = {}) {
+  if (typeof destDir !== 'string' || !destDir.trim()) throw new Error('installCrxBuffer requires a destination directory');
+  // Validate before touching the destination so a bad download cannot wipe a
+  // working installation.
+  const header = parseCrxHeader(buffer);
+  const dest = path.resolve(destDir);
+  const parent = path.dirname(dest);
+  fs.mkdirSync(parent, { recursive: true });
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(dest, { recursive: true });
+
+  const tmpZip = path.join(
+    parent,
+    `.crx-extract-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`,
+  );
+  try {
+    fs.writeFileSync(tmpZip, header.zip);
+    extractZip(tmpZip, dest, options);
+    if (!fs.existsSync(path.join(dest, 'manifest.json'))) {
+      throw new Error('Extension archive does not contain a manifest.json at its root');
+    }
+  } catch (error) {
+    fs.rmSync(dest, { recursive: true, force: true });
+    throw error instanceof Error ? error : new Error(String(error));
+  } finally {
+    fs.rmSync(tmpZip, { force: true });
+  }
+  return { version: header.version, destDir: dest };
+}
+
+// ---------------------------------------------------------------------------
+// Download
+// ---------------------------------------------------------------------------
+
+/**
+ * Download a CRX package for an extension ID or Chrome Web Store URL.
+ * Returns { buffer, version, finalUrl }. Rejects on network errors, non-2xx
+ * responses and responses that are not a valid CRX package.
+ */
+async function downloadCrx(id, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('No fetch implementation is available to download extensions');
+  }
+  const extensionId = parseExtensionId(id);
+  if (!extensionId) {
+    throw new Error('Invalid Chrome Web Store link or extension ID');
+  }
+  const url = storeDownloadUrl(extensionId, opts.prodVersion);
+
+  let response;
+  try {
+    response = await fetchImpl(url, { redirect: 'follow' });
+  } catch (error) {
+    const detail = error && error.message ? error.message : String(error);
+    throw new Error(`Could not reach the Chrome Web Store: ${detail}`);
+  }
+  if (!response || !response.ok) {
+    const status = response && response.status;
+    throw new Error(status
+      ? `Chrome Web Store download failed with HTTP ${status}`
+      : 'Chrome Web Store download failed');
+  }
+
+  let buffer;
+  try {
+    buffer = Buffer.from(await response.arrayBuffer());
+  } catch (error) {
+    const detail = error && error.message ? error.message : String(error);
+    throw new Error(`Could not read the Chrome Web Store response: ${detail}`);
+  }
+
+  let header;
+  try {
+    header = parseCrxHeader(buffer);
+  } catch (error) {
+    throw new Error(`Chrome Web Store returned an invalid CRX package: ${error.message}`);
+  }
+
+  const finalUrl = typeof response.url === 'string' && response.url ? response.url : url;
+  return { buffer, version: header.version, finalUrl };
+}
+
+module.exports = {
+  parseExtensionId,
+  storeDownloadUrl,
+  parseCrxHeader,
+  extractZip,
+  isSafeZipEntryName,
+  installCrxBuffer,
+  downloadCrx,
+};

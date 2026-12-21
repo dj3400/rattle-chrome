@@ -1,0 +1,305 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  resolveInput,
+  toDisplayUrl,
+  toTargetUrl,
+  internalTitle,
+  isInternalUrl,
+  isWebUrl,
+  normalizeTypedUrl,
+} = require('../src/shared/url');
+const { Store } = require('../src/main/store');
+const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-protocol');
+const googleAccount = require('../src/main/google-account');
+
+test('resolveInput sends empty input to the New Tab page', () => {
+  const result = resolveInput('   ');
+  assert.equal(result.kind, 'internal');
+  assert.equal(result.page, 'newtab');
+  assert.equal(result.url, 'rattle://newtab/');
+  assert.equal(result.displayUrl, 'chrome://newtab/');
+});
+
+test('resolveInput maps internal pages and keeps unknown chrome:// hosts explicit', () => {
+  assert.equal(resolveInput('chrome://history').url, 'rattle://history/');
+  assert.equal(resolveInput('chrome://settings/privacy').page, 'settings');
+  assert.equal(resolveInput('rattle://downloads').url, 'rattle://downloads/');
+  assert.equal(resolveInput('CHROME://Bookmarks').page, 'bookmarks');
+  assert.equal(resolveInput('about:newtab').page, 'newtab');
+  assert.equal(resolveInput('about:blank/').page, 'newtab');
+  const unknown = resolveInput('chrome://omnibox');
+  assert.equal(unknown.page, 'unknown');
+  assert.equal(unknown.url, 'rattle://unknown/?host=omnibox');
+  assert.equal(unknown.displayUrl, 'chrome://omnibox/');
+});
+
+test('resolveInput preserves explicit web, file and view-source URLs', () => {
+  assert.deepEqual(resolveInput('https://example.com/a?b=1#c'), {
+    kind: 'url', page: '', url: 'https://example.com/a?b=1#c', displayUrl: 'https://example.com/a?b=1#c', query: '',
+  });
+  assert.equal(resolveInput('http://localhost:3000/x').url, 'http://localhost:3000/x');
+  assert.equal(resolveInput('file:///C:/Users/test.html').url, 'file:///C:/Users/test.html');
+  assert.equal(resolveInput('view-source:https://example.com').kind, 'url');
+  assert.equal(resolveInput('ftp://example.com/file').kind, 'search');
+});
+
+test('resolveInput adds a scheme to bare hosts', () => {
+  assert.equal(resolveInput('localhost:8080/test').url, 'http://localhost:8080/test');
+  assert.equal(resolveInput('localhost:8080/test').displayUrl, 'localhost:8080/test');
+  assert.equal(resolveInput('127.0.0.1:5000').url, 'http://127.0.0.1:5000');
+  assert.equal(resolveInput('[::1]:8080').url, 'http://[::1]:8080');
+  assert.equal(resolveInput('example.com').url, 'https://example.com');
+  assert.equal(resolveInput('sub.example.co.uk/path?q=1').url, 'https://sub.example.co.uk/path?q=1');
+  assert.equal(resolveInput('example.com:8080').url, 'https://example.com:8080');
+});
+
+test('resolveInput searches Google for ordinary text and ambiguous input', () => {
+  assert.deepEqual(resolveInput('hello world'), {
+    kind: 'search', page: '', url: 'https://www.google.com/search?q=hello%20world', displayUrl: 'hello world', query: 'hello world',
+  });
+  for (const input of ['user@example.com', '1.5', 'example', 'javascript:alert(1)', 'cute cats', 'ftp://example.com']) {
+    assert.equal(resolveInput(input).kind, 'search', input);
+  }
+  assert.equal(resolveInput('café ☕').url, 'https://www.google.com/search?q=caf%C3%A9%20%E2%98%95');
+});
+
+test('display/target URL helpers round-trip internal pages', () => {
+  assert.equal(toDisplayUrl('rattle://history/'), 'chrome://history/');
+  assert.equal(toDisplayUrl('https://example.com/'), 'https://example.com/');
+  assert.equal(toTargetUrl('chrome://settings/privacy'), 'rattle://settings/');
+  assert.equal(toTargetUrl('chrome://madeup'), 'rattle://unknown/?host=madeup');
+  assert.equal(internalTitle('rattle://downloads/'), 'Downloads');
+  assert.equal(internalTitle('https://example.com/'), '');
+  assert.equal(isInternalUrl('rattle://newtab/'), true);
+  assert.equal(isWebUrl('https://example.com/'), true);
+  assert.equal(isWebUrl('file:///C:/x'), false);
+  assert.equal(normalizeTypedUrl('javascript:alert(1)'), 'rattle://newtab/');
+  assert.equal(normalizeTypedUrl('https://example.com/'), 'https://example.com/');
+});
+
+function makeStore() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-chrome-test-'));
+  const file = path.join(dir, 'profile.json');
+  return { store: new Store(file), dir, file };
+}
+
+test('core protocol parser keeps trailing empty fields and unescapes TSV values', () => {
+  assert.deepEqual(parseCoreOutput('url\t\thttps://example.com/a\texample.com/a\t\n'), {
+    kind: 'url', page: '', url: 'https://example.com/a', displayUrl: 'example.com/a', query: '',
+  });
+  const search = parseCoreOutput('search\t\thttps://www.google.com/search?q=a%5Cb\thello\\world\thello\\world\n');
+  assert.equal(search.displayUrl, 'hello\\world');
+  assert.equal(search.query, 'hello\\world');
+  assert.equal(parseCoreOutput('search\t\thttps://x/\ta\\tb\\nc\\rd\ta\\tb\\nc\\rd').query, 'a\tb\nc\rd');
+  assert.equal(parseCoreOutput('too\tfew\tfields'), null);
+  assert.equal(parseCoreOutput('too\tmany\tfields\there\tnow\textra'), null);
+  assert.equal(parseCoreOutput(''), null);
+  assert.equal(unescapeCoreField('a\\\\b\\tc'), 'a\\b\tc');
+});
+
+test('store: settings are sanitized and persisted', () => {
+  const { store, file, dir } = makeStore();
+  try {
+    assert.equal(store.settings.theme, 'system');
+    store.updateSettings({ theme: 'neon', startup: 'bogus', bookmarksBar: false });
+    assert.equal(store.settings.theme, 'system');
+    assert.equal(store.settings.startup, 'newtab');
+    assert.equal(store.settings.bookmarksBar, false);
+    store.updateSettings({ theme: 'dark', startup: 'continue' });
+    store.saveNow();
+    const reloaded = new Store(file);
+    assert.equal(reloaded.settings.theme, 'dark');
+    assert.equal(reloaded.settings.startup, 'continue');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: history deduplicates, orders by recency, searches and removes', () => {
+  const { store, dir } = makeStore();
+  try {
+    store.addHistory('https://example.com/a', 'Alpha page');
+    store.addHistory('https://example.org/b', 'Beta page');
+    store.addHistory('https://example.com/a', 'Alpha page updated');
+    store.addHistory('javascript:alert(1)', 'ignored');
+    store.addHistory('file:///C:/x', 'ignored');
+    assert.equal(store.data.history.length, 2);
+    const alpha = store.data.history.find((entry) => entry.url === 'https://example.com/a');
+    assert.equal(alpha.visitCount, 2);
+    assert.equal(alpha.title, 'Alpha page updated');
+    const mostRecent = [...store.data.history].sort((a, b) => b.lastVisitTime - a.lastVisitTime)[0];
+    assert.equal(mostRecent.url, 'https://example.com/a');
+    assert.equal(store.searchHistory('beta')[0].url, 'https://example.org/b');
+    assert.equal(store.searchHistory('alpha page')[0].url, 'https://example.com/a');
+    store.updateHistoryTitle('https://example.org/b', 'Beta renamed');
+    assert.equal(store.data.history.find((entry) => entry.url === 'https://example.org/b').title, 'Beta renamed');
+    store.removeHistory([alpha.id]);
+    assert.equal(store.data.history.length, 1);
+    store.clearHistory();
+    assert.equal(store.data.history.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: bookmarks add, deduplicate, update, search and remove', () => {
+  const { store, dir } = makeStore();
+  try {
+    const first = store.addBookmark({ url: 'https://example.com/a', title: 'Alpha' });
+    const again = store.addBookmark({ url: 'https://example.com/a', title: 'Alpha 2' });
+    assert.equal(first.id, again.id);
+    assert.equal(store.data.bookmarks.length, 1);
+    assert.equal(again.title, 'Alpha 2');
+    assert.throws(() => store.addBookmark({ url: 'javascript:alert(1)', title: 'bad' }));
+    store.addBookmark({ url: 'https://example.org/b', title: 'Beta' });
+    assert.equal(store.searchBookmarks('beta').length, 1);
+    assert.equal(store.searchBookmarks('alpha')[0].url, 'https://example.com/a');
+    store.updateBookmark(first.id, { title: 'Alpha Prime', url: 'https://example.com/prime' });
+    assert.equal(store.findBookmark('https://example.com/prime').title, 'Alpha Prime');
+    assert.throws(() => store.updateBookmark(first.id, { title: 'Should Not Apply', url: 'javascript:alert(1)' }), /Cannot bookmark/);
+    assert.equal(store.findBookmark('https://example.com/prime').title, 'Alpha Prime', 'rejected edit leaves title and URL untouched');
+    store.removeBookmark(first.id);
+    assert.equal(store.findBookmark('https://example.com/prime'), null);
+    assert.equal(store.data.bookmarks.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: downloads track progress, clear keeps active items', () => {
+  const { store, dir } = makeStore();
+  try {
+    const done = store.addDownload({ filename: 'a.txt', url: 'https://example.com/a.txt', path: 'C:/tmp/a.txt', totalBytes: 100 });
+    const active = store.addDownload({ filename: 'b.bin', url: 'https://example.com/b.bin', path: 'C:/tmp/b.bin', totalBytes: 500 });
+    store.updateDownload(done.id, { state: 'completed', receivedBytes: 100, endTime: Date.now() });
+    store.updateDownload(active.id, { receivedBytes: 50 });
+    assert.equal(store.data.downloads.length, 2);
+    assert.equal(store.data.downloads.find((item) => item.id === active.id).state, 'progressing');
+    store.clearDownloads();
+    assert.deepEqual(store.data.downloads.map((item) => item.id), [active.id]);
+    store.removeDownload(active.id);
+    assert.equal(store.data.downloads.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: downloads left in progress from a previous run load as interrupted', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-chrome-test-'));
+  try {
+    const file = path.join(dir, 'profile.json');
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      settings: {},
+      downloads: [
+        { id: 'd1', filename: 'partial.bin', url: 'https://example.com/partial.bin', path: 'C:/tmp/partial.bin', state: 'progressing', totalBytes: 1000, receivedBytes: 400, startTime: Date.now() - 1000, endTime: 0, paused: true },
+        { id: 'd2', filename: 'done.txt', url: 'https://example.com/done.txt', path: 'C:/tmp/done.txt', state: 'completed', totalBytes: 10, receivedBytes: 10, startTime: Date.now() - 5000, endTime: Date.now() - 4000, paused: false },
+      ],
+    }), 'utf8');
+    const store = new Store(file);
+    const partial = store.data.downloads.find((item) => item.id === 'd1');
+    assert.equal(partial.state, 'interrupted');
+    assert.equal(partial.paused, false);
+    assert.ok(partial.endTime > 0);
+    assert.equal(store.data.downloads.find((item) => item.id === 'd2').state, 'completed');
+    store.clearDownloads();
+    assert.deepEqual(store.data.downloads, [], 'interrupted and finished downloads are cleared; none stay stuck as active');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: shortcuts and session persistence', () => {
+  const { store, file, dir } = makeStore();
+  try {
+    const shortcut = store.addShortcut({ title: 'Wikipedia', url: 'https://wikipedia.org' });
+    assert.equal(shortcut.title, 'Wikipedia');
+    store.addShortcut({ title: 'Example', url: 'https://example.com' });
+    store.addShortcut({ title: 'Wikipedia again', url: 'https://wikipedia.org' });
+    assert.equal(store.data.shortcuts.filter((item) => item.url === 'https://wikipedia.org').length, 1);
+    store.removeShortcut('https://example.com');
+    assert.equal(store.data.shortcuts.some((item) => item.url === 'https://example.com'), false);
+
+    store.saveSession({
+      tabs: [
+        { url: 'https://example.com/a', title: 'A', pinned: true },
+        { url: 'javascript:alert(1)', title: 'bad' },
+        { url: 'rattle://history/', title: 'History' },
+        { url: 'rattle://unknown/?host=x', title: 'Unknown' },
+      ],
+      activeIndex: 2,
+      closed: [{ url: 'https://example.org/', title: 'Closed' }],
+    });
+    store.saveNow();
+    const reloaded = new Store(file);
+    assert.deepEqual(reloaded.data.session.tabs.map((tab) => tab.url), ['https://example.com/a', 'rattle://history/', 'rattle://newtab/']);
+    assert.equal(reloaded.data.session.tabs[0].pinned, true);
+    assert.equal(reloaded.data.session.activeIndex, 2);
+    assert.equal(reloaded.data.session.closed[0].url, 'https://example.org/');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('google account: parses signed-out and signed-in ListAccounts responses', () => {
+  assert.deepEqual(googleAccount.parseListAccounts('window.parent.postMessage(\'\\x5b\\x22gaia.l.a.r\\x22,\\x5b\\x5d\\x5d\', \'https:\\/\\/accounts.google.com\');'), []);
+  const signedIn = '["gaia.l.a.r",[["gaia.l.a",1234567890123,"Ada Lovelace","ada@example.com","//lh3.googleusercontent.com/a/avatar",1,1,0]]]';
+  const accounts = googleAccount.parseListAccounts(signedIn);
+  assert.equal(accounts.length, 1);
+  assert.deepEqual(accounts[0], {
+    gaiaId: '1234567890123',
+    email: 'ada@example.com',
+    name: 'Ada Lovelace',
+    picture: 'https://lh3.googleusercontent.com/a/avatar',
+    primary: true,
+  });
+  const wrapped = `<!DOCTYPE html><script>window.parent.postMessage('${signedIn.replace(/"/g, '\\x22')}', 'https:\\/\\/accounts.google.com');</script>`;
+  assert.equal(googleAccount.firstAccount(wrapped).email, 'ada@example.com');
+  assert.equal(googleAccount.firstAccount('not json'), null);
+});
+
+test('store: persists the signed-in Google account profile summary', () => {
+  const { store, file, dir } = makeStore();
+  try {
+    assert.equal(store.data.account, null);
+    store.setAccount({
+      gaiaId: '1234567890123',
+      email: 'ada@example.com',
+      name: 'Ada Lovelace',
+      picture: 'https://lh3.googleusercontent.com/a/avatar',
+      signedInAt: 100,
+      lastCheckedAt: 200,
+    });
+    store.saveNow();
+    const reloaded = new Store(file);
+    assert.equal(reloaded.data.account.email, 'ada@example.com');
+    assert.equal(reloaded.data.account.name, 'Ada Lovelace');
+    assert.equal(reloaded.account, undefined);
+    assert.equal(reloaded.snapshot().account.email, 'ada@example.com');
+    reloaded.setAccount({ email: 'not-an-email' });
+    assert.equal(reloaded.data.account, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: corrupt profile files fall back to defaults', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-chrome-test-'));
+  try {
+    const file = path.join(dir, 'profile.json');
+    fs.writeFileSync(file, '{not valid json', 'utf8');
+    const store = new Store(file);
+    assert.equal(store.settings.theme, 'system');
+    assert.deepEqual(store.data.bookmarks, []);
+    assert.equal(store.data.history.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

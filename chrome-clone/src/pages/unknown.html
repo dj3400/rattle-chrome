@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page not available</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="error.css">
+</head>
+<body class="error-body">
+  <main class="error-page">
+    <div class="error-icon" aria-hidden="true">
+      <svg viewBox="0 0 96 96" width="84" height="84" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="48" cy="48" r="36" fill="var(--surface)"/>
+        <path d="M48 30v22"/>
+        <circle cx="48" cy="64" r="2.4" fill="currentColor" stroke="none"/>
+      </svg>
+    </div>
+    <h1>This page isn’t available</h1>
+    <p id="unknownMessage" class="error-message">The address you entered isn’t a page built into Rattle Chrome.</p>
+    <p class="error-code">ERR_INVALID_URL</p>
+    <div class="error-actions">
+      <button id="unknownHome" class="btn primary" type="button">Open New Tab</button>
+    </div>
+  </main>
+  <script src="pages-common.js"></script>
+  <script src="unknown.js"></script>
+</body>
+</html>

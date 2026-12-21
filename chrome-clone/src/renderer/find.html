@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <title>Find in page</title>
+  <link rel="stylesheet" href="find.css">
+</head>
+<body>
+  <div class="find-card" role="search">
+    <input id="findInput" type="text" placeholder="Find in page" spellcheck="false" autocomplete="off" aria-label="Find in page">
+    <span id="findCount" class="find-count" aria-live="polite"></span>
+    <button id="findPrev" class="find-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>
+    </button>
+    <button id="findNext" class="find-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <button id="findClose" class="find-btn" type="button" title="Close (Esc)" aria-label="Close find bar">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    </button>
+  </div>
+  <script src="find.js"></script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data: https: http:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Version</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="version.css">
+</head>
+<body>
+  <main class="page narrow">
+    <header class="version-hero">
+      <div class="version-mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="58" height="58">
+          <circle cx="32" cy="32" r="28" fill="#ffffff"/>
+          <circle cx="32" cy="32" r="28" fill="none" stroke="#dadce0"/>
+          <circle cx="32" cy="32" r="12" fill="#1a73e8"/>
+          <circle cx="32" cy="32" r="6.5" fill="#ffffff"/>
+          <path d="M32 4a28 28 0 0 1 24.2 14H32V4Z" fill="#ea4335"/>
+          <path d="M56.2 18A28 28 0 0 1 32 60V32l24.2-14Z" fill="#fbbc05"/>
+          <path d="M32 60A28 28 0 0 1 7.8 18L32 32v28Z" fill="#34a853"/>
+        </svg>
+      </div>
+      <div>
+        <h1 id="appTitle">Rattle Chrome</h1>
+        <p class="version-tagline">A Chrome-inspired browser shell with a Rattle-dialect core.</p>
+      </div>
+    </header>
+
+    <div class="version-actions">
+      <button id="checkUpdatesBtn" class="btn primary" type="button">Check for updates</button>
+      <button id="downloadUpdateBtn" class="btn" type="button" hidden>Download update</button>
+      <button id="copyInfoBtn" class="btn" type="button">Copy version info</button>
+      <span id="versionNote" class="muted" role="status"></span>
+    </div>
+
+    <div class="card" id="versionRows"></div>
+
+    <h2>What’s running underneath</h2>
+    <div class="card version-notes">
+      <div class="row">
+        <div class="row-main">
+          <div class="row-title">Web content</div>
+          <div class="row-sub">Rendered by Chromium through Electron, so external sites use the same engine family as Chrome.</div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-main">
+          <div class="row-title">Browser chrome</div>
+          <div class="row-sub">Tabs, toolbar, omnibox, menus and internal pages are reimplemented for this project, measured against Chrome 159.</div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-main">
+          <div class="row-title">Omnibox core</div>
+          <div class="row-sub">Input classification (URL vs. search vs. chrome:// page) is implemented in the Rust dialect accepted by Rattle. See the Rattle status row above for how it was built here.</div>
+        </div>
+      </div>
+    </div>
+
+    <h2>Honest remaining limits</h2>
+    <div class="card version-limits">
+      <ul>
+        <li><strong>Bookmarks and extensions sync directly with your installed Google Chrome profile — there is no OneDrive/shared-folder sync and no Google proprietary sync backend</strong> — sign-in opens the real Google page, detects the account and supports sign-out. Sync reads and mirrors the local Chrome profile every 2 seconds: Chrome bookmark edits/moves/deletions and extension installs/toggles/removals/updates are applied here automatically, and bookmark changes made here are written back to Chrome when its Chrome window is closed. Extension files are copied up to 512 MB / 25000 files per extension. Extensions installed only in Rattle Chrome are not injected into Chrome; other devices receive data only through Chrome's own sync, and history, passwords, settings and open tabs are not synced.</li>
+        <li><strong>Cast device discovery/streaming is still not implemented.</strong></li>
+        <li><strong>AI Mode is not Google’s AI Mode</strong> — it is bring-your-own-key Gemini/OpenAI-compatible chat with no bundled key or live Google search grounding.</li>
+        <li><strong>Chrome Web Store installs are limited by Electron’s extension runtime and CRX signatures are not verified.</strong> Live store download was not exercised in automated tests; offline CRX tests and the invalid-ID UI path are covered.</li>
+        <li><strong>Safe Browsing is a local OpenPhish blocklist</strong>, not Google’s Safe Browsing API, and download protection classifies by executable extension rather than scanning contents.</li>
+        <li><strong>Update service has no hosted server</strong>; it checks a configured feed and downloads the installer for manual running.</li>
+        <li><strong>Translate and favicon fetching depend on network access</strong>, and Translate handles visible text nodes rather than shadow DOM/iframes.</li>
+        <li><strong><code>profile.json</code> remains plaintext</strong>; only the password vault and AI key are encrypted. Whole-profile encryption is not implemented.</li>
+        <li>The Rattle core still uses <code>rustc</code> as a stand-in and Chromium is provided through Electron, as documented.</li>
+      </ul>
+    </div>
+  </main>
+
+  <script src="pages-common.js"></script>
+  <script src="version.js"></script>
+</body>
+</html>

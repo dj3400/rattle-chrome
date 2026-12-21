@@ -1,0 +1,150 @@
+'use strict';
+
+(() => {
+  const bridge = window.chromeClone;
+  const P = window.Pages;
+  const listEl = document.getElementById('historyList');
+  const summaryEl = document.getElementById('historySummary');
+  const searchInput = document.getElementById('historySearch');
+  const clearDataBtn = document.getElementById('clearDataBtn');
+  const clearModal = document.getElementById('clearModal');
+  const clearCancel = document.getElementById('clearCancel');
+  const clearConfirm = document.getElementById('clearConfirm');
+
+  let data = { history: [] };
+  let query = '';
+  const requestedFavicons = new Set();
+
+  function requestMissingFavicons() {
+    if (!bridge.action) return;
+    const urls = [];
+    for (const entry of data.history || []) {
+      const host = P.faviconHost(entry.url);
+      if (!host || requestedFavicons.has(host) || P.faviconData(entry.url, data.favicons)) continue;
+      requestedFavicons.add(host);
+      urls.push(entry.url);
+    }
+    if (urls.length) bridge.action('favicons.ensure', { urls }).catch(() => {});
+  }
+
+  function filteredHistory() {
+    const q = query.trim().toLowerCase();
+    const entries = [...(data.history || [])].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+    if (!q) return entries;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return entries.filter((entry) => tokens.every((token) =>
+      String(entry.title || '').toLowerCase().includes(token) || String(entry.url || '').toLowerCase().includes(token)));
+  }
+
+  function render() {
+    const all = data.history || [];
+    const entries = filteredHistory();
+    summaryEl.textContent = all.length === 0
+      ? 'Pages you visit appear here.'
+      : `${all.length} ${all.length === 1 ? 'entry' : 'entries'}`;
+    clearDataBtn.disabled = all.length === 0;
+
+    requestMissingFavicons();
+    listEl.textContent = '';
+    if (entries.length === 0) {
+      const empty = P.el('div', 'empty');
+      empty.innerHTML = P.icon('history', 56);
+      empty.appendChild(P.el('h2', '', all.length === 0 ? 'Your browsing history will appear here' : 'No history entries found'));
+      empty.appendChild(P.el('p', '', all.length === 0
+        ? 'Pages you visit and searches you make are saved here so you can pick up where you left off.'
+        : 'Try a different search term.'));
+      listEl.appendChild(empty);
+      return;
+    }
+
+    let currentKey = '';
+    let card = null;
+    for (const entry of entries) {
+      const key = P.dayKey(entry.lastVisitTime);
+      if (key !== currentKey) {
+        currentKey = key;
+        listEl.appendChild(P.el('div', 'group-label', P.dayLabel(entry.lastVisitTime)));
+        card = P.el('div', 'card');
+        listEl.appendChild(card);
+      }
+
+      const row = P.el('div', 'row');
+      row.appendChild(P.faviconIcon(entry.url, data.favicons));
+
+      const main = P.el('div', 'row-main');
+      const title = P.el('button', 'row-title', entry.title || entry.url);
+      title.type = 'button';
+      title.title = entry.url;
+      title.addEventListener('click', () => bridge.openUrl(entry.url));
+      main.appendChild(title);
+      let host;
+      try { host = new URL(entry.url).hostname; } catch { host = entry.url; }
+      main.appendChild(P.el('div', 'row-sub', `${host} · ${P.formatTime(entry.lastVisitTime)}${entry.visitCount > 1 ? ` · ${entry.visitCount} visits` : ''}`));
+      row.appendChild(main);
+
+      const actions = P.el('div', 'row-actions');
+      const remove = P.el('button', 'btn icon');
+      remove.type = 'button';
+      remove.title = 'Remove from history';
+      remove.setAttribute('aria-label', `Remove ${entry.title || entry.url} from history`);
+      remove.innerHTML = P.icon('close', 18);
+      remove.addEventListener('click', async () => {
+        const updated = await bridge.action('history.remove', { ids: [entry.id] });
+        if (updated) {
+          data = updated;
+          render();
+        }
+      });
+      actions.appendChild(remove);
+      row.appendChild(actions);
+      card.appendChild(row);
+    }
+  }
+
+  searchInput.addEventListener('input', P.debounce(() => {
+    query = searchInput.value;
+    render();
+  }, 50));
+
+  clearDataBtn.addEventListener('click', () => {
+    clearModal.hidden = false;
+  });
+  clearCancel.addEventListener('click', () => {
+    clearModal.hidden = true;
+  });
+  clearModal.addEventListener('mousedown', (event) => {
+    if (event.target === clearModal) clearModal.hidden = true;
+  });
+  clearConfirm.addEventListener('click', async () => {
+    clearModal.hidden = true;
+    const updated = await bridge.action('clear-browsing-data', {});
+    if (updated) {
+      data = updated;
+      render();
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !clearModal.hidden) clearModal.hidden = true;
+  });
+
+  bridge.onData((message) => {
+    if (!message) return;
+    if (message.theme) P.setTheme(message.theme);
+    if (message.data) {
+      data = message.data;
+      render();
+    }
+  });
+
+  (async () => {
+    try {
+      const boot = await bridge.getBootstrap();
+      P.setTheme(boot.theme);
+      data = boot.data || data;
+      render();
+    } catch {
+      render();
+    }
+  })();
+})();

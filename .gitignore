@@ -1,0 +1,19 @@
+﻿chrome-clone/node_modules/
+chrome-clone/dist/
+chrome-clone/test-output/
+chrome-clone/test/.smoke-profile/
+chrome-clone/test/.smoke-downloads/
+chrome-clone/test/.capture-profile/
+chrome-clone/test/.debug-profile/
+chrome-clone/.packaged-verify-profile/
+chrome-clone/test/.packaged-verify-profile/
+rattle-core/target/
+.test-profile/
+
+# Local reference captures and downloaded Electron runtime archive (too large for GitHub)
+.reference/
+chrome-clone/vendor/
+chrome-clone/.tmp-*/
+chrome-clone/.tmp*/
+chrome-clone/test-output/
+chrome-clone/.packaged-verify-profile/

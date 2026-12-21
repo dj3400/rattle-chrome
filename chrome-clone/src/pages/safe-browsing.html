@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security warning</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="safe-browsing.css">
+</head>
+<body class="sb-body">
+  <main class="sb-page">
+    <div class="sb-icon" aria-hidden="true">
+      <svg viewBox="0 0 96 96" width="88" height="88" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M48 9 15 21v24c0 19.5 12.8 34.4 33 42 20.2-7.6 33-22.5 33-42V21L48 9Z" fill="var(--surface)"/>
+        <path d="M48 32v22" stroke-width="4.4"/>
+        <circle cx="48" cy="65" r="2.8" fill="currentColor" stroke="none"/>
+      </svg>
+    </div>
+    <div class="sb-eyebrow">Safe Browsing warning</div>
+    <h1 id="sbTitle">Deceptive site ahead</h1>
+    <p class="sb-lead" id="sbLead"></p>
+    <div class="sb-url-box">
+      <span class="sb-url-label">Site</span>
+      <span id="sbUrl" class="sb-url"></span>
+    </div>
+    <p class="sb-detail" id="sbDetail">Attackers on this site may trick you into doing something dangerous, like installing software or revealing personal information such as passwords or credit card numbers.</p>
+    <div class="sb-actions">
+      <button id="sbBack" class="btn primary" type="button">Back to safety</button>
+      <button id="sbContinue" class="btn sb-continue" type="button">Continue to site (unsafe)</button>
+    </div>
+    <p class="sb-footnote" id="sbFootnote">This warning comes from Rattle Chrome’s local Safe Browsing blocklist (refreshed from the public OpenPhish feed). The page has not been loaded.</p>
+  </main>
+  <script src="pages-common.js"></script>
+  <script src="safe-browsing.js"></script>
+</body>
+</html>

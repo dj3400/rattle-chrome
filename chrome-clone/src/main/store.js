@@ -1,0 +1,636 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const SEARCH_ENGINES = new Set(['google', 'bing', 'duckduckgo', 'yahoo', 'ecosia', 'brave']);
+const LANGUAGES = new Set(['en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh-CN', 'ko', 'ar', 'hi']);
+const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack'];
+const BOOLEAN_DEFAULT_TRUE = [
+  'bookmarksBar', 'restoreTabs', 'chromeSyncEnabled', 'memorySaver',
+  'safeBrowsing', 'offerToTranslate', 'autofillPayments', 'autofillAddresses',
+  'hardwareAcceleration',
+];
+
+const DEFAULT_SETTINGS = Object.freeze({
+  theme: 'system', // system | light | dark
+  bookmarksBar: true,
+  homepage: 'chrome://newtab/',
+  searchEngine: 'google',
+  startup: 'newtab', // continue | newtab | pages
+  restoreTabs: false,
+  startupPages: [],
+  showHomeButton: false,
+  defaultZoom: 1,
+  confirmToQuit: false,
+  downloadDirectory: '',
+  askWhereToSave: false,
+  updateFeed: '',
+  chromeSyncEnabled: true,
+  memorySaver: true,
+  energySaver: false,
+  safeBrowsing: true,
+  doNotTrack: false,
+  offerToTranslate: true,
+  language: 'en',
+  autofillPayments: true,
+  autofillAddresses: true,
+  hardwareAcceleration: true,
+});
+
+function sanitizeSettings(settings) {
+  if (!settings || typeof settings !== 'object') return settings;
+  if (!['system', 'light', 'dark'].includes(settings.theme)) settings.theme = 'system';
+  if (!['continue', 'newtab', 'pages'].includes(settings.startup)) settings.startup = 'newtab';
+  if (typeof settings.homepage !== 'string' || !/^(https?:|chrome:|rattle:|file:)/i.test(settings.homepage.trim())) {
+    settings.homepage = 'chrome://newtab/';
+  } else {
+    settings.homepage = settings.homepage.trim();
+  }
+  if (!SEARCH_ENGINES.has(settings.searchEngine)) settings.searchEngine = 'google';
+  if (!LANGUAGES.has(settings.language)) settings.language = 'en';
+  const zoom = Number(settings.defaultZoom);
+  settings.defaultZoom = Number.isFinite(zoom) && zoom >= 0.25 && zoom <= 5
+    ? Math.round(zoom * 100) / 100
+    : 1;
+  const pages = Array.isArray(settings.startupPages) ? settings.startupPages : [];
+  const seen = new Set();
+  settings.startupPages = [];
+  for (const page of pages) {
+    if (typeof page !== 'string') continue;
+    const value = page.trim();
+    if (!/^(https?:|chrome:|rattle:|file:)/i.test(value) || seen.has(value)) continue;
+    seen.add(value);
+    settings.startupPages.push(value);
+    if (settings.startupPages.length >= 20) break;
+  }
+  if (typeof settings.downloadDirectory !== 'string') settings.downloadDirectory = '';
+  if (typeof settings.updateFeed !== 'string') settings.updateFeed = '';
+  for (const key of BOOLEAN_DEFAULT_FALSE) {
+    settings[key] = settings[key] === true || settings[key] === 'true';
+  }
+  for (const key of BOOLEAN_DEFAULT_TRUE) {
+    settings[key] = settings[key] !== false && settings[key] !== 'false';
+  }
+  return settings;
+}
+
+let lastStamp = 0;
+function stampTime() {
+  const now = Date.now();
+  lastStamp = now > lastStamp ? now : lastStamp + 1;
+  return lastStamp;
+}
+
+function defaultSyncTombstones() {
+  return { bookmarks: {}, extensions: {} };
+}
+
+function defaultState() {
+  return {
+    version: 1,
+    settings: { ...DEFAULT_SETTINGS },
+    bookmarks: [],
+    history: [],
+    downloads: [],
+    extensions: [],
+    shortcuts: [
+      { title: 'Web Store', url: 'https://chromewebstore.google.com/' },
+    ],
+    session: { tabs: [], activeIndex: 0, closed: [] },
+    favicons: {},
+    zoomLevels: {},
+    ai: require('./ai-service').sanitizeConfig({}),
+    account: null,
+    sync: { lastSyncedAt: 0, lastResult: '', accountHash: '' },
+    syncTombstones: defaultSyncTombstones(),
+  };
+}
+
+function makeId(prefix) {
+  return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function sanitizeUrl(url) {
+  const value = String(url || '');
+  return /^(https?:|file:|rattle:|view-source:)/i.test(value) ? value : null;
+}
+
+class Store {
+  constructor(filePath) {
+    this.filePath = filePath;
+    this.data = defaultState();
+    this._saveTimer = null;
+    // Bumped whenever bookmarks or cached favicons change so the shell can
+    // avoid re-sending those collections on every tab/navigation update.
+    this.collectionsVersion = 0;
+    this.load();
+  }
+
+  load() {
+    try {
+      const raw = fs.readFileSync(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const base = defaultState();
+      const settings = { ...base.settings, ...(parsed.settings || {}) };
+      // The old shared-folder (OneDrive/Dropbox) sync settings are no longer
+      // used; bookmarks and extensions sync directly with the installed
+      // Google Chrome profile.
+      delete settings.syncEnabled;
+      delete settings.syncDirectory;
+      sanitizeSettings(settings);
+      this.data = {
+        ...base,
+        ...parsed,
+        settings,
+        bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+        history: Array.isArray(parsed.history) ? parsed.history : [],
+        downloads: Array.isArray(parsed.downloads) ? parsed.downloads : [],
+        extensions: Array.isArray(parsed.extensions) ? parsed.extensions : [],
+        shortcuts: Array.isArray(parsed.shortcuts) ? parsed.shortcuts : base.shortcuts,
+        session: { ...base.session, ...(parsed.session || {}) },
+        favicons: {},
+        zoomLevels: {},
+        ai: require('./ai-service').sanitizeConfig(parsed.ai || {}),
+        account: require('./google-account').sanitizeAccount(parsed.account),
+        // Legacy shared-folder sync metadata is intentionally dropped; sync
+        // state now lives in chrome-sync-state.json (direct Chrome profile).
+        sync: { lastSyncedAt: 0, lastResult: '', accountHash: '' },
+        syncTombstones: defaultSyncTombstones(),
+      };
+      const parsedTombstones = parsed.syncTombstones && typeof parsed.syncTombstones === 'object'
+        ? parsed.syncTombstones
+        : {};
+      const restoreTombstones = (input, checkKey) => {
+        const out = {};
+        if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+        let count = 0;
+        for (const [key, value] of Object.entries(input)) {
+          if (!checkKey(key)) continue;
+          const ts = Number(value);
+          if (!Number.isFinite(ts) || ts <= 0) continue;
+          out[key] = Math.floor(ts);
+          count += 1;
+          if (count >= 5000) break;
+        }
+        return out;
+      };
+      this.data.syncTombstones = {
+        bookmarks: restoreTombstones(parsedTombstones.bookmarks, (url) => /^(https?:|file:|rattle:|view-source:)/i.test(url)),
+        extensions: restoreTombstones(parsedTombstones.extensions, (id) => /^[a-p]{32}$/.test(id)),
+      };
+      // Real favicons cached from sites the user actually visited (or from the
+      // site's own /favicon.ico). Only small image data URLs are accepted.
+      if (parsed.favicons && typeof parsed.favicons === 'object' && !Array.isArray(parsed.favicons)) {
+        for (const [host, entry] of Object.entries(parsed.favicons)) {
+          const data = entry && typeof entry.data === 'string' ? entry.data : '';
+          if (!/^[a-z0-9.-]+$/i.test(host) || !/^data:image\//i.test(data) || data.length > 32000) continue;
+          this.data.favicons[host.toLowerCase()] = { data, time: Number(entry.time) || 0 };
+        }
+      }
+      // Per-origin zoom levels (Chrome remembers zoom per site).
+      if (parsed.zoomLevels && typeof parsed.zoomLevels === 'object' && !Array.isArray(parsed.zoomLevels)) {
+        for (const [origin, factor] of Object.entries(parsed.zoomLevels)) {
+          const value = Number(factor);
+          if (/^(https?|file):/i.test(origin) && Number.isFinite(value) && value >= 0.25 && value <= 5) {
+            this.data.zoomLevels[origin] = Math.round(value * 100) / 100;
+          }
+        }
+      }
+      // A download that was still in progress when the app last exited can no
+      // longer be paused, resumed or cancelled. Mark it interrupted so it is
+      // not counted as active forever and can be cleared normally.
+      for (const entry of this.data.downloads) {
+        if (entry && entry.state === 'progressing') {
+          entry.state = 'interrupted';
+          entry.paused = false;
+          if (!entry.endTime) entry.endTime = Date.now();
+        }
+      }
+    } catch {
+      this.data = defaultState();
+    }
+  }
+
+  saveNow() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    try {
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      const tmp = `${this.filePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      fs.renameSync(tmp, this.filePath);
+    } catch (error) {
+      console.error('[store] save failed:', error.message);
+    }
+  }
+
+  save() {
+    if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => this.saveNow(), 120);
+  }
+
+  bumpCollections() {
+    this.collectionsVersion = (this.collectionsVersion || 0) + 1;
+    return this.collectionsVersion;
+  }
+
+  get settings() {
+    return this.data.settings;
+  }
+
+  updateSettings(patch) {
+    const allowed = new Set(Object.keys(DEFAULT_SETTINGS));
+    for (const [key, value] of Object.entries(patch || {})) {
+      if (allowed.has(key)) this.data.settings[key] = value;
+    }
+    // Sanitize enumerations and preference types.
+    sanitizeSettings(this.data.settings);
+    this.save();
+    return this.data.settings;
+  }
+
+  // ---------- History ----------
+  addHistory(url, title) {
+    if (!/^https?:\/\//i.test(url)) return null;
+    // Strictly increasing timestamps keep ordering deterministic when several
+    // visits happen in the same millisecond (common in automated runs).
+    let newest = 0;
+    for (const entry of this.data.history) {
+      if (entry.lastVisitTime > newest) newest = entry.lastVisitTime;
+    }
+    const now = Math.max(Date.now(), newest + 1);
+    const existing = this.data.history.find((entry) => entry.url === url);
+    if (existing) {
+      existing.lastVisitTime = now;
+      existing.visitCount = (existing.visitCount || 1) + 1;
+      if (title) existing.title = title;
+      this.save();
+      return existing;
+    }
+    const entry = {
+      id: makeId('h'),
+      url,
+      title: title || url,
+      lastVisitTime: now,
+      visitCount: 1,
+    };
+    this.data.history.unshift(entry);
+    if (this.data.history.length > 5000) this.data.history.length = 5000;
+    this.save();
+    return entry;
+  }
+
+  updateHistoryTitle(url, title) {
+    if (!title) return;
+    const entry = this.data.history.find((item) => item.url === url);
+    if (entry) {
+      entry.title = title;
+      this.save();
+    }
+  }
+
+  removeHistory(ids) {
+    const set = new Set(ids);
+    this.data.history = this.data.history.filter((entry) => !set.has(entry.id));
+    this.save();
+  }
+
+  clearHistory() {
+    this.data.history = [];
+    this.save();
+  }
+
+  searchHistory(query, limit = 8) {
+    const q = String(query || '').toLowerCase().trim();
+    const sorted = [...this.data.history].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+    if (!q) return sorted.slice(0, limit);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (const entry of sorted) {
+      const url = entry.url.toLowerCase();
+      const title = String(entry.title || '').toLowerCase();
+      let score = 0;
+      if (url.startsWith(q) || title.startsWith(q)) score = 3;
+      else if (url.includes(q) || title.includes(q)) score = 2;
+      else if (tokens.every((token) => url.includes(token) || title.includes(token))) score = 1;
+      if (score > 0) scored.push({ entry, score });
+    }
+    scored.sort((a, b) => b.score - a.score || b.entry.lastVisitTime - a.entry.lastVisitTime);
+    return scored.slice(0, limit).map((item) => item.entry);
+  }
+
+  // ---------- Bookmarks ----------
+  addBookmark({ url, title, folder = 'Bookmarks bar' }) {
+    const safe = sanitizeUrl(url);
+    if (!safe) throw new Error('Cannot bookmark this URL');
+    const existing = this.data.bookmarks.find((item) => item.url === safe);
+    if (existing) {
+      if (title) existing.title = title;
+      existing.updatedAt = stampTime();
+      if (this.data.syncTombstones && this.data.syncTombstones.bookmarks) delete this.data.syncTombstones.bookmarks[safe];
+      this.bumpCollections();
+      this.save();
+      return existing;
+    }
+    const stamp = stampTime();
+    const bookmark = {
+      id: makeId('b'),
+      url: safe,
+      title: title || safe,
+      folder,
+      dateAdded: stamp,
+      updatedAt: stamp,
+    };
+    this.data.bookmarks.unshift(bookmark);
+    if (this.data.syncTombstones && this.data.syncTombstones.bookmarks) delete this.data.syncTombstones.bookmarks[safe];
+    this.bumpCollections();
+    this.save();
+    return bookmark;
+  }
+
+  importBookmarks(entries) {
+    const existing = new Set((this.data.bookmarks || []).map((item) => item.url));
+    const tombstones = this.data.syncTombstones && this.data.syncTombstones.bookmarks
+      ? this.data.syncTombstones.bookmarks
+      : {};
+    const added = [];
+    for (const raw of Array.isArray(entries) ? entries : []) {
+      if (!raw) continue;
+      const url = sanitizeUrl(raw.url);
+      if (!url || existing.has(url) || tombstones[url]) continue;
+      const dateAdded = Number.isFinite(Number(raw.dateAdded)) && Number(raw.dateAdded) > 0
+        ? Math.floor(Number(raw.dateAdded))
+        : stampTime();
+      const bookmark = {
+        id: makeId('b'),
+        url,
+        title: String(raw.title || url).slice(0, 500),
+        folder: String(raw.folder || 'Bookmarks bar').slice(0, 200),
+        dateAdded,
+        updatedAt: Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0
+          ? Math.floor(Number(raw.updatedAt))
+          : dateAdded,
+      };
+      this.data.bookmarks.push(bookmark);
+      existing.add(url);
+      added.push(bookmark);
+    }
+    if (added.length) {
+      this.bumpCollections();
+      this.save();
+    }
+    return added.length;
+  }
+
+  removeBookmark(idOrUrl) {
+    const removed = this.data.bookmarks.filter((item) => item.id === idOrUrl || item.url === idOrUrl);
+    if (removed.length === 0) return;
+    const stamp = stampTime();
+    this.data.bookmarks = this.data.bookmarks.filter((item) => item.id !== idOrUrl && item.url !== idOrUrl);
+    if (!this.data.syncTombstones) this.data.syncTombstones = defaultSyncTombstones();
+    for (const item of removed) this.data.syncTombstones.bookmarks[item.url] = stamp;
+    this.bumpCollections();
+    this.save();
+  }
+
+  findBookmark(url) {
+    return this.data.bookmarks.find((item) => item.url === url) || null;
+  }
+
+  updateBookmark(id, patch) {
+    const item = this.data.bookmarks.find((entry) => entry.id === id);
+    if (!item) return null;
+    // Validate the URL before mutating the record so a rejected edit leaves the
+    // bookmark completely untouched (not even a partially applied title).
+    let nextUrl = null;
+    if (typeof patch.url === 'string') {
+      nextUrl = sanitizeUrl(patch.url);
+      if (!nextUrl) throw new Error('Cannot bookmark this URL');
+    }
+    const oldUrl = item.url;
+    if (typeof patch.title === 'string' && patch.title.trim()) item.title = patch.title.trim();
+    if (nextUrl) item.url = nextUrl;
+    const stamp = stampTime();
+    item.updatedAt = stamp;
+    if (!this.data.syncTombstones) this.data.syncTombstones = defaultSyncTombstones();
+    if (nextUrl && nextUrl !== oldUrl) this.data.syncTombstones.bookmarks[oldUrl] = stamp;
+    delete this.data.syncTombstones.bookmarks[item.url];
+    this.bumpCollections();
+    this.save();
+    return item;
+  }
+
+  searchBookmarks(query, limit = 5) {
+    const q = String(query || '').toLowerCase().trim();
+    const list = [...this.data.bookmarks].sort((a, b) => b.dateAdded - a.dateAdded);
+    if (!q) return list.slice(0, limit);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return list
+      .filter((item) => tokens.every((token) => item.url.toLowerCase().includes(token) || String(item.title).toLowerCase().includes(token)))
+      .slice(0, limit);
+  }
+
+  // ---------- Downloads ----------
+  addDownload(entry) {
+    const record = {
+      id: makeId('d'),
+      filename: entry.filename || 'download',
+      url: entry.url || '',
+      path: entry.path || '',
+      state: 'progressing',
+      totalBytes: entry.totalBytes || 0,
+      receivedBytes: 0,
+      startTime: Date.now(),
+      endTime: 0,
+      paused: false,
+      danger: Boolean(entry.danger),
+    };
+    this.data.downloads.unshift(record);
+    if (this.data.downloads.length > 200) this.data.downloads.length = 200;
+    this.save();
+    return record;
+  }
+
+  updateDownload(id, patch) {
+    const item = this.data.downloads.find((entry) => entry.id === id);
+    if (!item) return null;
+    Object.assign(item, patch);
+    this.save();
+    return item;
+  }
+
+  removeDownload(id) {
+    this.data.downloads = this.data.downloads.filter((item) => item.id !== id);
+    this.save();
+  }
+
+  clearDownloads() {
+    this.data.downloads = this.data.downloads.filter((item) => item.state === 'progressing');
+    this.save();
+  }
+
+  // ---------- Favicons ----------
+  setFavicons(entries) {
+    let changed = false;
+    for (const [host, dataUrl] of Object.entries(entries || {})) {
+      const key = String(host || '').toLowerCase();
+      if (!/^[a-z0-9.-]+$/.test(key)) continue;
+      if (typeof dataUrl !== 'string' || !/^data:image\//i.test(dataUrl) || dataUrl.length > 32000) continue;
+      const existing = this.data.favicons[key];
+      if (existing && existing.data === dataUrl) continue;
+      this.data.favicons[key] = { data: dataUrl, time: Date.now() };
+      changed = true;
+    }
+    if (!changed) return false;
+    this.bumpCollections();
+    // Keep the cache bounded: drop the oldest entries beyond 250.
+    const entriesList = Object.entries(this.data.favicons);
+    if (entriesList.length > 250) {
+      entriesList.sort((a, b) => (a[1].time || 0) - (b[1].time || 0));
+      for (const [oldKey] of entriesList.slice(0, entriesList.length - 250)) delete this.data.favicons[oldKey];
+    }
+    this.save();
+    return true;
+  }
+
+  setFavicon(host, dataUrl) {
+    return this.setFavicons({ [String(host || '').toLowerCase()]: dataUrl });
+  }
+
+  faviconMap() {
+    const result = {};
+    for (const [host, entry] of Object.entries(this.data.favicons || {})) {
+      if (entry && typeof entry.data === 'string') result[host] = entry.data;
+    }
+    return result;
+  }
+
+  // ---------- Per-origin zoom ----------
+  getZoom(origin) {
+    const value = Number(this.data.zoomLevels[origin]);
+    return Number.isFinite(value) && value >= 0.25 && value <= 5 ? value : 1;
+  }
+
+  setZoom(origin, factor) {
+    if (typeof origin !== 'string' || !/^(https?|file):/i.test(origin)) return;
+    const value = Math.round(Number(factor) * 100) / 100;
+    if (!Number.isFinite(value)) return;
+    if (Math.abs(value - 1) < 0.001) delete this.data.zoomLevels[origin];
+    else {
+      this.data.zoomLevels[origin] = Math.max(0.25, Math.min(5, value));
+      const keys = Object.keys(this.data.zoomLevels);
+      if (keys.length > 300) delete this.data.zoomLevels[keys[0]];
+    }
+    this.save();
+  }
+
+  // ---------- Shortcuts ----------
+  addShortcut({ title, url }) {
+    const safe = sanitizeUrl(url);
+    if (!safe) throw new Error('Invalid shortcut URL');
+    const host = (() => {
+      try { return new URL(safe).hostname.replace(/^www\./, ''); } catch { return safe; }
+    })();
+    const shortcut = { title: (title || host).trim(), url: safe };
+    const existing = this.data.shortcuts.findIndex((item) => item.url === safe);
+    if (existing >= 0) this.data.shortcuts.splice(existing, 1);
+    this.data.shortcuts.push(shortcut);
+    if (this.data.shortcuts.length > 10) this.data.shortcuts.shift();
+    this.save();
+    return shortcut;
+  }
+
+  removeShortcut(url) {
+    this.data.shortcuts = this.data.shortcuts.filter((item) => item.url !== url);
+    this.save();
+  }
+
+  // ---------- Session ----------
+  saveSession(session) {
+    this.data.session = {
+      tabs: (session.tabs || []).map((tab) => ({
+        url: normalizeSessionUrl(tab.url),
+        title: tab.title || '',
+        pinned: Boolean(tab.pinned),
+      })).filter((tab) => tab.url),
+      activeIndex: Number.isInteger(session.activeIndex) ? session.activeIndex : 0,
+      closed: (session.closed || []).slice(0, 25),
+    };
+    this.save();
+  }
+
+  snapshot() {
+    return {
+      settings: { ...this.data.settings },
+      bookmarks: [...this.data.bookmarks],
+      history: [...this.data.history],
+      downloads: [...this.data.downloads],
+      extensions: [...this.data.extensions],
+      shortcuts: [...this.data.shortcuts],
+      favicons: this.faviconMap(),
+      zoomLevels: { ...this.data.zoomLevels },
+      ai: { ...this.data.ai },
+      account: this.data.account ? { ...this.data.account } : null,
+    };
+  }
+
+  setAccount(account) {
+    this.data.account = require('./google-account').sanitizeAccount(account);
+    this.save();
+    return this.data.account;
+  }
+
+  // ---------- Extensions (sync-aware) ----------
+  upsertExtension(entry) {
+    if (!entry || typeof entry.id !== 'string') return null;
+    const stamp = stampTime();
+    const record = {
+      ...(entry || {}),
+      updatedAt: Number.isFinite(Number(entry.updatedAt)) && Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : stamp,
+    };
+    const index = this.data.extensions.findIndex((ext) => ext.id === record.id);
+    if (index >= 0) this.data.extensions[index] = { ...this.data.extensions[index], ...record };
+    else this.data.extensions.push(record);
+    if (!this.data.syncTombstones) this.data.syncTombstones = defaultSyncTombstones();
+    delete this.data.syncTombstones.extensions[record.id];
+    this.save();
+    return index >= 0 ? this.data.extensions[index] : record;
+  }
+
+  removeExtension(id) {
+    const found = this.data.extensions.find((ext) => ext.id === id);
+    if (!found) return null;
+    this.data.extensions = this.data.extensions.filter((ext) => ext.id !== id);
+    if (!this.data.syncTombstones) this.data.syncTombstones = defaultSyncTombstones();
+    this.data.syncTombstones.extensions[id] = stampTime();
+    this.save();
+    return found;
+  }
+
+  setExtensionEnabled(id, enabled) {
+    const ext = this.data.extensions.find((item) => item.id === id);
+    if (!ext) return null;
+    ext.enabled = Boolean(enabled);
+    ext.updatedAt = stampTime();
+    this.save();
+    return ext;
+  }
+
+  updateAiConfig(patch) {
+    this.data.ai = require('./ai-service').sanitizeConfig({ ...this.data.ai, ...(patch || {}) });
+    this.save();
+    return this.data.ai;
+  }
+}
+
+function normalizeSessionUrl(url) {
+  const value = String(url || '');
+  if (/^rattle:\/\/(newtab|unknown)/i.test(value)) return 'rattle://newtab/';
+  return sanitizeUrl(value);
+}
+
+module.exports = { Store, DEFAULT_SETTINGS, defaultState, makeId, stampTime };

@@ -1,0 +1,21 @@
+{
+  "name": "rattle-chrome",
+  "productName": "Rattle Chrome",
+  "version": "0.1.0",
+  "description": "A Chrome 159-inspired browser shell with a Rattle-dialect core",
+  "main": "src/main/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/unit.test.js test/rattle-parity.test.js test/crx.test.js test/password-vault.test.js test/translate.test.js test/safety.test.js test/update-service.test.js test/ai-service.test.js test/chrome-import.test.js test/chrome-sync.test.js",
+    "smoke": "node test/smoke.mjs",
+    "package": "electron-packager . \"Rattle Chrome\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=assets/icon.ico --extra-resource=../rattle-core/bin/rattle-browser-core.exe --electron-version=45.5.0+wvcus --electron-zip-dir=./vendor/ecs --ignore=\"^/(test|test-output|dist|vendor)(/|$)\" --ignore=\"^/scripts(/|$)\"",
+    "sign": "node scripts/evs-sign.mjs",
+    "postinstall": "node scripts/use-ecs-runtime.mjs",
+    "sync-rattle": "node scripts/sync-rattle.mjs"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "45.8.2"
+  }
+}

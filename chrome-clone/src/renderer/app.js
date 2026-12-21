@@ -1,0 +1,2110 @@
+'use strict';
+
+(() => {
+  const NS = 'http://www.w3.org/2000/svg';
+  const $ = (id) => document.getElementById(id);
+
+  const params = new URLSearchParams(window.location.search);
+  const isDemo = !window.browserAPI;
+  const api = window.browserAPI || createDemoApi();
+
+  // ---------------------------------------------------------------------
+  // DOM references
+  // ---------------------------------------------------------------------
+  const titlebar = $('titlebar');
+  const tabstrip = $('tabstrip');
+  const newTabBtn = $('newTabBtn');
+  const tabSearchBtn = $('tabSearchBtn');
+  const backBtn = $('backBtn');
+  const forwardBtn = $('forwardBtn');
+  const reloadBtn = $('reloadBtn');
+  const reloadIcon = $('reloadIcon');
+  const stopIcon = $('stopIcon');
+  const homeBtn = $('homeBtn');
+  const omnibox = $('omnibox');
+  const omniboxInput = $('omniboxInput');
+  const omniboxDropdown = $('omniboxDropdown');
+  const siteControlsBtn = $('siteControlsBtn');
+  const securityIcon = $('securityIcon');
+  const askGeminiBtn = $('askGeminiBtn');
+  const installPageBtn = $('installPageBtn');
+  const extensionsBtn = $('extensionsBtn');
+  const mediaBtn = $('mediaBtn');
+  const zoomChip = $('zoomChip');
+  const translateBtn = $('translateBtn');
+  const translateBubble = $('translateBubble');
+  const translateLang = $('translateLang');
+  const translateStatus = $('translateStatus');
+  const translateGo = $('translateGo');
+  const translateRestore = $('translateRestore');
+  const bookmarkStar = $('bookmarkStar');
+  const bookmarkStarIcon = $('bookmarkStarIcon');
+  const downloadsBtn = $('downloadsBtn');
+  const downloadsBadge = $('downloadsBadge');
+  const profileBtn = $('profileBtn');
+  const profileAvatar = $('profileAvatar');
+  const profileLabel = $('profileLabel');
+  const omniAiModeBtn = $('omniAiModeBtn');
+  const menuBtn = $('menuBtn');
+  const menu = $('menu');
+  const downloadsBubble = $('downloadsBubble');
+  const bookmarksBar = $('bookmarksBar');
+  const bookmarksAppsBtn = $('bookmarksAppsBtn');
+  const bookmarksItems = $('bookmarksItems');
+  const allBookmarksBtn = $('allBookmarksBtn');
+  const bookmarksOverflowBtn = $('bookmarksOverflowBtn');
+  const bookmarkOverflowMenu = $('bookmarkOverflowMenu');
+  const tabSearchPanel = $('tabSearchPanel');
+  const tabSearchInput = $('tabSearchInput');
+  const tabSearchList = $('tabSearchList');
+  const tabContextMenu = $('tabContextMenu');
+  const toast = $('toast');
+  const mockPage = $('mockPage');
+  const pageSnapshot = $('contentSnapshot');
+  const permissionPrompt = $('permissionPrompt');
+  const permissionTitle = $('permissionTitle');
+  const permissionBlock = $('permissionBlock');
+  const permissionAllow = $('permissionAllow');
+  const dangerPrompt = $('dangerPrompt');
+  const dangerDetail = $('dangerDetail');
+  const dangerDiscard = $('dangerDiscard');
+  const dangerKeep = $('dangerKeep');
+
+  // ---------------------------------------------------------------------
+  // Mutable UI state
+  // ---------------------------------------------------------------------
+  let state = null;
+  let omniboxFocused = false;
+  let omniboxReclaimGuardUntil = 0;
+  let dropdownOpen = false;
+  let suggestionItems = [];
+  let selectedSuggestion = 0;
+  let suggestionSeq = 0;
+  let suggestionTimer = null;
+  let suggestionText = '';
+
+  let menuOpen = false;
+  let menuStack = [];
+  let downloadsOpen = false;
+  let tabSearchOpen = false;
+  let tabSearchSelected = 0;
+  let contextMenuOpen = false;
+  let contextMenuMode = '';
+  let bookmarkOverflowOpen = false;
+  let overflowBookmarks = [];
+  let draggedTabId = null;
+  let tabsSignature = '';
+  let bookmarksSignature = null;
+  let toastTimer = null;
+  let lastActiveTabId = null;
+  let lastActiveUrl = null;
+  let overlayActive = false;
+  let overlaySeq = 0;
+  let permissionRequest = null;
+  let dangerRequest = null;
+  let translateOpen = false;
+  let translateBusy = false;
+  const TRANSLATE_LANGS = {
+    en: 'English', es: 'Spanish', fr: 'French', de: 'German', it: 'Italian', pt: 'Portuguese',
+    ru: 'Russian', ja: 'Japanese', ko: 'Korean', 'zh-CN': 'Chinese (Simplified)', ar: 'Arabic', hi: 'Hindi',
+  };
+
+  // ---------------------------------------------------------------------
+  // Small DOM helpers
+  // ---------------------------------------------------------------------
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function svgIcon(name, className = 'icon') {
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('class', className);
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS(NS, 'use');
+    use.setAttribute('href', `#${name}`);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function activeTab() {
+    if (!state) return null;
+    return state.tabs.find((tab) => tab.id === state.activeTabId) || null;
+  }
+
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.replace(/^www\./, '');
+    } catch {
+      return String(url || '');
+    }
+  }
+
+  function internalIconFor(tab) {
+    const match = /^rattle:\/\/([^/?#]+)/i.exec(tab.actualUrl || '');
+    if (!match) return null;
+    const host = match[1].toLowerCase();
+    const map = {
+      newtab: 'i-chrome-logo',
+      history: 'i-history',
+      downloads: 'i-download',
+      bookmarks: 'i-bookmark',
+      settings: 'i-settings',
+      extensions: 'i-puzzle',
+      version: 'i-info',
+      error: 'i-warning',
+      unknown: 'i-info',
+      'safe-browsing': 'i-warning',
+      'ai-mode': 'i-sparkle',
+      'password-manager': 'i-key',
+      passwords: 'i-key',
+    };
+    return map[host] || 'i-info';
+  }
+
+  function faviconFor(tab, wrapClass) {
+    const wrap = el('span', wrapClass);
+    const fallback = () => {
+      wrap.textContent = '';
+      wrap.appendChild(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-info' : 'i-globe', wrapClass === 'tab-favicon' ? 'icon icon-16' : 'icon'));
+    };
+    if (tab.favicon) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.draggable = false;
+      img.src = tab.favicon;
+      img.addEventListener('error', fallback, { once: true });
+      wrap.appendChild(img);
+    } else {
+      fallback();
+    }
+    return wrap;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function downloadStatusText(item) {
+    if (item.state === 'completed') return item.danger ? 'Done — kept' : 'Done';
+    if (item.state === 'blocked') return 'Blocked — dangerous file';
+    if (item.state === 'cancelled') return 'Cancelled';
+    if (item.state === 'interrupted') return 'Failed';
+    if (item.state === 'progressing') {
+      if (item.paused) return 'Paused';
+      if (item.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((item.receivedBytes / item.totalBytes) * 100));
+        return `${pct}% of ${formatBytes(item.totalBytes)}`;
+      }
+      return `${formatBytes(item.receivedBytes)} downloaded`;
+    }
+    return item.state || '';
+  }
+
+  function showToast(text) {
+    if (!text) return;
+    toast.textContent = text;
+    toast.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast.hidden = true;
+    }, 2400);
+  }
+
+  // ---------------------------------------------------------------------
+  // Popups vs. native tab view
+  // ---------------------------------------------------------------------
+  // The active tab is a native WebContentsView layered above this document, so
+  // HTML popups that extend past the browser chrome would be covered by it.
+  // While any popup is open, the main process hides the tab view and returns a
+  // snapshot of the page; the snapshot sits underneath the popup so it looks
+  // exactly like Chrome's overlays. Closing the last popup restores the live view.
+
+  function popupVisible() {
+    return !menu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
+      || !tabSearchPanel.hidden || !tabContextMenu.hidden || !permissionPrompt.hidden
+      || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden;
+  }
+
+  // ----- Translate bubble -----
+
+  function setTranslateStatus(text, busy) {
+    translateStatus.textContent = text || '';
+    translateBusy = Boolean(busy);
+    translateGo.disabled = translateBusy;
+    translateRestore.disabled = translateBusy;
+  }
+
+  function resetTranslateForTab(tab) {
+    const translated = tab && tab.translatedLang;
+    translateGo.hidden = Boolean(translated);
+    translateRestore.hidden = !translated;
+    if (translated) {
+      if (translateLang.querySelector(`option[value="${tab.translatedLang}"]`)) translateLang.value = tab.translatedLang;
+      setTranslateStatus(`Translated to ${TRANSLATE_LANGS[tab.translatedLang] || tab.translatedLang}`, false);
+    } else {
+      setTranslateStatus('', false);
+    }
+  }
+
+  function toggleTranslateBubble() {
+    if (translateOpen) {
+      translateOpen = false;
+      translateBubble.hidden = true;
+      return;
+    }
+    closePopups('translate');
+    closeDropdown();
+    translateOpen = true;
+    updateSnapshotPosition();
+    resetTranslateForTab(activeTab());
+    translateBubble.hidden = false;
+  }
+
+  function updateSnapshotPosition() {
+    if (!pageSnapshot) return;
+    const top = state && state.bookmarksBar ? 120 : 86;
+    pageSnapshot.style.top = `${top}px`;
+    if (permissionPrompt) permissionPrompt.style.top = `${top + 8}px`;
+    if (dangerPrompt) dangerPrompt.style.top = `${top + 8}px`;
+  }
+
+  // ----- Dangerous download confirmation (Safe Browsing) -----
+
+  async function answerDanger(keep) {
+    if (!dangerRequest) return;
+    const id = dangerRequest.id;
+    dangerDiscard.disabled = true;
+    dangerKeep.disabled = true;
+    try {
+      await api.dangerDecision(id, keep);
+    } catch {
+      showToast('Couldn’t record the download decision');
+    } finally {
+      dangerDiscard.disabled = false;
+      dangerKeep.disabled = false;
+    }
+  }
+
+  function showDangerPrompt(prompt) {
+    dangerRequest = prompt || null;
+    if (!prompt) {
+      dangerPrompt.hidden = true;
+      dangerDetail.textContent = '';
+      return;
+    }
+    dangerDetail.textContent = `${prompt.filename} can harm your device. Discard it unless you trust the source and want to keep it.`;
+    dangerDiscard.disabled = false;
+    dangerKeep.disabled = false;
+    updateSnapshotPosition();
+    dangerPrompt.hidden = false;
+  }
+
+  // ----- Chrome-style in-browser permission chip -----
+
+  async function answerPermission(allow) {
+    if (!permissionRequest) return;
+    const id = permissionRequest.id;
+    permissionBlock.disabled = true;
+    permissionAllow.disabled = true;
+    try {
+      await api.permissionDecision(id, allow);
+    } catch {
+      showToast('Couldn’t record the permission decision');
+    } finally {
+      permissionBlock.disabled = false;
+      permissionAllow.disabled = false;
+    }
+  }
+
+  function showPermissionPrompt(prompt) {
+    permissionRequest = prompt || null;
+    if (!prompt) {
+      permissionPrompt.hidden = true;
+      permissionTitle.textContent = '';
+      return;
+    }
+    permissionTitle.textContent = `${prompt.origin} wants to ${prompt.action}`;
+    permissionBlock.disabled = false;
+    permissionAllow.disabled = false;
+    updateSnapshotPosition();
+    permissionPrompt.hidden = false;
+  }
+
+  async function syncPageOverlay() {
+    if (isDemo) return;
+    const shouldShow = popupVisible();
+    if (shouldShow === overlayActive) {
+      if (shouldShow) updateSnapshotPosition();
+      return;
+    }
+    overlayActive = shouldShow;
+    const seq = ++overlaySeq;
+    if (!shouldShow) {
+      pageSnapshot.hidden = true;
+      pageSnapshot.removeAttribute('src');
+      try { await api.setOverlay(false); } catch { /* ignore */ }
+      return;
+    }
+    updateSnapshotPosition();
+    let dataUrl = null;
+    try { dataUrl = await api.setOverlay(true); } catch { dataUrl = null; }
+    if (seq !== overlaySeq || !overlayActive) return;
+    if (dataUrl) {
+      pageSnapshot.src = dataUrl;
+      pageSnapshot.hidden = false;
+      updateSnapshotPosition();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Receiving state
+  // ---------------------------------------------------------------------
+  function applyState(next, initial = false) {
+    if (!next) return;
+    const previousActive = state ? state.tabs.find((tab) => tab.id === state.activeTabId) : null;
+    const previousActiveId = state ? state.activeTabId : null;
+    const previousActiveUrl = previousActive ? previousActive.actualUrl : null;
+    const previousBookmarks = state ? state.bookmarks : [];
+    const previousFavicons = state ? state.favicons : {};
+    state = next;
+    // Main only resends bookmarks/favicons when the collections version
+    // changes; keep the last copy for regular tab/navigation state updates.
+    if (!Object.prototype.hasOwnProperty.call(state, 'bookmarks')) state.bookmarks = previousBookmarks;
+    if (!Object.prototype.hasOwnProperty.call(state, 'favicons')) state.favicons = previousFavicons;
+
+    document.documentElement.dataset.theme = state.theme;
+    document.body.classList.toggle('incognito', Boolean(state.incognito));
+
+    const stripUse = tabSearchBtn.querySelector('use');
+    if (stripUse) stripUse.setAttribute('href', state.incognito ? '#i-incognito' : '#i-chevron-down');
+    tabSearchBtn.title = state.incognito ? 'Incognito' : 'Tab search';
+
+    renderTabs();
+    renderBookmarksBar();
+    renderToolbar();
+    renderExtensionActions();
+    renderAccount();
+    updateSnapshotPosition();
+    if (translateOpen) resetTranslateForTab(activeTab());
+
+    const active = activeTab();
+    const activeChanged = previousActiveId !== state.activeTabId;
+    const navigated = previousActiveUrl !== (active ? active.actualUrl : null);
+
+    if (activeChanged) {
+      closePopups();
+      closeDropdown();
+      if (!omniboxFocused) syncOmniboxFromActive();
+    } else if (navigated && !omniboxFocused) {
+      syncOmniboxFromActive();
+    }
+
+    if (initial || activeChanged) {
+      lastActiveTabId = state.activeTabId;
+      lastActiveUrl = active ? active.actualUrl : null;
+    }
+
+    if (menuOpen) renderMenu();
+    if (downloadsOpen) renderDownloadsBubble();
+    if (tabSearchOpen) renderTabSearchList();
+
+    if (isDemo) setupMockPage();
+  }
+
+  function renderExtensionActions() {
+    const host = $('extensionActions');
+    if (!host) return;
+    host.textContent = '';
+    const exts = state && Array.isArray(state.extensions) ? state.extensions : [];
+    for (const ext of exts) {
+      if (!ext || !ext.enabled || !ext.hasAction || !ext.actionIcon) continue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'icon-btn extension-action-btn';
+      btn.title = ext.actionTitle || ext.name || 'Extension';
+      btn.setAttribute('aria-label', btn.title);
+      const img = document.createElement('img');
+      img.src = ext.actionIcon;
+      img.alt = '';
+      img.width = 18;
+      img.height = 18;
+      img.draggable = false;
+      btn.appendChild(img);
+      btn.addEventListener('click', () => {
+        api.command({ type: 'internal:action', action: 'extensions.action', payload: { id: ext.id } });
+      });
+      host.appendChild(btn);
+    }
+  }
+
+  function renderAccount() {
+    if (!profileAvatar) return;
+    const account = state && !state.incognito ? state.account : null;
+    const fallback = () => {
+      profileAvatar.textContent = '';
+      if (account) {
+        profileAvatar.textContent = String(account.name || account.email || '?').slice(0, 1).toUpperCase();
+      } else {
+        profileAvatar.appendChild(svgIcon('i-profile', 'icon icon-18'));
+      }
+    };
+    profileAvatar.textContent = '';
+    if (state && state.incognito) {
+      fallback();
+      profileBtn.title = 'Incognito window';
+      profileBtn.classList.remove('signed-out', 'signed-in');
+      if (profileLabel) profileLabel.textContent = '';
+      profileBtn.setAttribute('aria-label', 'Incognito window');
+    } else if (account) {
+      const label = account.name || account.email || 'Google account';
+      profileBtn.title = `${account.name || 'Google account'} (${account.email})`;
+      profileBtn.classList.remove('signed-out');
+      profileBtn.classList.add('signed-in');
+      if (profileLabel) profileLabel.textContent = '';
+      profileBtn.setAttribute('aria-label', label);
+      if (account.picture && /^https?:\/\//i.test(account.picture)) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.draggable = false;
+        img.src = account.picture;
+        img.addEventListener('error', fallback, { once: true });
+        profileAvatar.appendChild(img);
+      } else {
+        fallback();
+      }
+    } else {
+      fallback();
+      profileBtn.title = 'Sign in to Chrome';
+      profileBtn.classList.remove('signed-in');
+      profileBtn.classList.add('signed-out');
+      if (profileLabel) profileLabel.textContent = 'Sign in to Chrome?';
+      profileBtn.setAttribute('aria-label', 'Sign in to Chrome');
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Tab strip
+  // ---------------------------------------------------------------------
+  // Chrome shrinks unpinned tabs down to ~46px before the strip starts
+  // scrolling; pinned tabs keep their fixed 48px width.
+  const TAB_MAX_WIDTH = 240;
+  const TAB_MIN_WIDTH = 46;
+  const TAB_MARGIN = 2;
+  const PINNED_SLOT = 48 + TAB_MARGIN;
+  const TITLEBAR_RESERVED = 200;
+
+  function updateTabWidths() {
+    if (!state) return;
+    const tabs = state.tabs || [];
+    const pinned = tabs.filter((tab) => tab.isPinned).length;
+    const unpinned = tabs.length - pinned;
+    let width = TAB_MAX_WIDTH;
+    if (unpinned > 0) {
+      const available = Math.max(0, (titlebar ? titlebar.clientWidth : window.innerWidth) - TITLEBAR_RESERVED - 4);
+      const full = pinned * PINNED_SLOT + unpinned * (TAB_MAX_WIDTH + TAB_MARGIN);
+      if (full > available) {
+        const perTab = Math.floor((available - pinned * PINNED_SLOT) / unpinned) - TAB_MARGIN;
+        width = Math.max(TAB_MIN_WIDTH, Math.min(TAB_MAX_WIDTH, perTab));
+      }
+    }
+    const value = `${width}px`;
+    if (tabstrip.style.getPropertyValue('--tab-width') !== value) {
+      tabstrip.style.setProperty('--tab-width', value);
+    }
+    // Keep the active tab in view once the strip actually overflows.
+    const activeNode = tabstrip.querySelector('.tab.active');
+    if (activeNode) {
+      const nodeLeft = activeNode.offsetLeft;
+      const nodeRight = nodeLeft + activeNode.offsetWidth;
+      if (nodeLeft < tabstrip.scrollLeft) tabstrip.scrollLeft = nodeLeft;
+      else if (nodeRight > tabstrip.scrollLeft + tabstrip.clientWidth) {
+        tabstrip.scrollLeft = nodeRight - tabstrip.clientWidth;
+      }
+    }
+  }
+
+  function renderTabs() {
+    const signature = state.tabs.map((tab) => [
+      tab.id, tab.title, tab.favicon, tab.active ? 1 : 0, tab.isPinned ? 1 : 0,
+      tab.isLoading ? 1 : 0, tab.isAudible ? 1 : 0, tab.muted ? 1 : 0,
+      tab.isInternal ? tab.actualUrl : '',
+    ].join('~')).join('|');
+
+    // Keep drag indicator classes when the structure has not changed.
+    if (signature === tabsSignature) {
+      updateTabWidths();
+      if (translateOpen) resetTranslateForTab(activeTab());
+      return;
+    }
+    tabsSignature = signature;
+    tabstrip.textContent = '';
+
+    for (const tab of state.tabs) {
+      const node = el('div', 'tab');
+      node.dataset.id = tab.id;
+      node.dataset.url = tab.actualUrl || tab.url || '';
+      node.setAttribute('role', 'tab');
+      node.setAttribute('aria-selected', tab.active ? 'true' : 'false');
+      node.draggable = true;
+      node.title = tab.title;
+      if (tab.active) node.classList.add('active');
+      if (tab.isPinned) node.classList.add('pinned');
+      if (tab.isAudible) node.classList.add('audible');
+      if (tab.muted) node.classList.add('muted');
+
+      if (tab.isLoading && !tab.isPinned) {
+        const wrap = el('span', 'tab-favicon');
+        wrap.appendChild(el('span', 'loading-ring'));
+        node.appendChild(wrap);
+      } else {
+        node.appendChild(faviconFor(tab, 'tab-favicon'));
+      }
+
+      if (!tab.isPinned) {
+        node.appendChild(el('span', 'tab-title', tab.title || hostOf(tab.url) || 'New Tab'));
+        const audio = el('span', 'tab-audio');
+        audio.appendChild(svgIcon('i-volume', 'icon icon-14'));
+        node.appendChild(audio);
+        const close = el('button', 'tab-close');
+        close.type = 'button';
+        close.title = 'Close tab';
+        close.setAttribute('aria-label', `Close ${tab.title || 'tab'}`);
+        close.appendChild(svgIcon('i-close', 'icon icon-14'));
+        close.addEventListener('click', (event) => {
+          event.stopPropagation();
+          api.command({ type: 'tab:close', id: tab.id });
+        });
+        close.addEventListener('dblclick', (event) => event.stopPropagation());
+        node.appendChild(close);
+      }
+
+      node.addEventListener('click', () => {
+        if (tab.id !== state.activeTabId) {
+          closePopups();
+          api.command({ type: 'tab:activate', id: tab.id });
+        }
+      });
+      node.addEventListener('auxclick', (event) => {
+        if (event.button === 1) {
+          event.preventDefault();
+          api.command({ type: 'tab:close', id: tab.id });
+        }
+      });
+      node.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openTabContextMenu(tab.id, event.clientX, event.clientY);
+      });
+      node.addEventListener('dragstart', (event) => {
+        draggedTabId = tab.id;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', tab.id);
+        setTimeout(() => node.classList.add('dragging'), 0);
+      });
+      node.addEventListener('dragover', (event) => {
+        if (!draggedTabId || draggedTabId === tab.id) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        clearDropIndicators();
+        const rect = node.getBoundingClientRect();
+        node.classList.add(event.clientX < rect.left + rect.width / 2 ? 'drop-before' : 'drop-after');
+      });
+      node.addEventListener('drop', (event) => {
+        if (!draggedTabId || draggedTabId === tab.id) return;
+        event.preventDefault();
+        const after = node.classList.contains('drop-after');
+        completeTabDrop(tab.id, after);
+      });
+      node.addEventListener('dragend', () => {
+        node.classList.remove('dragging');
+        clearDropIndicators();
+        draggedTabId = null;
+      });
+
+      tabstrip.appendChild(node);
+    }
+
+    updateTabWidths();
+  }
+
+  function clearDropIndicators() {
+    for (const node of tabstrip.querySelectorAll('.drop-before, .drop-after, .dragging')) {
+      node.classList.remove('drop-before', 'drop-after', 'dragging');
+    }
+  }
+
+  function completeTabDrop(targetId, after) {
+    const from = state.tabs.findIndex((tab) => tab.id === draggedTabId);
+    const target = state.tabs.findIndex((tab) => tab.id === targetId);
+    clearDropIndicators();
+    if (from < 0 || target < 0) return;
+    let to = target + (after ? 1 : 0);
+    if (from < to) to -= 1;
+    to = Math.max(0, Math.min(to, state.tabs.length - 1));
+    const id = draggedTabId;
+    draggedTabId = null;
+    if (to !== from) api.command({ type: 'tab:move', id, index: to });
+  }
+
+  tabstrip.addEventListener('dragover', (event) => {
+    if (!draggedTabId || event.target !== tabstrip) return;
+    event.preventDefault();
+    clearDropIndicators();
+    const last = tabstrip.lastElementChild;
+    if (last) last.classList.add('drop-after');
+  });
+
+  tabstrip.addEventListener('drop', (event) => {
+    if (!draggedTabId || event.target !== tabstrip) return;
+    event.preventDefault();
+    const last = state.tabs[state.tabs.length - 1];
+    if (last && last.id !== draggedTabId) completeTabDrop(last.id, true);
+  });
+
+  // ---------------------------------------------------------------------
+  // Toolbar / omnibox decorations
+  // ---------------------------------------------------------------------
+  function renderToolbar() {
+    const tab = activeTab();
+    backBtn.disabled = !(tab && tab.canGoBack);
+    forwardBtn.disabled = !(tab && tab.canGoForward);
+
+    const loading = Boolean(tab && tab.isLoading);
+    reloadIcon.toggleAttribute('hidden', loading);
+    stopIcon.toggleAttribute('hidden', !loading);
+    reloadBtn.title = loading ? 'Stop loading (Esc)' : 'Reload (Ctrl+R)';
+    reloadBtn.setAttribute('aria-label', loading ? 'Stop loading' : 'Reload');
+    reloadBtn.dataset.mode = loading ? 'stop' : 'reload';
+    homeBtn.hidden = !(state.settings && state.settings.showHomeButton === true);
+    translateBtn.hidden = !(tab && tab.canTranslate);
+
+    updateOmniboxDecorations();
+
+    if (!omniboxFocused) syncOmniboxFromActive();
+
+    const hasDownloads = state.downloads && state.downloads.length > 0;
+    downloadsBtn.hidden = !hasDownloads;
+    if (hasDownloads && state.activeDownloads > 0) {
+      downloadsBadge.hidden = false;
+      downloadsBadge.textContent = String(state.activeDownloads);
+    } else {
+      downloadsBadge.hidden = true;
+    }
+
+    document.title = tab ? `${tab.title || 'New Tab'} - Rattle Chrome` : 'Rattle Chrome';
+  }
+
+  function syncOmniboxFromActive() {
+    // If the user is editing the address bar, a late state update (for example
+    // the active tab finishing its New Tab load) must never overwrite their
+    // text or leave the focus flags out of sync.
+    if (document.activeElement === omniboxInput) {
+      if (!omniboxFocused) {
+        omniboxFocused = true;
+        omnibox.classList.add('focused');
+      }
+      updateOmniboxDecorations();
+      updatePlaceholder();
+      return;
+    }
+    const tab = activeTab();
+    const value = tab && !tab.isNewTab ? tab.url : '';
+    if (omniboxInput.value !== value) omniboxInput.value = value;
+    updateOmniboxDecorations();
+    updatePlaceholder();
+  }
+
+  function updatePlaceholder() {
+    const tab = activeTab();
+    if (omniboxFocused && tab && tab.isNewTab && omniboxInput.value === '') {
+      omniboxInput.placeholder = 'Press Tab then enter to ask AI Mode';
+    } else {
+      const names = { google: 'Google', bing: 'Bing', duckduckgo: 'DuckDuckGo', yahoo: 'Yahoo', ecosia: 'Ecosia', brave: 'Brave' };
+      const engine = (state.settings && state.settings.searchEngine) || 'google';
+      omniboxInput.placeholder = `Search ${names[engine] || 'Google'} or type a URL`;
+    }
+  }
+
+  function updateOmniboxDecorations() {
+    const tab = activeTab();
+    if (!tab) return;
+
+    // Chrome swaps the tune/site-controls glyph for the coloured Google "G"
+    // while the omnibox is focused on an empty New Tab page, and shows the
+    // "AI Mode" chip inside the pill at the same time.
+    const showGoogle = Boolean(tab.isNewTab && omniboxFocused);
+    const securityUse = securityIcon.querySelector('use');
+    const iconHref = showGoogle ? '#i-google-g' : '#i-tune';
+    if (securityUse.getAttribute('href') !== iconHref) securityUse.setAttribute('href', iconHref);
+    securityIcon.classList.toggle('google-g', showGoogle);
+    securityIcon.style.color = !showGoogle && /^http:/i.test(tab.url) ? 'var(--text-secondary)' : '';
+    if (omniAiModeBtn) {
+      omniAiModeBtn.hidden = !(showGoogle && omniboxInput.value === '');
+    }
+
+    installPageBtn.hidden = !(tab.canBookmark && !tab.isNewTab && /^https:/i.test(tab.url));
+
+    if (tab.canBookmark && !tab.isNewTab) {
+      bookmarkStar.hidden = false;
+      bookmarkStar.classList.toggle('bookmarked', Boolean(tab.isBookmarked));
+      bookmarkStarIcon.setAttribute('href', tab.isBookmarked ? '#i-star-filled' : '#i-star');
+      bookmarkStar.title = tab.isBookmarked ? 'Edit bookmark (Ctrl+D)' : 'Bookmark this tab (Ctrl+D)';
+    } else {
+      bookmarkStar.hidden = true;
+    }
+
+    const zoom = tab.zoom || 1;
+    zoomChip.hidden = zoom === 1;
+    zoomChip.textContent = `${Math.round(zoom * 100)}%`;
+  }
+
+  // ---------------------------------------------------------------------
+  // Omnibox suggestions
+  // ---------------------------------------------------------------------
+  function looksLikeUrlInput(text) {
+    if (/\s/.test(text)) return false;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return true;
+    if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(text)) return true;
+    const authority = text.split(/[/?#]/, 1)[0];
+    if (authority.includes('@')) return false;
+    return /^[^/?#:]+\.[a-z]{2,63}(:\d+)?$/i.test(authority);
+  }
+
+  function buildSuggestionItems(result, text) {
+    const items = [];
+    const lowered = text.toLowerCase();
+    const urlLike = looksLikeUrlInput(text);
+
+    if (urlLike) {
+      items.push({ type: 'url', primary: text, secondary: 'Open URL', value: text });
+    }
+
+    const seenSearches = new Set();
+    for (const suggestion of result.searches || []) {
+      const key = String(suggestion).toLowerCase();
+      if (seenSearches.has(key)) continue;
+      seenSearches.add(key);
+      items.push({
+        type: 'search',
+        primary: suggestion,
+        secondary: suggestion.toLowerCase() === lowered ? 'Google Search' : '',
+        value: suggestion,
+      });
+      if (items.length >= (urlLike ? 5 : 6)) break;
+    }
+    if ((!result.searches || result.searches.length === 0) && !urlLike) {
+      items.push({ type: 'search', primary: text, secondary: 'Google Search', value: text });
+    }
+
+    const seenUrls = new Set(items.filter((item) => item.type === 'url').map((item) => item.value));
+    for (const entry of result.history || []) {
+      if (seenUrls.has(entry.url)) continue;
+      seenUrls.add(entry.url);
+      items.push({ type: 'history', primary: entry.title || entry.url, secondary: entry.url, url: entry.url });
+    }
+    for (const entry of result.bookmarks || []) {
+      if (seenUrls.has(entry.url)) continue;
+      seenUrls.add(entry.url);
+      items.push({ type: 'bookmark', primary: entry.title || entry.url, secondary: entry.url, url: entry.url });
+    }
+    return items.slice(0, 10);
+  }
+
+  function renderDropdown() {
+    omniboxDropdown.textContent = '';
+    if (!dropdownOpen || suggestionItems.length === 0) {
+      omniboxDropdown.hidden = true;
+      omniboxInput.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    omniboxDropdown.hidden = false;
+    omniboxInput.setAttribute('aria-expanded', 'true');
+    omniboxInput.setAttribute('aria-activedescendant', `omni-row-${selectedSuggestion}`);
+
+    suggestionItems.forEach((item, index) => {
+      const row = el('button', 'omni-row');
+      row.type = 'button';
+      row.id = `omni-row-${index}`;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', index === selectedSuggestion ? 'true' : 'false');
+      if (index === selectedSuggestion) row.classList.add('selected');
+
+      const leading = el('span', 'row-leading');
+      const iconName = item.type === 'search' ? 'i-search'
+        : item.type === 'url' ? 'i-globe'
+          : item.type === 'history' ? 'i-history' : 'i-bookmark';
+      leading.appendChild(svgIcon(iconName, 'icon icon-18'));
+      row.appendChild(leading);
+
+      const textWrap = el('span', 'row-text');
+      textWrap.appendChild(el('span', 'row-primary', item.primary));
+      if (item.secondary) textWrap.appendChild(el('span', 'row-secondary', item.secondary));
+      row.appendChild(textWrap);
+
+      if (item.type === 'history') row.appendChild(el('span', 'row-type', 'History'));
+      else if (item.type === 'bookmark') row.appendChild(el('span', 'row-type', 'Bookmark'));
+
+      row.addEventListener('mousedown', (event) => event.preventDefault());
+      row.addEventListener('mouseenter', () => {
+        selectedSuggestion = index;
+        updateSelectedRow();
+      });
+      row.addEventListener('click', () => chooseSuggestion(item));
+      omniboxDropdown.appendChild(row);
+    });
+  }
+
+  function updateSelectedRow() {
+    const rows = omniboxDropdown.querySelectorAll('.omni-row');
+    rows.forEach((row, index) => {
+      row.classList.toggle('selected', index === selectedSuggestion);
+      row.setAttribute('aria-selected', index === selectedSuggestion ? 'true' : 'false');
+    });
+    const selected = rows[selectedSuggestion];
+    if (selected) selected.scrollIntoView({ block: 'nearest' });
+    omniboxInput.setAttribute('aria-activedescendant', `omni-row-${selectedSuggestion}`);
+  }
+
+  function closeDropdown() {
+    dropdownOpen = false;
+    suggestionItems = [];
+    selectedSuggestion = 0;
+    omniboxDropdown.hidden = true;
+    omniboxInput.setAttribute('aria-expanded', 'false');
+    omniboxInput.removeAttribute('aria-activedescendant');
+  }
+
+  async function requestSuggestions(text) {
+    const seq = ++suggestionSeq;
+    suggestionText = text;
+    let result = { history: [], bookmarks: [], searches: [] };
+    try {
+      result = await api.suggest(text);
+    } catch {
+      result = { history: [], bookmarks: [], searches: [] };
+    }
+    if (seq !== suggestionSeq) return;
+    if (!omniboxFocused) return;
+    if (omniboxInput.value.trim() !== text.trim()) return;
+    suggestionItems = buildSuggestionItems(result, text);
+    selectedSuggestion = 0;
+    dropdownOpen = suggestionItems.length > 0;
+    renderDropdown();
+  }
+
+  function scheduleSuggestions(text) {
+    const trimmed = text.trim();
+    if (suggestionTimer) clearTimeout(suggestionTimer);
+    // Never leave rows for the previous query clickable/selectable while the
+    // debounced request for the new text is in flight: pressing Enter in that
+    // window must act on what the user actually typed.
+    if (dropdownOpen) closeDropdown();
+    if (!trimmed) {
+      suggestionSeq += 1;
+      closeDropdown();
+      return;
+    }
+    suggestionTimer = setTimeout(() => requestSuggestions(trimmed), 55);
+  }
+
+  function chooseSuggestion(item) {
+    closeDropdown();
+    omniboxInput.blur();
+    if (item.type === 'search') {
+      api.command({ type: 'nav:search', query: item.value });
+    } else if (item.type === 'url') {
+      api.command({ type: 'nav:go', input: item.value });
+    } else {
+      api.command({ type: 'nav:go', input: item.url });
+    }
+  }
+
+  function submitRawInput() {
+    const raw = omniboxInput.value;
+    if (!raw.trim()) {
+      omniboxInput.blur();
+      return;
+    }
+    closeDropdown();
+    omniboxInput.blur();
+    api.command({ type: 'nav:go', input: raw });
+  }
+
+  function focusOmnibox(select = true, query = null) {
+    closePopups();
+    const tab = activeTab();
+    if (query != null) omniboxInput.value = query;
+    else if (!omniboxFocused) omniboxInput.value = tab && !tab.isNewTab ? tab.url : '';
+    omniboxFocused = true;
+    omnibox.classList.add('focused');
+    omniboxInput.focus();
+    if (select) omniboxInput.select();
+    updatePlaceholder();
+    updateOmniboxDecorations();
+    if (omniboxInput.value.trim()) {
+      requestSuggestions(omniboxInput.value.trim());
+    } else {
+      closeDropdown();
+    }
+  }
+
+  omniboxInput.addEventListener('focus', () => {
+    omniboxFocused = true;
+    omnibox.classList.add('focused');
+    updatePlaceholder();
+    updateOmniboxDecorations();
+    const value = omniboxInput.value;
+    if (value) {
+      setTimeout(() => {
+        if (document.activeElement === omniboxInput) omniboxInput.select();
+      }, 0);
+      requestSuggestions(value.trim());
+    }
+  });
+
+  function releaseOmniboxFocus() {
+    if (!omniboxFocused) return;
+    omniboxFocused = false;
+    omnibox.classList.remove('focused');
+    if (suggestionTimer) clearTimeout(suggestionTimer);
+    suggestionSeq += 1;
+    closeDropdown();
+    syncOmniboxFromActive();
+  }
+
+  omniboxInput.addEventListener('blur', releaseOmniboxFocus);
+
+  // Moving focus into a tab's WebContentsView (for example clicking the New Tab
+  // search box) blurs the shell window without firing a DOM blur on the input.
+  // Treat that like Chrome treats leaving the omnibox: drop focus state and show
+  // the active tab's current URL again.
+  window.addEventListener('blur', () => {
+    // A newly opened tab can steal native focus for a moment while its
+    // WebContentsView becomes ready. The main process reclaims the omnibox in
+    // that window; ignore the transient blur so typed text is never discarded.
+    if (Date.now() < omniboxReclaimGuardUntil) return;
+    if (document.activeElement === omniboxInput) omniboxInput.blur();
+    releaseOmniboxFocus();
+  });
+
+  omniboxInput.addEventListener('input', () => {
+    updatePlaceholder();
+    updateOmniboxDecorations();
+    selectedSuggestion = 0;
+    scheduleSuggestions(omniboxInput.value);
+  });
+
+  omniboxInput.addEventListener('keydown', (event) => {
+    const key = event.key;
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      if (!dropdownOpen || suggestionItems.length === 0) {
+        if (key === 'ArrowDown' && omniboxInput.value.trim()) {
+          event.preventDefault();
+          requestSuggestions(omniboxInput.value.trim());
+        }
+        return;
+      }
+      event.preventDefault();
+      const delta = key === 'ArrowDown' ? 1 : -1;
+      selectedSuggestion = (selectedSuggestion + delta + suggestionItems.length) % suggestionItems.length;
+      updateSelectedRow();
+      return;
+    }
+    if (key === 'Enter') {
+      event.preventDefault();
+      if (dropdownOpen && suggestionItems[selectedSuggestion]) {
+        chooseSuggestion(suggestionItems[selectedSuggestion]);
+      } else {
+        submitRawInput();
+      }
+      return;
+    }
+    if (key === 'Escape') {
+      event.preventDefault();
+      if (suggestionTimer) clearTimeout(suggestionTimer);
+      suggestionSeq += 1;
+      closeDropdown();
+      omniboxInput.blur();
+      return;
+    }
+    if (key === 'Tab') {
+      const tab = activeTab();
+      // Chrome 159 shows an AI Mode hint on an empty New Tab omnibox; Tab there
+      // merely leaves the address bar in this prototype.
+      if (!dropdownOpen || suggestionItems.length === 0) {
+        if (tab && tab.isNewTab && omniboxInput.value === '') {
+          event.preventDefault();
+          omniboxInput.blur();
+        }
+        return;
+      }
+      event.preventDefault();
+      const delta = event.shiftKey ? -1 : 1;
+      selectedSuggestion = (selectedSuggestion + delta + suggestionItems.length) % suggestionItems.length;
+      updateSelectedRow();
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Toolbar buttons
+  // ---------------------------------------------------------------------
+  newTabBtn.addEventListener('click', () => api.command({ type: 'tab:new' }));
+  backBtn.addEventListener('click', () => api.command({ type: 'nav:back' }));
+  forwardBtn.addEventListener('click', () => api.command({ type: 'nav:forward' }));
+  reloadBtn.addEventListener('click', () => {
+    if (reloadBtn.dataset.mode === 'stop') api.command({ type: 'nav:stop' });
+    else api.command({ type: 'nav:reload' });
+  });
+  homeBtn.addEventListener('click', () => api.command({ type: 'nav:home' }));
+
+  siteControlsBtn.addEventListener('mousedown', (event) => event.preventDefault());
+  siteControlsBtn.addEventListener('click', () => {
+    if (contextMenuOpen && contextMenuMode === 'site') {
+      hideContextMenu();
+      return;
+    }
+    showSiteInfo();
+  });
+
+  askGeminiBtn.addEventListener('mousedown', (event) => event.preventDefault());
+  askGeminiBtn.addEventListener('click', () => {
+    closePopups();
+    api.command({ type: 'ai:open' });
+  });
+  if (omniAiModeBtn) {
+    omniAiModeBtn.addEventListener('mousedown', (event) => event.preventDefault());
+    omniAiModeBtn.addEventListener('click', () => {
+      closePopups();
+      api.command({ type: 'ai:open' });
+    });
+  }
+  installPageBtn.addEventListener('click', () => {
+    closePopups();
+    showToast('This page can’t be installed as an app yet.');
+  });
+  extensionsBtn.addEventListener('click', () => {
+    closePopups();
+    api.command({ type: 'nav:go', input: 'chrome://extensions/' });
+  });
+  mediaBtn.addEventListener('click', () => {
+    closePopups();
+    showToast('No media is playing');
+  });
+
+  permissionBlock.addEventListener('click', () => { answerPermission(false); });
+  permissionAllow.addEventListener('click', () => { answerPermission(true); });
+  dangerDiscard.addEventListener('click', () => { answerDanger(false); });
+  dangerKeep.addEventListener('click', () => { answerDanger(true); });
+  translateBtn.addEventListener('mousedown', (event) => event.preventDefault());
+  translateBtn.addEventListener('click', () => toggleTranslateBubble());
+  translateGo.addEventListener('click', () => {
+    if (translateBusy) return;
+    translateGo.hidden = true;
+    translateRestore.hidden = true;
+    setTranslateStatus('Translating…', true);
+    api.command({ type: 'translate:run', lang: translateLang.value });
+  });
+  translateRestore.addEventListener('click', () => {
+    if (translateBusy) return;
+    setTranslateStatus('Showing original…', true);
+    api.command({ type: 'translate:restore' });
+  });
+  bookmarkStar.addEventListener('click', () => api.command({ type: 'bookmark:toggle' }));
+  zoomChip.addEventListener('click', () => api.command({ type: 'zoom:reset' }));
+  profileBtn.addEventListener('click', () => {
+    closePopups();
+    api.command({ type: 'nav:go', input: 'chrome://settings/' });
+  });
+  allBookmarksBtn.addEventListener('click', () => {
+    closePopups();
+    api.command({ type: 'nav:go', input: 'chrome://bookmarks/' });
+  });
+  bookmarksAppsBtn.addEventListener('click', () => {
+    const rect = bookmarksAppsBtn.getBoundingClientRect();
+    showContextMenuAt(rect.left, rect.bottom + 4, [
+      { label: 'Gmail', icon: 'i-globe', action: () => api.command({ type: 'nav:go', input: 'https://mail.google.com/' }) },
+      { label: 'Drive', icon: 'i-globe', action: () => api.command({ type: 'nav:go', input: 'https://drive.google.com/' }) },
+      { label: 'YouTube', icon: 'i-globe', action: () => api.command({ type: 'nav:go', input: 'https://www.youtube.com/' }) },
+      { label: 'Maps', icon: 'i-globe', action: () => api.command({ type: 'nav:go', input: 'https://maps.google.com/' }) },
+      { sep: true },
+      { label: 'Search', icon: 'i-search', action: () => api.command({ type: 'nav:go', input: 'https://www.google.com/' }) },
+    ], 'apps');
+  });
+  bookmarksOverflowBtn.addEventListener('click', () => {
+    if (bookmarkOverflowOpen) {
+      hideBookmarkOverflow();
+      return;
+    }
+    openBookmarkOverflow();
+  });
+
+  // ---------------------------------------------------------------------
+  // Bookmarks bar
+  // ---------------------------------------------------------------------
+  function bookmarkOrderValue(bookmark) {
+    const position = Number(bookmark && bookmark.chromePosition);
+    return Number.isFinite(position) && position >= 0 ? position : null;
+  }
+
+  function barBookmarkFavicon(bookmark) {
+    const wrap = el('span', 'bookmark-favicon');
+    const host = hostOf(bookmark.url).toLowerCase();
+    const data = state.favicons && typeof state.favicons[host] === 'string'
+      ? state.favicons[host]
+      : '';
+    const fallback = () => {
+      wrap.textContent = '';
+      wrap.appendChild(svgIcon('i-globe', 'icon icon-16'));
+    };
+    if (/^data:image\//i.test(data)) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.draggable = false;
+      img.src = data;
+      img.addEventListener('error', fallback, { once: true });
+      wrap.appendChild(img);
+    } else {
+      fallback();
+    }
+    return wrap;
+  }
+
+  function createBookmarkChip(bookmark) {
+    const chip = el('button', 'bookmark-chip');
+    chip.type = 'button';
+    chip.title = `${bookmark.title}\n${bookmark.url}`;
+    chip.appendChild(barBookmarkFavicon(bookmark));
+    chip.appendChild(el('span', '', bookmark.title || bookmark.url));
+    chip.addEventListener('click', () => {
+      closePopups();
+      api.command({ type: 'nav:go', input: bookmark.url });
+    });
+    chip.addEventListener('auxclick', (event) => {
+      if (event.button === 1) {
+        event.preventDefault();
+        api.command({ type: 'tab:new', url: bookmark.url, background: true });
+      }
+    });
+    chip.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      openBookmarkContextMenu(bookmark, event.clientX, event.clientY);
+    });
+    return chip;
+  }
+
+  function hideBookmarkOverflow() {
+    bookmarkOverflowOpen = false;
+    bookmarkOverflowMenu.hidden = true;
+    bookmarkOverflowMenu.textContent = '';
+  }
+
+  function openBookmarkOverflow() {
+    if (!overflowBookmarks.length) return;
+    closePopups('overflow');
+    bookmarkOverflowMenu.textContent = '';
+    for (const bookmark of overflowBookmarks) {
+      const item = el('button', 'bookmark-overflow-item');
+      item.type = 'button';
+      item.title = bookmark.url;
+      item.appendChild(barBookmarkFavicon(bookmark));
+      item.appendChild(el('span', '', bookmark.title || bookmark.url));
+      item.addEventListener('click', () => {
+        closePopups();
+        api.command({ type: 'nav:go', input: bookmark.url });
+      });
+      item.addEventListener('auxclick', (event) => {
+        if (event.button === 1) {
+          event.preventDefault();
+          closePopups();
+          api.command({ type: 'tab:new', url: bookmark.url, background: true });
+        }
+      });
+      item.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openBookmarkContextMenu(bookmark, event.clientX, event.clientY);
+      });
+      bookmarkOverflowMenu.appendChild(item);
+    }
+    bookmarkOverflowMenu.hidden = false;
+    bookmarkOverflowOpen = true;
+    const anchor = bookmarksOverflowBtn.getBoundingClientRect();
+    const rect = bookmarkOverflowMenu.getBoundingClientRect();
+    const left = Math.max(4, Math.min(anchor.left, window.innerWidth - rect.width - 6));
+    const top = Math.max(4, Math.min(anchor.bottom + 3, window.innerHeight - rect.height - 6));
+    bookmarkOverflowMenu.style.left = `${left}px`;
+    bookmarkOverflowMenu.style.top = `${top}px`;
+  }
+
+  function renderBookmarksBar(force = false) {
+    const visible = Boolean(state.bookmarksBar);
+    bookmarksBar.hidden = !visible;
+    if (!visible) {
+      if (bookmarkOverflowOpen) hideBookmarkOverflow();
+      bookmarksOverflowBtn.hidden = true;
+      return;
+    }
+
+    const folderOf = (item) => String(item.folder || 'Bookmarks bar').replace(/\\/g, '/').trim() || 'Bookmarks bar';
+    const barBookmarks = state.bookmarks
+      .filter((item) => folderOf(item) === 'Bookmarks bar')
+      .sort((a, b) => {
+        const ap = bookmarkOrderValue(a);
+        const bp = bookmarkOrderValue(b);
+        if (ap !== null && bp !== null) return ap - bp;
+        if (ap !== null) return -1;
+        if (bp !== null) return 1;
+        return (Number(b.dateAdded) || 0) - (Number(a.dateAdded) || 0);
+      });
+    const faviconSig = Object.keys(state.favicons || {})
+      .sort()
+      .map((key) => `${key}:${String(state.favicons[key] || '').length}`)
+      .join(',');
+    const signature = `${barBookmarks.map((item) => `${item.id}~${item.title}~${item.url}~${item.folder}`).join('|')}#${faviconSig}`;
+    if (!force && signature === bookmarksSignature) return;
+    bookmarksSignature = signature;
+    if (bookmarkOverflowOpen) hideBookmarkOverflow();
+    bookmarksItems.textContent = '';
+    overflowBookmarks = [];
+
+    if (barBookmarks.length === 0) {
+      bookmarksOverflowBtn.hidden = true;
+      bookmarksItems.appendChild(el('span', 'bookmarks-empty', 'For quick access, place your bookmarks here on the bookmarks bar.'));
+      return;
+    }
+
+    const chips = barBookmarks.map(createBookmarkChip);
+    const measure = el('div', 'bookmarks-measure');
+    for (const chip of chips) measure.appendChild(chip);
+    document.body.appendChild(measure);
+    const widths = chips.map((chip) => Math.ceil(chip.getBoundingClientRect().width) || 28);
+    measure.remove();
+
+    const gap = 2;
+    const barStyle = getComputedStyle(bookmarksBar);
+    const padding = (parseFloat(barStyle.paddingLeft) || 0) + (parseFloat(barStyle.paddingRight) || 0);
+    const allWidth = Math.ceil(allBookmarksBtn.getBoundingClientRect().width) || 112;
+    const fixedWidth = bookmarksAppsBtn.getBoundingClientRect().width + 4 + 12 + 12 + allWidth;
+    const totalWidth = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * gap;
+    const fitsAll = totalWidth <= bookmarksBar.clientWidth - padding - fixedWidth - 4;
+    let visibleCount = widths.length;
+    if (!fitsAll) {
+      const available = bookmarksBar.clientWidth - padding - fixedWidth - 30 - 8;
+      let used = 0;
+      visibleCount = 0;
+      for (const width of widths) {
+        const add = width + (visibleCount ? gap : 0);
+        if (visibleCount === 0 || used + add <= available) {
+          used += add;
+          visibleCount += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    for (let i = 0; i < visibleCount; i += 1) bookmarksItems.appendChild(chips[i]);
+    overflowBookmarks = barBookmarks.slice(visibleCount);
+    bookmarksOverflowBtn.hidden = overflowBookmarks.length === 0;
+  }
+
+  // ---------------------------------------------------------------------
+  // Popup management
+  // ---------------------------------------------------------------------
+  function closePopups(except = '') {
+    if (except !== 'menu' && menuOpen) {
+      menuOpen = false;
+      menuStack = [];
+      menu.hidden = true;
+    }
+    if (except !== 'downloads' && downloadsOpen) {
+      downloadsOpen = false;
+      downloadsBubble.hidden = true;
+    }
+    if (except !== 'tab-search' && tabSearchOpen) {
+      tabSearchOpen = false;
+      tabSearchPanel.hidden = true;
+    }
+    if (except !== 'context' && contextMenuOpen) {
+      hideContextMenu();
+    }
+    if (except !== 'overflow' && bookmarkOverflowOpen) hideBookmarkOverflow();
+    if (except !== 'translate' && translateOpen) {
+      translateOpen = false;
+      translateBubble.hidden = true;
+    }
+  }
+
+  function hideContextMenu() {
+    contextMenuOpen = false;
+    contextMenuMode = '';
+    tabContextMenu.hidden = true;
+    tabContextMenu.textContent = '';
+  }
+
+  // ---------------------------------------------------------------------
+  // Main menu
+  // ---------------------------------------------------------------------
+  function submenuModels() {
+    const incognito = Boolean(state && state.incognito);
+    return {
+      history: [
+        { label: 'History', icon: 'i-history', shortcut: 'Ctrl+H', action: 'history' },
+        { label: 'Recently closed', icon: 'i-window', action: 'reopen' },
+        { label: 'Tabs from other devices', icon: 'i-globe', disabled: true },
+        { sep: true },
+        { label: 'Clear browsing data…', icon: 'i-trash', shortcut: 'Ctrl+Shift+Del', action: 'clear-data' },
+      ],
+      bookmarks: [
+        { label: 'Bookmark this tab', icon: 'i-star', shortcut: 'Ctrl+D', action: 'bookmark-tab' },
+        { label: 'Bookmark all tabs', icon: 'i-bookmark', shortcut: 'Ctrl+Shift+D', action: 'bookmark-all' },
+        { sep: true },
+        { label: 'Bookmark manager', icon: 'i-folder', shortcut: 'Ctrl+Shift+O', action: 'bookmarks' },
+        { label: 'Reading list', icon: 'i-bookmark', disabled: true },
+      ],
+      share: [
+        { label: 'Save page as…', icon: 'i-download', shortcut: 'Ctrl+S', action: 'save-page' },
+        { label: 'Create QR Code for this page', icon: 'i-share', disabled: true },
+      ],
+      'more-tools': [
+        { label: 'Save page as…', icon: 'i-download', shortcut: 'Ctrl+S', action: 'save-page' },
+        { label: 'Translate…', icon: 'i-translate', action: 'translate' },
+        { label: 'AI Mode', icon: 'i-sparkle', action: 'ai-mode' },
+        { label: 'Create shortcut…', icon: 'i-window', disabled: true },
+        { label: 'Clear browsing data…', icon: 'i-trash', shortcut: 'Ctrl+Shift+Del', action: 'clear-data' },
+        { sep: true },
+        { label: 'Developer tools', icon: 'i-code', shortcut: 'Ctrl+Shift+I', action: 'devtools' },
+      ],
+      edit: [
+        { label: 'Cut', icon: 'i-cut', shortcut: 'Ctrl+X', action: 'edit-cut' },
+        { label: 'Copy', icon: 'i-copy', shortcut: 'Ctrl+C', action: 'edit-copy' },
+        { label: 'Paste', icon: 'i-paste', shortcut: 'Ctrl+V', action: 'edit-paste' },
+        { sep: true },
+        { label: 'Select all', icon: 'i-window', shortcut: 'Ctrl+A', action: 'edit-select-all' },
+      ],
+      help: [
+        { label: 'Chrome help', icon: 'i-help', action: 'help' },
+        { label: 'About Rattle Chrome', icon: 'i-info', action: 'about' },
+      ],
+    };
+  }
+
+  function rootMenuModel() {
+    const incognito = Boolean(state && state.incognito);
+    return [
+      { kind: 'profile' },
+      { sep: true },
+      { label: 'New tab', icon: 'i-plus', shortcut: 'Ctrl+T', action: 'new-tab' },
+      { label: 'New window', icon: 'i-window', shortcut: 'Ctrl+N', action: 'new-window' },
+      { label: 'New Incognito window', icon: 'i-incognito', shortcut: 'Ctrl+Shift+N', action: 'new-incognito' },
+      { sep: true },
+      { label: 'History', icon: 'i-history', submenu: 'history' },
+      { label: 'Downloads', icon: 'i-download', shortcut: 'Ctrl+J', action: 'downloads' },
+      { label: 'Bookmarks and lists', icon: 'i-bookmark', submenu: 'bookmarks' },
+      { label: 'Extensions', icon: 'i-puzzle', submenu: 'extensions' },
+      { label: 'Password Manager', icon: 'i-key', action: 'passwords' },
+      { sep: true },
+      { kind: 'zoom' },
+      { label: 'Print…', icon: 'i-print', shortcut: 'Ctrl+P', action: 'print' },
+      { label: 'Cast, save, and share', icon: 'i-share', submenu: 'share' },
+      { label: 'More tools', icon: 'i-tools', submenu: 'more-tools' },
+      { label: 'Edit', icon: 'i-copy', submenu: 'edit' },
+      { sep: true },
+      { label: 'Help', icon: 'i-help', submenu: 'help' },
+      { label: 'Settings', icon: 'i-settings', action: 'settings' },
+      { label: incognito ? 'Exit Incognito' : 'Exit', icon: 'i-exit', action: incognito ? 'close-window' : 'exit' },
+    ];
+  }
+
+  function buildMenuItem(item) {
+    const node = el('div', 'menu-item');
+    node.setAttribute('role', 'menuitem');
+    if (item.disabled) node.classList.add('disabled');
+    node.appendChild(svgIcon(item.icon || 'i-info', 'icon'));
+    node.appendChild(el('span', 'menu-label', item.label));
+    if (item.shortcut) node.appendChild(el('span', 'menu-shortcut', item.shortcut));
+    if (item.submenu) node.appendChild(svgIcon('i-chevron-right', 'menu-sub-arrow'));
+    node.addEventListener('click', () => {
+      if (item.disabled) return;
+      if (item.submenu) {
+        menuStack.push({ key: item.submenu, label: item.label });
+        renderMenu();
+        return;
+      }
+      handleMenuAction(item.action);
+    });
+    return node;
+  }
+
+  function renderMenu() {
+    if (!menuOpen) {
+      menu.hidden = true;
+      return;
+    }
+    menu.hidden = false;
+    menu.textContent = '';
+
+    if (menuStack.length > 0) {
+      const top = menuStack[menuStack.length - 1];
+      const back = el('div', 'menu-item');
+      back.appendChild(svgIcon('i-chevron-left', 'icon'));
+      back.appendChild(el('span', 'menu-label', top.label));
+      back.addEventListener('click', () => {
+        menuStack.pop();
+        renderMenu();
+      });
+      menu.appendChild(back);
+      menu.appendChild(el('div', 'menu-separator'));
+      const models = submenuModels();
+      const extensionMenu = [
+        { label: 'Manage Extensions', icon: 'i-puzzle', action: 'extensions' },
+        { label: 'Visit Chrome Web Store', icon: 'i-globe', action: 'webstore' },
+      ];
+      const items = top.key === 'extensions' ? extensionMenu : (models[top.key] || []);
+      for (const item of items) {
+        if (item.sep) menu.appendChild(el('div', 'menu-separator'));
+        else menu.appendChild(buildMenuItem(item));
+      }
+      return;
+    }
+
+    for (const item of rootMenuModel()) {
+      if (item.sep) {
+        menu.appendChild(el('div', 'menu-separator'));
+        continue;
+      }
+      if (item.kind === 'profile') {
+        const profile = el('div', 'menu-profile');
+        const avatar = el('span', 'menu-profile-avatar');
+        const account = state.incognito ? null : state.account;
+        avatar.appendChild(svgIcon(state.incognito ? 'i-incognito' : 'i-profile', 'icon icon-20'));
+        profile.appendChild(avatar);
+        const textWrap = el('span', 'menu-profile-text');
+        const profileTitle = state.incognito ? 'You’re browsing privately' : (account ? (account.name || 'Your Google account') : 'Your Chrome');
+        const profileSub = state.incognito ? 'Incognito window' : (account ? account.email : 'Sign in to Chrome');
+        textWrap.appendChild(el('span', 'menu-profile-title', profileTitle));
+        textWrap.appendChild(el('span', 'menu-profile-sub', profileSub));
+        profile.appendChild(textWrap);
+        profile.appendChild(svgIcon('i-chevron-right', 'menu-sub-arrow'));
+        profile.addEventListener('click', () => handleMenuAction('settings'));
+        menu.appendChild(profile);
+        continue;
+      }
+      if (item.kind === 'zoom') {
+        const row = el('div', 'menu-zoom');
+        const minus = el('button', 'zoom-btn', '−');
+        minus.type = 'button';
+        minus.title = 'Zoom out';
+        minus.addEventListener('click', (event) => {
+          event.stopPropagation();
+          api.command({ type: 'zoom:out' });
+        });
+        const value = el('span', 'zoom-value', `${Math.round((state.activeZoom || 1) * 100)}%`);
+        const plus = el('button', 'zoom-btn', '+');
+        plus.type = 'button';
+        plus.title = 'Zoom in';
+        plus.addEventListener('click', (event) => {
+          event.stopPropagation();
+          api.command({ type: 'zoom:in' });
+        });
+        const full = el('button', 'zoom-full');
+        full.type = 'button';
+        full.title = state.window && state.window.fullScreen ? 'Exit full screen' : 'Full screen';
+        full.appendChild(svgIcon('i-fullscreen', 'icon icon-18'));
+        full.addEventListener('click', (event) => {
+          event.stopPropagation();
+          api.command({ type: 'window:fullscreen' });
+        });
+        const reset = el('button', 'zoom-btn', '0');
+        reset.hidden = true;
+        row.append(minus, value, plus, full, reset);
+        menu.appendChild(row);
+        continue;
+      }
+      menu.appendChild(buildMenuItem(item));
+    }
+  }
+
+  function handleMenuAction(action) {
+    switch (action) {
+      case 'new-tab': closePopups(); api.command({ type: 'tab:new' }); return;
+      case 'new-window': closePopups(); api.command({ type: 'window:new' }); return;
+      case 'new-incognito': closePopups(); api.command({ type: 'window:incognito' }); return;
+      case 'history': closePopups(); api.command({ type: 'nav:go', input: 'chrome://history/' }); return;
+      case 'downloads': closePopups(); api.command({ type: 'nav:go', input: 'chrome://downloads/' }); return;
+      case 'bookmarks': closePopups(); api.command({ type: 'nav:go', input: 'chrome://bookmarks/' }); return;
+      case 'extensions': closePopups(); api.command({ type: 'nav:go', input: 'chrome://extensions/' }); return;
+      case 'passwords': closePopups(); api.command({ type: 'nav:go', input: 'chrome://password-manager/' }); return;
+      case 'translate':
+        closePopups();
+        if (activeTab() && activeTab().canTranslate) toggleTranslateBubble();
+        return;
+      case 'ai-mode': closePopups(); api.command({ type: 'ai:open' }); return;
+      case 'settings': closePopups(); api.command({ type: 'nav:go', input: 'chrome://settings/' }); return;
+      case 'about': closePopups(); api.command({ type: 'nav:go', input: 'chrome://version/' }); return;
+      case 'help': closePopups(); api.command({ type: 'nav:go', input: 'https://support.google.com/chrome' }); return;
+      case 'webstore': closePopups(); api.command({ type: 'nav:go', input: 'https://chromewebstore.google.com/' }); return;
+      case 'print': closePopups(); api.command({ type: 'window:print' }); return;
+      case 'save-page': closePopups(); api.command({ type: 'window:save-page' }); return;
+      case 'clear-data': closePopups(); api.command({ type: 'page:clear-data' }); return;
+      case 'devtools': closePopups(); api.command({ type: 'window:devtools' }); return;
+      case 'bookmark-tab': closePopups(); api.command({ type: 'bookmark:toggle' }); return;
+      case 'bookmark-all': closePopups(); api.command({ type: 'bookmark:all' }); return;
+      case 'reopen': closePopups(); api.command({ type: 'tab:reopen' }); return;
+      case 'edit-cut': closePopups(); api.command({ type: 'edit:cut' }); return;
+      case 'edit-copy': closePopups(); api.command({ type: 'edit:copy' }); return;
+      case 'edit-paste': closePopups(); api.command({ type: 'edit:paste' }); return;
+      case 'edit-select-all': closePopups(); api.command({ type: 'edit:select-all' }); return;
+      case 'exit': closePopups(); api.command({ type: 'window:exit' }); return;
+      case 'close-window': closePopups(); api.command({ type: 'window:close' }); return;
+      default: closePopups();
+    }
+  }
+
+  menuBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (menuOpen) {
+      closePopups();
+      return;
+    }
+    closePopups('menu');
+    menuOpen = true;
+    menuStack = [];
+    renderMenu();
+  });
+
+  // ---------------------------------------------------------------------
+  // Downloads bubble
+  // ---------------------------------------------------------------------
+  function renderDownloadsBubble() {
+    if (!downloadsOpen) {
+      downloadsBubble.hidden = true;
+      return;
+    }
+    downloadsBubble.hidden = false;
+    downloadsBubble.textContent = '';
+    const downloads = state.downloads || [];
+
+    const head = el('div', 'downloads-head');
+    head.appendChild(el('span', '', 'Downloads'));
+    const clear = el('button', 'download-link', 'Clear all');
+    clear.type = 'button';
+    clear.addEventListener('click', () => api.command({ type: 'downloads:clear' }));
+    head.appendChild(clear);
+    downloadsBubble.appendChild(head);
+
+    if (downloads.length === 0) {
+      downloadsBubble.appendChild(el('div', 'downloads-empty', 'Files you download will appear here.'));
+      return;
+    }
+
+    for (const item of downloads.slice(0, 5)) {
+      const row = el('div', 'download-row');
+      const icon = el('span', 'download-icon');
+      icon.appendChild(svgIcon('i-download', 'icon icon-18'));
+      row.appendChild(icon);
+
+      const meta = el('div', 'download-meta');
+      const name = el('div', 'download-name', item.filename);
+      name.title = item.path || item.filename;
+      if (item.state === 'completed' && item.path) {
+        name.style.cursor = 'pointer';
+        name.addEventListener('click', () => api.command({ type: 'downloads:open', id: item.id }));
+      }
+      meta.appendChild(name);
+      meta.appendChild(el('div', 'download-status', downloadStatusText(item)));
+      if (item.state === 'progressing') {
+        const progress = el('div', 'download-progress');
+        const bar = el('i');
+        const pct = item.totalBytes > 0 ? Math.min(100, Math.round((item.receivedBytes / item.totalBytes) * 100)) : 12;
+        bar.style.width = `${pct}%`;
+        progress.appendChild(bar);
+        meta.appendChild(progress);
+      }
+      row.appendChild(meta);
+
+      const actions = el('div', 'download-actions');
+      if (item.state === 'completed') {
+        const openBtn = el('button', 'icon-btn');
+        openBtn.type = 'button';
+        openBtn.title = 'Show in folder';
+        openBtn.appendChild(svgIcon('i-folder', 'icon icon-18'));
+        openBtn.addEventListener('click', () => api.command({ type: 'downloads:show', id: item.id }));
+        actions.appendChild(openBtn);
+      }
+      const removeBtn = el('button', 'icon-btn');
+      removeBtn.type = 'button';
+      removeBtn.title = 'Remove from Chrome';
+      removeBtn.appendChild(svgIcon('i-close', 'icon icon-18'));
+      removeBtn.addEventListener('click', () => api.command({ type: 'downloads:remove', id: item.id }));
+      actions.appendChild(removeBtn);
+      row.appendChild(actions);
+
+      downloadsBubble.appendChild(row);
+    }
+
+    const footer = el('div', 'menu-separator');
+    downloadsBubble.appendChild(footer);
+    const more = el('div', 'menu-item');
+    more.appendChild(svgIcon('i-download', 'icon'));
+    more.appendChild(el('span', 'menu-label', 'More downloads'));
+    more.addEventListener('click', () => {
+      closePopups();
+      api.command({ type: 'nav:go', input: 'chrome://downloads/' });
+    });
+    downloadsBubble.appendChild(more);
+  }
+
+  downloadsBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (downloadsOpen) {
+      closePopups();
+      return;
+    }
+    closePopups('downloads');
+    downloadsOpen = true;
+    renderDownloadsBubble();
+  });
+
+  // ---------------------------------------------------------------------
+  // Tab search panel
+  // ---------------------------------------------------------------------
+  function renderTabSearchList() {
+    if (!tabSearchOpen || !state) {
+      tabSearchPanel.hidden = true;
+      return;
+    }
+    tabSearchPanel.hidden = false;
+    const query = tabSearchInput.value.trim().toLowerCase();
+    const tabs = state.tabs.filter((tab) => {
+      if (!query) return true;
+      return `${tab.title} ${tab.url}`.toLowerCase().includes(query);
+    });
+    if (tabSearchSelected >= tabs.length) tabSearchSelected = Math.max(0, tabs.length - 1);
+
+    tabSearchList.textContent = '';
+    if (tabs.length === 0) {
+      tabSearchList.appendChild(el('div', 'tab-search-empty', 'No tabs found'));
+      return;
+    }
+    tabs.forEach((tab, index) => {
+      const row = el('button', 'tab-search-row');
+      row.type = 'button';
+      if (index === tabSearchSelected) row.classList.add('selected');
+      if (tab.favicon) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = tab.favicon;
+        img.addEventListener('error', () => img.replaceWith(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-info' : 'i-globe', 'icon icon-16')), { once: true });
+        row.appendChild(img);
+      } else {
+        row.appendChild(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-info' : 'i-globe', 'icon icon-16'));
+      }
+      row.appendChild(el('span', '', tab.title || tab.url));
+      if (tab.id === state.activeTabId) row.appendChild(el('em', '', 'Current tab'));
+      row.addEventListener('mouseenter', () => {
+        tabSearchSelected = index;
+        updateTabSearchSelection();
+      });
+      row.addEventListener('click', () => {
+        closePopups();
+        api.command({ type: 'tab:activate', id: tab.id });
+      });
+      tabSearchList.appendChild(row);
+    });
+  }
+
+  function updateTabSearchSelection() {
+    const rows = tabSearchList.querySelectorAll('.tab-search-row');
+    rows.forEach((row, index) => row.classList.toggle('selected', index === tabSearchSelected));
+    const selected = rows[tabSearchSelected];
+    if (selected) selected.scrollIntoView({ block: 'nearest' });
+  }
+
+  function visibleTabSearchTabs() {
+    const query = tabSearchInput.value.trim().toLowerCase();
+    return state.tabs.filter((tab) => !query || `${tab.title} ${tab.url}`.toLowerCase().includes(query));
+  }
+
+  function openTabSearch() {
+    closePopups('tab-search');
+    tabSearchOpen = true;
+    tabSearchInput.value = '';
+    tabSearchSelected = 0;
+    renderTabSearchList();
+    tabSearchInput.focus();
+  }
+
+  tabSearchBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (tabSearchOpen) {
+      closePopups();
+      return;
+    }
+    openTabSearch();
+  });
+
+  tabSearchInput.addEventListener('input', () => {
+    tabSearchSelected = 0;
+    renderTabSearchList();
+  });
+
+  tabSearchInput.addEventListener('keydown', (event) => {
+    const tabs = visibleTabSearchTabs();
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!tabs.length) return;
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      tabSearchSelected = (tabSearchSelected + delta + tabs.length) % tabs.length;
+      updateTabSearchSelection();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const target = tabs[tabSearchSelected];
+      if (target) {
+        closePopups();
+        api.command({ type: 'tab:activate', id: target.id });
+      }
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closePopups();
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Context menus (tabs, bookmarks, site information)
+  // ---------------------------------------------------------------------
+  function showContextMenuAt(x, y, specs, mode = '') {
+    closePopups('context');
+    hideContextMenu();
+    contextMenuMode = mode;
+
+    for (const spec of specs) {
+      if (spec.sep) {
+        tabContextMenu.appendChild(el('div', 'context-separator'));
+        continue;
+      }
+      if (spec.header) {
+        tabContextMenu.appendChild(el('div', 'context-header', spec.header));
+        continue;
+      }
+      if (spec.text) {
+        tabContextMenu.appendChild(el('div', 'context-text', spec.text));
+        continue;
+      }
+      const item = el('div', 'context-item');
+      if (spec.disabled) item.classList.add('disabled');
+      if (spec.checked) item.appendChild(el('span', 'context-check', '✓'));
+      if (spec.icon) item.appendChild(svgIcon(spec.icon, 'icon icon-16'));
+      item.appendChild(el('span', '', spec.label));
+      item.addEventListener('click', () => {
+        if (spec.disabled) return;
+        hideContextMenu();
+        spec.action();
+      });
+      tabContextMenu.appendChild(item);
+    }
+
+    tabContextMenu.hidden = false;
+    contextMenuOpen = true;
+    const rect = tabContextMenu.getBoundingClientRect();
+    const left = Math.max(4, Math.min(x, window.innerWidth - rect.width - 6));
+    const top = Math.max(4, Math.min(y, window.innerHeight - rect.height - 6));
+    tabContextMenu.style.left = `${left}px`;
+    tabContextMenu.style.top = `${top}px`;
+  }
+
+  function openTabContextMenu(tabId, x, y) {
+    if (!state) return;
+    const index = state.tabs.findIndex((tab) => tab.id === tabId);
+    const tab = state.tabs[index];
+    if (!tab) return;
+    const command = (message) => () => api.command(message);
+    const specs = [
+      { label: 'New tab to the right', icon: 'i-plus', action: command({ type: 'tab:new', index: index + 1 }) },
+      { sep: true },
+      { label: 'Reload', icon: 'i-reload', action: command({ type: 'nav:reload', id: tabId }) },
+      { label: 'Duplicate', icon: 'i-copy', action: command({ type: 'tab:duplicate', id: tabId }) },
+      { label: tab.isPinned ? 'Unpin' : 'Pin', icon: 'i-bookmark', action: command({ type: 'tab:pin', id: tabId, pinned: !tab.isPinned }) },
+      { label: tab.muted ? 'Unmute site' : 'Mute site', icon: 'i-volume', action: command({ type: 'tab:mute', id: tabId }) },
+      { sep: true },
+      { label: 'Close', icon: 'i-close', action: command({ type: 'tab:close', id: tabId }) },
+      { label: 'Close other tabs', action: command({ type: 'tab:close-others', id: tabId }), disabled: state.tabs.length < 2 },
+      { label: 'Close tabs to right', action: command({ type: 'tab:close-right', id: tabId }), disabled: index >= state.tabs.length - 1 },
+      { sep: true },
+      { label: 'Reopen closed tab', action: command({ type: 'tab:reopen' }) },
+    ];
+    showContextMenuAt(x, y, specs, 'tab');
+  }
+
+  function openBookmarkContextMenu(bookmark, x, y) {
+    showContextMenuAt(x, y, [
+      { label: 'Open in new tab', icon: 'i-window', action: () => api.command({ type: 'tab:new', url: bookmark.url, background: true }) },
+      { label: 'Open in new window', icon: 'i-window', action: () => api.command({ type: 'window:new-url', url: bookmark.url }) },
+      { sep: true },
+      { label: 'Remove', icon: 'i-trash', action: () => api.command({ type: 'bookmark:remove', id: bookmark.id }) },
+    ], 'bookmark');
+  }
+
+  function showSiteInfo() {
+    const tab = activeTab();
+    if (!tab) return;
+    const rect = siteControlsBtn.getBoundingClientRect();
+    const x = rect.left;
+    const y = rect.bottom + 8;
+    let specs;
+    if (/^https:/i.test(tab.url)) {
+      specs = [
+        { header: 'Connection is secure' },
+        { text: 'Your connection to this site is encrypted and verified.' },
+        { label: 'Cookies and site data', icon: 'i-info', action: () => api.command({ type: 'nav:go', input: 'chrome://settings/' }) },
+        { label: 'Site settings', icon: 'i-settings', action: () => api.command({ type: 'nav:go', input: 'chrome://settings/' }) },
+      ];
+    } else if (/^http:/i.test(tab.url)) {
+      specs = [
+        { header: 'Connection is not secure' },
+        { text: 'Information you enter on this site could be seen by others.' },
+        { label: 'Site settings', icon: 'i-settings', action: () => api.command({ type: 'nav:go', input: 'chrome://settings/' }) },
+      ];
+    } else if (/^chrome:\/\//i.test(tab.url)) {
+      specs = [
+        { header: 'Rattle Chrome page' },
+        { text: 'This page is built into Rattle Chrome and does not load from the web.' },
+      ];
+    } else {
+      specs = [
+        { header: 'Local file' },
+        { text: 'This file is stored on your computer.' },
+      ];
+    }
+    showContextMenuAt(x, y, specs, 'site');
+  }
+
+  // ---------------------------------------------------------------------
+  // Outside-click, resize, global keys
+  // ---------------------------------------------------------------------
+  document.addEventListener('mousedown', (event) => {
+    const target = event.target;
+    if (menuOpen && !menu.contains(target) && !menuBtn.contains(target)) {
+      menuOpen = false;
+      menuStack = [];
+      menu.hidden = true;
+    }
+    if (downloadsOpen && !downloadsBubble.contains(target) && !downloadsBtn.contains(target)) {
+      downloadsOpen = false;
+      downloadsBubble.hidden = true;
+    }
+    if (tabSearchOpen && !tabSearchPanel.contains(target) && !tabSearchBtn.contains(target)) {
+      tabSearchOpen = false;
+      tabSearchPanel.hidden = true;
+    }
+    if (contextMenuOpen && !tabContextMenu.contains(target)) hideContextMenu();
+    if (bookmarkOverflowOpen && !bookmarkOverflowMenu.contains(target) && !bookmarksOverflowBtn.contains(target)) {
+      hideBookmarkOverflow();
+    }
+    if (translateOpen && !translateBubble.contains(target) && !translateBtn.contains(target)) {
+      translateOpen = false;
+      translateBubble.hidden = true;
+    }
+  }, true);
+
+  window.addEventListener('resize', () => {
+    if (contextMenuOpen) hideContextMenu();
+    if (bookmarkOverflowOpen) hideBookmarkOverflow();
+    if (state) renderBookmarksBar(true);
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (event.target === omniboxInput || event.target === tabSearchInput) return;
+    const anyPopup = menuOpen || downloadsOpen || tabSearchOpen || contextMenuOpen || translateOpen || bookmarkOverflowOpen;
+    if (anyPopup) {
+      closePopups();
+      event.preventDefault();
+      return;
+    }
+    const tab = activeTab();
+    if (tab && tab.isLoading) {
+      api.command({ type: 'nav:stop' });
+      event.preventDefault();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    // Dropdowns from native menus behave like Chrome's: they close when the
+    // window loses focus.
+    if (contextMenuOpen) hideContextMenu();
+    if (bookmarkOverflowOpen) hideBookmarkOverflow();
+  });
+
+  // ---------------------------------------------------------------------
+  // Demo / html_preview support
+  // ---------------------------------------------------------------------
+  function createDemoApi() {
+    return {
+      ready() {},
+      command() {},
+      async setOverlay() { return null; },
+      async permissionDecision() { return true; },
+      async dangerDecision() { return true; },
+      async suggest(text) {
+        const q = String(text || '').trim();
+        if (!q) return { history: [], bookmarks: [], searches: [] };
+        const urlLike = /^[a-z]+:\/\//i.test(q) || /^[^ ]+\.[a-z]{2,}/i.test(q);
+        return {
+          history: urlLike ? [] : [
+            { title: `${q} - search results`, url: `https://www.google.com/search?q=${encodeURIComponent(q)}` },
+          ],
+          bookmarks: [],
+          searches: urlLike ? [] : [q, `${q} tutorial`, `${q} examples`, `${q} documentation`],
+        };
+      },
+      onState() { return () => {}; },
+      onCommand() { return () => {}; },
+    };
+  }
+
+  function demoState() {
+    const theme = params.get('theme') === 'light' ? 'light' : 'dark';
+    return {
+      theme,
+      incognito: false,
+      activeTabId: 't1',
+      tabs: [
+        {
+          id: 't1', title: 'New Tab', url: 'chrome://newtab/', actualUrl: 'rattle://newtab/', favicon: '',
+          isLoading: false, canGoBack: false, canGoForward: false, isPinned: false, muted: false, isAudible: false,
+          zoom: 1, hasError: false, isInternal: true, isNewTab: true, isBookmarked: false, canBookmark: false, active: true,
+        },
+        {
+          id: 't2', title: 'GitHub - anthropics/rattle', url: 'https://github.com/anthropics/rattle', actualUrl: 'https://github.com/anthropics/rattle',
+          favicon: '', isLoading: false, canGoBack: true, canGoForward: false, isPinned: false, muted: false, isAudible: false,
+          zoom: 1, hasError: false, isInternal: false, isNewTab: false, isBookmarked: false, canBookmark: true, active: false,
+        },
+        {
+          id: 't3', title: 'Downloads', url: 'chrome://downloads/', actualUrl: 'rattle://downloads/', favicon: '',
+          isLoading: false, canGoBack: true, canGoForward: true, isPinned: false, muted: false, isAudible: false,
+          zoom: 1, hasError: false, isInternal: true, isNewTab: false, isBookmarked: false, canBookmark: false, active: false,
+        },
+      ],
+      bookmarksBar: params.get('bookmarks') !== '0',
+      bookmarks: [
+        { id: 'b1', title: 'GitHub', url: 'https://github.com/' },
+        { id: 'b2', title: 'MDN Web Docs', url: 'https://developer.mozilla.org/' },
+        { id: 'b3', title: 'Hacker News', url: 'https://news.ycombinator.com/' },
+      ],
+      favicons: {},
+      downloads: [],
+      activeDownloads: 0,
+      settings: { theme: 'system', bookmarksBar: true, homepage: 'chrome://newtab/', restoreTabs: true, startup: 'continue' },
+      window: { maximized: false, fullScreen: false, focused: true },
+      find: { open: false, query: '', matches: 0, activeMatch: 0 },
+      activeZoom: 1,
+      version: { app: '0.1.0', chrome: 'preview', electron: 'preview' },
+      core: { executable: false },
+    };
+  }
+
+  function setupMockPage() {
+    if (!isDemo) return;
+    const show = params.get('page') || 'newtab';
+    if (show === 'blank') {
+      mockPage.hidden = true;
+      return;
+    }
+    mockPage.hidden = false;
+    mockPage.style.top = `${state.bookmarksBar ? 120 : 86}px`;
+    if (!mockPage.querySelector('.mock-wordmark')) {
+      mockPage.textContent = '';
+      const word = el('div', 'mock-wordmark');
+      for (const ch of 'Google') word.appendChild(el('span', '', ch));
+      mockPage.appendChild(word);
+      const search = el('div', 'mock-search');
+      search.appendChild(el('span', '', 'Search Google or type a URL'));
+      mockPage.appendChild(search);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Boot
+  // ---------------------------------------------------------------------
+  const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
+  for (const node of [menu, omniboxDropdown, downloadsBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu]) {
+    popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
+  }
+
+  api.onState((next) => applyState(next));
+  api.onCommand((message) => {
+    if (!message) return;
+    if (message.type === 'ui:focus-omnibox') {
+      omniboxReclaimGuardUntil = Date.now() + (message.reclaim ? 400 : 900);
+      if (message.reclaim) {
+        // Main already moved native focus back to the shell. If the user has
+        // already focused or typed in the omnibox, never reset their text.
+        if (document.activeElement === omniboxInput || omniboxInput.value.trim() || omniboxFocused) {
+          omniboxFocused = true;
+          omnibox.classList.add('focused');
+          if (document.activeElement !== omniboxInput) omniboxInput.focus();
+          return;
+        }
+      }
+      focusOmnibox(message.select !== false, message.query == null ? null : message.query);
+    } else if (message.type === 'ui:toast') {
+      showToast(message.text);
+    } else if (message.type === 'ui:close-popups') {
+      closePopups();
+      closeDropdown();
+    } else if (message.type === 'ui:blur-omnibox') {
+      omniboxReclaimGuardUntil = 0;
+      if (document.activeElement === omniboxInput) omniboxInput.blur();
+      releaseOmniboxFocus();
+    } else if (message.type === 'ui:permission-prompt') {
+      showPermissionPrompt(message.prompt || null);
+    } else if (message.type === 'ui:danger-prompt') {
+      showDangerPrompt(message.prompt || null);
+    } else if (message.type === 'ui:translate-state') {
+      const info = message.state || {};
+      if (info.status === 'working') {
+        translateGo.hidden = true;
+        translateRestore.hidden = true;
+        setTranslateStatus('Translating…', true);
+      } else if (info.status === 'translated') {
+        translateGo.hidden = true;
+        translateRestore.hidden = false;
+        if (translateLang.querySelector(`option[value="${info.lang}"]`)) translateLang.value = info.lang;
+        setTranslateStatus(`Translated to ${info.language || info.lang}`, false);
+      } else if (info.status === 'error') {
+        translateGo.hidden = false;
+        translateRestore.hidden = true;
+        setTranslateStatus(info.message || 'Translation failed.', false);
+      } else if (info.status === 'idle') {
+        translateGo.hidden = false;
+        translateRestore.hidden = true;
+        setTranslateStatus('', false);
+      }
+    }
+  });
+
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (dangerRequest && !dangerPrompt.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      answerDanger(false);
+    } else if (permissionRequest && !permissionPrompt.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      answerPermission(false);
+    }
+  }, true);
+
+  api.ready();
+
+  if (isDemo) {
+    applyState(demoState(), true);
+  }
+})();

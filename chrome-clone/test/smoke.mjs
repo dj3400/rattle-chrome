@@ -1,0 +1,940 @@
+// End-to-end smoke test for Rattle Chrome.
+//
+// Launches the real Electron app against a throw-away profile, serves a tiny
+// local website, drives the UI through the Chrome DevTools Protocol, and
+// asserts on both the shell chrome and the rendered page contents.
+//
+// Usage: npm run smoke
+
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Cdp, getTargets, findTarget, waitFor, delay } from './cdp-client.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_DIR = path.resolve(__dirname, '..');
+const ELECTRON = path.join(APP_DIR, 'node_modules', 'electron', 'dist', 'electron.exe');
+const PROFILE_DIR = path.join(APP_DIR, 'test', '.smoke-profile');
+const DOWNLOAD_DIR = path.join(APP_DIR, 'test', '.smoke-downloads');
+const OUTPUT_DIR = path.join(APP_DIR, 'test-output');
+
+const pageErrors = [];
+const consoleErrors = [];
+let passed = 0;
+
+function ok(name, detail = '') {
+  passed += 1;
+  console.log(`  ok  ${name}${detail ? ` — ${detail}` : ''}`);
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(`Assertion failed: ${message}`);
+}
+
+function assertEqual(actual, expected, message) {
+  if (actual !== expected) {
+    throw new Error(`Assertion failed: ${message} (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`);
+  }
+}
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function startSite() {
+  const UPDATE_PAYLOAD = 'RATTLE SMOKE UPDATE PAYLOAD\n';
+  const UPDATE_SHA256 = crypto.createHash('sha256').update(UPDATE_PAYLOAD).digest('hex');
+  const html = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
+    <link rel="icon" href="/favicon.ico">
+    <style>body{font-family:Segoe UI,Arial,sans-serif;margin:40px;line-height:1.5}h1{font-size:30px}
+    a{color:#1a73e8}.spacer{height:1400px}</style></head><body>${body}</body></html>`;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/favicon.ico') {
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(png.length), 'Cache-Control': 'no-store' });
+      res.end(png);
+      return;
+    }
+    if (url.pathname === '/translate') {
+      const q = url.searchParams.get('q') || '';
+      const body = JSON.stringify([[[`Hola ${q}`, q, null, null, 10]], null, 'en']);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(body);
+      return;
+    }
+    if (url.pathname === '/translate-page') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('Translate Smoke', '<h1 id="trTitle">Hello world</h1><p id="trBody">Good morning</p>'));
+      return;
+    }
+    if (url.pathname === '/api/perms') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('Permissions Smoke', `<h1>Permissions</h1>
+        <script>
+          window.askNotify = () => Notification.requestPermission().then((result) => { window.__permResult = result; });
+          window.askGeo = () => navigator.geolocation.getCurrentPosition(
+            () => { window.__geoResult = 'granted'; },
+            () => { window.__geoResult = 'denied'; });
+        </script>`));
+      return;
+    }
+    if (url.pathname === '/dangerous') {
+      const payload = Buffer.from('rattle dangerous download payload\n', 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(payload.length),
+        'Content-Disposition': 'attachment; filename="smoke-danger.exe"',
+      });
+      res.end(payload);
+      return;
+    }
+    if (url.pathname === '/phishing-smoke') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('Bypass OK', '<h1 id="bypassTitle">Bypassed warning</h1>'));
+      return;
+    }
+    if (url.pathname === '/update-feed.json') {
+      const host = req.headers.host || '127.0.0.1';
+      const feed = JSON.stringify({
+        version: '9.9.9',
+        url: `http://${host}/rattle-update.bin`,
+        sha256: UPDATE_SHA256,
+        notes: 'Smoke test update.',
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(feed);
+      return;
+    }
+    if (url.pathname === '/rattle-update.bin') {
+      const payload = Buffer.from(UPDATE_PAYLOAD, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    if (url.pathname === '/openai/chat/completions' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        let last = '';
+        try {
+          const parsed = JSON.parse(raw);
+          const user = (parsed.messages || []).filter((item) => item.role === 'user').pop();
+          last = user ? user.content : '';
+        } catch { /* ignore */ }
+        const answer = `Mock AI reply: ${last}`;
+        const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer } }] });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(body);
+      });
+      return;
+    }
+    if (url.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('Smoke Home', `<h1 id="home-title">Welcome to the local smoke site</h1>
+        <p id="needle">alpha needle omega</p>
+        <p><a id="nextLink" href="/second">Go to the second page</a></p>
+        <div class="spacer"></div>
+        <p id="needle-two">bottom needle for find-in-page</p>`));
+      return;
+    }
+    if (url.pathname === '/second') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('Smoke Second', `<h1 id="second-title">The second local page</h1>
+        <p>This page verifies link navigation, the address bar and bookmarks.</p>
+        <p><a id="backLink" href="/">Back to the first page</a></p>`));
+      return;
+    }
+    if (url.pathname === '/download') {
+      const payload = Buffer.from('rattle download payload\n'.repeat(1024), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(payload.length),
+        'Content-Disposition': 'attachment; filename="rattle-smoke.txt"',
+      });
+      res.end(payload);
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('not found');
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+function attachDiagnostics(cdp, label) {
+  cdp.on('Runtime.exceptionThrown', (params) => {
+    const details = params.exceptionDetails || {};
+    pageErrors.push(`${label}: ${details.exception?.description || details.text || 'uncaught exception'}`);
+  });
+  cdp.on('Runtime.consoleAPICalled', (params) => {
+    if (params.type !== 'error') return;
+    const text = (params.args || []).map((arg) => arg.value ?? arg.description ?? '').join(' ');
+    consoleErrors.push(`${label}: ${text}`);
+  });
+}
+
+async function connectTarget(target, label = target.url) {
+  const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
+  await cdp.send('Runtime.enable');
+  await cdp.send('Log.enable').catch(() => {});
+  attachDiagnostics(cdp, label);
+  return cdp;
+}
+
+const isShell = (target) => target.type === 'page' && /\/src\/renderer\/index\.html$/.test(target.url);
+const isFind = (target) => target.type === 'page' && /\/src\/renderer\/find\.html$/.test(target.url);
+
+function tabTarget(port, predicate, label) {
+  return findTarget(port, (target) => target.type === 'page' && !isShell(target) && !isFind(target) && predicate(target), { label });
+}
+
+async function pressKey(cdp, key, code, modifiers = 0, vk = 0) {
+  const base = { key, code, modifiers, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk };
+  await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base });
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+}
+
+const KEY = {
+  f: ['f', 'KeyF', 70],
+  h: ['h', 'KeyH', 72],
+  t: ['t', 'KeyT', 84],
+  w: ['w', 'KeyW', 87],
+  l: ['l', 'KeyL', 76],
+  escape: ['Escape', 'Escape', 27],
+  delete: ['Delete', 'Delete', 46],
+};
+
+async function chord(cdp, name, { ctrl = false, shift = false, alt = false } = {}) {
+  const [key, code, vk] = KEY[name];
+  const modifiers = (alt ? 1 : 0) | (ctrl ? 2 : 0) | (shift ? 8 : 0);
+  await pressKey(cdp, key, code, modifiers, vk);
+}
+
+async function screenshot(cdp, name) {
+  try {
+    const result = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(OUTPUT_DIR, name), Buffer.from(result.data, 'base64'));
+  } catch (error) {
+    console.log(`  note: screenshot ${name} skipped (${error.message})`);
+  }
+}
+
+async function typeInOmnibox(shell, text) {
+  await shell.evaluate(`(() => {
+    const input = document.querySelector('#omniboxInput');
+    input.focus();
+    input.value = ${JSON.stringify(text)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+}
+
+async function focusOmniboxViaShortcut(shell, tabCdp) {
+  await chord(tabCdp, 'l', { ctrl: true });
+  await waitFor(async () => (await shell.evaluate(`document.activeElement?.id === 'omniboxInput' && document.querySelector('#omnibox').classList.contains('focused') && document.hasFocus()`)) === true, { label: 'omnibox focused via Ctrl+L', timeout: 8000 });
+}
+
+async function pressEnterInOmnibox(shell) {
+  await shell.evaluate(`(() => {
+    const input = document.querySelector('#omniboxInput');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+}
+
+async function navigateViaOmnibox(shell, text) {
+  await typeInOmnibox(shell, text);
+  await pressEnterInOmnibox(shell);
+}
+
+async function shellTabTitles(shell) {
+  return shell.evaluate(`[...document.querySelectorAll('.tab')].map((tab) => ({
+    title: tab.querySelector('.tab-title')?.textContent || '',
+    active: tab.classList.contains('active'),
+    pinned: tab.classList.contains('pinned'),
+  }))`);
+}
+
+async function activeTitle(shell) {
+  return shell.evaluate(`document.querySelector('.tab.active .tab-title')?.textContent || ''`);
+}
+
+async function main() {
+  if (!fs.existsSync(ELECTRON)) throw new Error(`Electron binary not found at ${ELECTRON}. Run "node node_modules/electron/install.js" in chrome-clone.`);
+  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+  fs.rmSync(PROFILE_DIR, { recursive: true, force: true });
+  fs.rmSync(DOWNLOAD_DIR, { recursive: true, force: true });
+  fs.mkdirSync(PROFILE_DIR, { recursive: true });
+  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+
+  // Pre-seed settings so the download test writes into the workspace rather than the user's Downloads folder.
+  fs.writeFileSync(path.join(PROFILE_DIR, 'profile.json'), JSON.stringify({
+    version: 1,
+    settings: { theme: 'dark', bookmarksBar: true, homepage: 'chrome://newtab/', searchEngine: 'google', startup: 'continue', restoreTabs: true, confirmToQuit: false, downloadDirectory: DOWNLOAD_DIR },
+    bookmarks: [], history: [], downloads: [], extensions: [],
+    shortcuts: [{ title: 'Web Store', url: 'https://chromewebstore.google.com/' }],
+    session: { tabs: [], activeIndex: 0, closed: [] },
+  }, null, 2));
+
+  const { server: siteServer, port: sitePort } = await startSite();
+  const cdpPort = await freePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.ELECTRON_ENABLE_LOGGING = '0';
+  env.RATTLE_DISABLE_THREAT_FEED = '1';
+  env.RATTLE_DISABLE_WIDEVINE = '1';
+  env.RATTLE_CHROME_DATA_DIR = path.join(APP_DIR, 'test', '.smoke-no-chrome');
+  env.RATTLE_TRANSLATE_ENDPOINT = `http://127.0.0.1:${sitePort}/translate`;
+  env.RATTLE_UPDATE_FEED = `http://127.0.0.1:${sitePort}/update-feed.json`;
+  const phishUrl = `http://127.0.0.1:${sitePort}/phishing-smoke`;
+  fs.writeFileSync(path.join(PROFILE_DIR, 'threat-list.json'), JSON.stringify({
+    updatedAt: Date.now(),
+    source: 'smoke-seed',
+    urls: [phishUrl],
+  }));
+
+  const stdoutLog = path.join(OUTPUT_DIR, 'smoke-stdout.log');
+  const stderrLog = path.join(OUTPUT_DIR, 'smoke-stderr.log');
+  const outFd = fs.openSync(stdoutLog, 'w');
+  const errFd = fs.openSync(stderrLog, 'w');
+  const child = spawn(ELECTRON, [APP_DIR, `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${PROFILE_DIR}`, '--no-session-restore'], {
+    env,
+    stdio: ['ignore', outFd, errFd],
+    windowsHide: false,
+  });
+  let childExited = false;
+  child.on('exit', () => { childExited = true; });
+
+  let shell = null;
+  let extraConnections = [];
+  const track = (cdp) => { extraConnections.push(cdp); return cdp; };
+
+  try {
+    // ------------------------------------------------------------------
+    console.log('1. Launch and initial New Tab');
+    const shellTarget = await findTarget(cdpPort, isShell, { label: 'shell window', timeout: 20000 });
+    shell = track(await connectTarget(shellTarget, 'shell'));
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'first tab created' });
+    const newTabTarget = await tabTarget(cdpPort, (target) => target.url === 'rattle://newtab/', 'new tab target');
+    let tab = track(await connectTarget(newTabTarget, 'newtab'));
+    await waitFor(async () => (await tab.evaluate(`document.querySelectorAll('.ntp-shortcut').length`)) >= 2, { label: 'New Tab page rendered' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('.tab.active .tab-title')?.textContent`)) === 'New Tab', { label: 'shell tab title' });
+
+    const shellInfo = await shell.evaluate(`(() => {
+      const rect = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }; };
+      return {
+        title: document.title,
+        theme: document.documentElement.dataset.theme,
+        tab: rect('.tab.active'),
+        titlebar: rect('#titlebar'),
+        toolbar: rect('#toolbar'),
+        bookmarksBar: rect('#bookmarksBar'),
+        bookmarksHidden: document.querySelector('#bookmarksBar').hidden,
+        tabstripBg: getComputedStyle(document.querySelector('#titlebar')).backgroundColor,
+        toolbarBg: getComputedStyle(document.querySelector('#toolbar')).backgroundColor,
+        tabs: [...document.querySelectorAll('.tab')].map((node) => node.querySelector('.tab-title')?.textContent),
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    })()`);
+    assertEqual(shellInfo.title, 'New Tab - Rattle Chrome', 'shell document title');
+    assertEqual(shellInfo.theme, 'dark', 'seeded dark theme takes effect');
+    assertEqual(shellInfo.tab.w, 240, 'active tab width matches Chrome default');
+    assertEqual(shellInfo.titlebar.h, 40, 'tab strip height');
+    assertEqual(shellInfo.toolbar.h, 46, 'toolbar height');
+    assertEqual(shellInfo.bookmarksBar.h, 34, 'bookmarks bar height');
+    assertEqual(shellInfo.tabstripBg, 'rgb(0, 0, 0)', 'dark tab strip color');
+    assertEqual(shellInfo.toolbarBg, 'rgb(53, 53, 53)', 'dark toolbar color');
+    assertEqual(shellInfo.overflow, 0, 'shell has no horizontal overflow');
+    ok('window + tab strip geometry', `tab ${shellInfo.tab.w}px, titlebar ${shellInfo.titlebar.h}px, toolbar ${shellInfo.toolbar.h}px`);
+
+    const ntpInfo = await tab.evaluate(`(() => {
+      const logo = document.querySelector('#ntpLogo');
+      const search = document.querySelector('.ntp-search').getBoundingClientRect();
+      const logoRect = logo.getBoundingClientRect();
+      return {
+        title: document.title,
+        theme: document.documentElement.dataset.theme,
+        shortcuts: [...document.querySelectorAll('.ntp-shortcut-label')].map((node) => node.textContent),
+        logoLoaded: logo.complete && logo.naturalWidth > 0,
+        logoSrc: logo.getAttribute('src'),
+        logoW: Math.round(logoRect.width), logoH: Math.round(logoRect.height),
+        searchW: Math.round(search.width), searchH: Math.round(search.height),
+        placeholder: document.querySelector('#ntpSearchInput').placeholder,
+        searchTop: Math.round(search.top),
+        logoTop: Math.round(logoRect.top),
+        bg: getComputedStyle(document.body).backgroundColor,
+      };
+    })()`);
+    assertEqual(ntpInfo.title, 'New Tab', 'NTP title');
+    assertEqual(ntpInfo.theme, 'dark', 'NTP dark theme');
+    assertEqual(ntpInfo.logoLoaded, true, 'Google logo loaded');
+    assert(ntpInfo.logoSrc.includes('googlelogo_light'), 'dark theme uses white Google logo');
+    assertEqual(ntpInfo.logoW, 270, 'logo width');
+    assertEqual(ntpInfo.logoH, 92, 'logo height');
+    assertEqual(ntpInfo.searchW, 758, 'search field width');
+    assertEqual(ntpInfo.searchH, 46, 'search field height');
+    assertEqual(ntpInfo.placeholder, 'Search Google or type a URL', 'search placeholder');
+    assertEqual(ntpInfo.bg, 'rgb(60, 60, 60)', 'dark NTP background');
+    assertEqual(ntpInfo.shortcuts.length, 2, 'two initial shortcut tiles (Web Store + Add shortcut)');
+    assertEqual(ntpInfo.shortcuts[0], 'Web Store', 'first shortcut');
+    assertEqual(ntpInfo.shortcuts[1], 'Add shortcut', 'second shortcut');
+    ok('New Tab page matches measured Chrome 159 geometry', `logo ${ntpInfo.logoW}x${ntpInfo.logoH} at y=${ntpInfo.logoTop + 86}, search ${ntpInfo.searchW}x${ntpInfo.searchH} at y=${ntpInfo.searchTop + 86}`);
+
+    // Add-shortcut dialog validation (page-level fix from the audit).
+    await tab.evaluate(`(() => {
+      const add = [...document.querySelectorAll('.ntp-shortcut')].find((node) => node.querySelector('.ntp-shortcut-label')?.textContent === 'Add shortcut');
+      add.click();
+      document.querySelector('#shortcutName').value = 'Bad shortcut';
+      const input = document.querySelector('#shortcutUrl');
+      input.value = 'javascript:alert(1)';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#shortcutForm').requestSubmit();
+      return true;
+    })()`);
+    await waitFor(async () => (await tab.evaluate(`!document.querySelector('#shortcutError').hidden && document.querySelector('#shortcutDialog').open`)) === true, { label: 'shortcut validation error shown' });
+    await tab.evaluate(`document.querySelector('#shortcutCancel').click()`);
+    await waitFor(async () => (await tab.evaluate(`document.querySelector('#shortcutDialog').open`)) === false, { label: 'shortcut dialog closed by Cancel' });
+    ok('Add shortcut dialog rejects javascript: URLs inline and stays open');
+    const ntpImages = await tab.evaluate(`[...document.querySelectorAll('img')].map((img) => img.getAttribute('src') || '')`);
+    assert(ntpImages.every((src) => !/google\.com\/s2\/favicons/i.test(src)), 'New Tab does not leak shortcut domains to Google favicon service');
+    await screenshot(tab, 'smoke-newtab.png');
+
+    // ------------------------------------------------------------------
+    console.log('2. NTP search box navigation (internal open-url bridge -> real Chromium page)');
+    const siteUrl = `http://127.0.0.1:${sitePort}/`;
+    await tab.evaluate(`(() => {
+      const input = document.querySelector('#ntpSearchInput');
+      input.value = ${JSON.stringify(siteUrl)};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#ntpSearchForm').requestSubmit();
+      return true;
+    })()`);
+    let target = await tabTarget(cdpPort, (item) => item.url === siteUrl, 'local site loaded in tab');
+    tab = track(await connectTarget(target, 'local site'));
+    await waitFor(async () => (await tab.evaluate(`document.querySelector('#home-title')?.textContent || ''`)) === 'Welcome to the local smoke site', { label: 'local home page DOM' });
+    await waitFor(async () => (await activeTitle(shell)) === 'Smoke Home', { label: 'tab title updates from page title' });
+    const afterNtp = await shell.evaluate(`({ omni: document.querySelector('#omniboxInput').value, title: document.title })`);
+    assertEqual(afterNtp.omni, siteUrl, 'omnibox shows committed URL');
+    assertEqual(afterNtp.title, 'Smoke Home - Rattle Chrome', 'window title tracks page');
+    ok('NTP search navigates WebContentsView to local site', afterNtp.omni);
+
+    console.log('3. In-page link navigation + history recording');
+    await tab.evaluate(`document.querySelector('#nextLink').click()`);
+    target = await tabTarget(cdpPort, (item) => item.url === `${siteUrl}second`, 'second page loaded');
+    tab = track(await connectTarget(target, 'second page'));
+    await waitFor(async () => (await tab.evaluate(`document.querySelector('#second-title')?.textContent || ''`)) === 'The second local page', { label: 'second page DOM' });
+    await waitFor(async () => (await activeTitle(shell)) === 'Smoke Second', { label: 'second page title in shell' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#backBtn').disabled`)) === false, { label: 'back button enabled' });
+    assertEqual(await shell.evaluate(`document.querySelector('#forwardBtn').disabled`), true, 'forward button disabled');
+    assertEqual(await shell.evaluate(`document.querySelector('#bookmarkStar').hidden`), false, 'bookmark star visible on http page');
+    ok('link click navigates and updates tab title/nav buttons');
+
+    // ------------------------------------------------------------------
+    console.log('4. Ctrl+H keyboard shortcut opens chrome://history');
+    await chord(tab, 'h', { ctrl: true });
+    let historyTarget;
+    try {
+      historyTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://history'), 'history target', { timeout: 5000 });
+    } catch {
+      throw new Error('Ctrl+H sent via CDP did not trigger the Electron before-input-event shortcut. See smoke test notes.');
+    }
+    let history = track(await connectTarget(historyTarget, 'history'));
+    await waitFor(async () => (await history.evaluate(`document.querySelectorAll('.row-title').length`)) >= 2, { label: 'history rows rendered' });
+    const historyTitles = await history.evaluate(`[...document.querySelectorAll('.row-title')].map((node) => node.textContent)`);
+    assert(historyTitles.includes('Smoke Home'), 'history contains first page');
+    assert(historyTitles.includes('Smoke Second'), 'history contains second page');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxInput').value`)) === 'chrome://history/', { label: 'omnibox shows chrome://history/' });
+    ok('Ctrl+H shortcut', historyTitles.join(', '));
+    await screenshot(history, 'smoke-history.png');
+
+    // ------------------------------------------------------------------
+    console.log('5. Omnibox resolution of a bare host:port URL, then Back/Forward buttons');
+    const typed = `127.0.0.1:${sitePort}/second`;
+    await focusOmniboxViaShortcut(shell, history);
+    ok('Ctrl+L moves keyboard focus from the page to the address bar');
+    await typeInOmnibox(shell, typed);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxDropdown').hidden === false && (document.querySelector('.omni-row.selected .row-primary')?.textContent || '') === ${JSON.stringify(typed)}`)) === true, { label: 'omnibox dropdown open with fresh suggestions' });
+    const firstRow = await shell.evaluate(`(() => { const row = document.querySelector('.omni-row.selected') || document.querySelector('.omni-row'); return { primary: row?.querySelector('.row-primary')?.textContent, secondary: row?.querySelector('.row-secondary')?.textContent }; })()`);
+    assertEqual(firstRow.primary, typed, 'first suggestion is the typed URL');
+    assertEqual(firstRow.secondary, 'Open URL', 'first suggestion hint');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#contentSnapshot').hidden === false && document.querySelector('#contentSnapshot').src.startsWith('data:image/')`)) === true, { label: 'page snapshot shown behind omnibox dropdown', timeout: 6000 });
+    ok('popup overlay: page is snapshotted and the native tab view hidden while the omnibox dropdown is open');
+    await pressEnterInOmnibox(shell);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#contentSnapshot').hidden === true && document.querySelector('#omniboxDropdown').hidden === true`)) === true, { label: 'snapshot removed after dropdown closes', timeout: 6000 });
+    target = await tabTarget(cdpPort, (item) => item.url === `${siteUrl}second`, 're-navigated second page');
+    tab = track(await connectTarget(target, 'second page (omnibox)'));
+    await waitFor(async () => (await activeTitle(shell)) === 'Smoke Second', { label: 'omnibox navigation title' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxInput').value`)) === `${siteUrl}second`, { label: 'omnibox displays resolved http URL' });
+    ok('bare host:port resolves to http:// and loads', `${typed} -> ${siteUrl}second`);
+    await shell.evaluate(`document.querySelector('#backBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxInput').value`)) === 'chrome://history/', { label: 'back returns to history' });
+    await shell.evaluate(`document.querySelector('#forwardBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxInput').value`)) === `${siteUrl}second`, { label: 'forward returns to second page' });
+    ok('toolbar Back and Forward buttons traverse tab history');
+
+    // ------------------------------------------------------------------
+    console.log('6. Bookmark star, bookmarks bar and chrome://bookmarks');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#bookmarkStar').classList.contains('bookmarked')`)) === false, { label: 'star not yet active' });
+    await shell.evaluate(`document.querySelector('#bookmarkStar').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#bookmarkStar').classList.contains('bookmarked')`)) === true, { label: 'bookmark star active' });
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.bookmark-chip')].some((node) => node.textContent.includes('Smoke Second'))`)) === true, { label: 'bookmark bar chip appears' });
+    await focusOmniboxViaShortcut(shell, tab);
+    await navigateViaOmnibox(shell, 'chrome://bookmarks/');
+    let bookmarksTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://bookmarks'), 'bookmarks target');
+    const bookmarks = track(await connectTarget(bookmarksTarget, 'bookmarks'));
+    await waitFor(async () => (await bookmarks.evaluate(`[...document.querySelectorAll('.row-title')].some((node) => node.textContent === 'Smoke Second')`)) === true, { label: 'bookmark listed' });
+    ok('bookmark added and listed on chrome://bookmarks');
+    await screenshot(bookmarks, 'smoke-bookmarks.png');
+    // Add-bookmark validation (page-level fix from the audit): invalid URLs must
+    // show an inline error and leave the modal open.
+    await bookmarks.evaluate(`(() => {
+      document.querySelector('#bmAddBtn').click();
+      document.querySelector('#bmName').value = 'Bad bookmark';
+      const input = document.querySelector('#bmUrl');
+      input.value = 'javascript:alert(1)';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#bmForm').requestSubmit();
+      return true;
+    })()`);
+    await waitFor(async () => (await bookmarks.evaluate(`document.querySelector('#bmModal').hidden === false && document.querySelector('#bmError').hidden === false`)) === true, { label: 'bookmark modal shows validation error' });
+    await bookmarks.evaluate(`document.querySelector('#bmCancel').click()`);
+    await waitFor(async () => (await bookmarks.evaluate(`document.querySelector('#bmModal').hidden`)) === true, { label: 'bookmark modal closed' });
+    ok('Add bookmark modal rejects javascript: URLs inline and stays open');
+    await bookmarks.evaluate(`(() => { const row = [...document.querySelectorAll('.row')].find((node) => node.querySelector('.row-title')?.textContent === 'Smoke Second'); row.querySelector('.btn.icon.danger').click(); return true; })()`);
+    await waitFor(async () => (await bookmarks.evaluate(`document.querySelectorAll('.row-title').length`)) === 0, { label: 'bookmark removed in page' });
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.bookmark-chip')].every((node) => !node.textContent.includes('Smoke Second'))`)) === true, { label: 'bookmark bar chip removed' });
+    ok('deleting bookmark from manager updates the bookmarks bar');
+
+    // ------------------------------------------------------------------
+    console.log('7. Download handling');
+    const downloadUrl = `http://127.0.0.1:${sitePort}/download`;
+    await focusOmniboxViaShortcut(shell, bookmarks);
+    await navigateViaOmnibox(shell, downloadUrl);
+    await waitFor(async () => fs.existsSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt')), { label: 'download file written', timeout: 15000 });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#downloadsBtn').hidden`)) === false, { label: 'downloads button appears' });
+    const saved = fs.readFileSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt'), 'utf8');
+    assert(saved.startsWith('rattle download payload'), 'downloaded payload matches');
+    assertEqual(fs.statSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt')).size, 24576, 'download file size matches Content-Length');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#downloadsBtn').hidden`)) === false, { label: 'downloads button visible' });
+    await shell.evaluate(`document.querySelector('#downloadsBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('#downloadsBubble .download-status')].some((node) => node.textContent === 'Done')`)) === true, { label: 'downloads bubble shows Done' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#downloadsBubble').hidden`)) === false, { label: 'downloads bubble open' });
+    const bubble = await shell.evaluate(`(() => ({ names: [...document.querySelectorAll('#downloadsBubble .download-name')].map((n) => n.textContent), status: [...document.querySelectorAll('#downloadsBubble .download-status')].map((n) => n.textContent) }))()`);
+    assertEqual(bubble.names[0], 'rattle-smoke.txt', 'downloads bubble lists file');
+    assertEqual(bubble.status[0], 'Done', 'download completed');
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#downloadsBubble .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'More downloads'); item.click(); return true; })()`);
+    const downloadsTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://downloads'), 'downloads target');
+    const downloads = track(await connectTarget(downloadsTarget, 'downloads'));
+    await waitFor(async () => (await downloads.evaluate(`document.body.innerText.includes('rattle-smoke.txt')`)) === true, { label: 'downloads page lists file' });
+    ok('attachment download saved and listed in bubble + chrome://downloads');
+    await screenshot(downloads, 'smoke-downloads.png');
+
+    // ------------------------------------------------------------------
+    console.log('8. Chrome menu -> Settings, theme switching, bookmarks bar toggle');
+    await shell.evaluate(`document.querySelector('#menuBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#menu').hidden`)) === false, { label: 'main menu open' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#contentSnapshot').hidden === false && document.querySelector('#contentSnapshot').src.startsWith('data:image/')`)) === true, { label: 'page snapshot shown behind menu', timeout: 6000 });
+    ok('popup overlay: menu is painted above a snapshot while the native tab view is hidden');
+    const menuLabels = await shell.evaluate(`[...document.querySelectorAll('#menu .menu-label')].map((node) => node.textContent)`);
+    for (const expected of ['New tab', 'New window', 'New Incognito window', 'History', 'Downloads', 'Bookmarks and lists', 'Extensions', 'Print…', 'Cast, save, and share', 'More tools', 'Edit', 'Help', 'Settings', 'Exit']) {
+      assert(menuLabels.includes(expected), `menu contains "${expected}"`);
+    }
+    ok('Chrome menu opens with expected entries', `${menuLabels.length} labels`);
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'Settings'); item.click(); return true; })()`);
+    const settingsTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://settings'), 'settings target');
+    const settings = track(await connectTarget(settingsTarget, 'settings'));
+    await waitFor(async () => (await settings.evaluate(`document.querySelectorAll('.theme-card').length === 3 && document.querySelectorAll('.theme-card.selected').length === 1`)) === true, { label: 'settings bootstrapped with selected theme' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#menu').hidden`)) === true, { label: 'menu closed after navigation' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#contentSnapshot').hidden`)) === true, { label: 'snapshot removed after menu closes' });
+    await settings.evaluate(`document.querySelector('.theme-card[data-theme-value="light"]').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.documentElement.dataset.theme`)) === 'light', { label: 'shell switches to light theme' });
+    await waitFor(async () => (await settings.evaluate(`document.documentElement.dataset.theme`)) === 'light', { label: 'settings page switches to light theme' });
+    const lightInfo = await shell.evaluate(`({ tabstrip: getComputedStyle(document.querySelector('#titlebar')).backgroundColor, toolbar: getComputedStyle(document.querySelector('#toolbar')).backgroundColor })`);
+    assertEqual(lightInfo.tabstrip, 'rgb(211, 227, 253)', 'light tab strip color');
+    assertEqual(lightInfo.toolbar, 'rgb(255, 255, 255)', 'light toolbar color');
+    await screenshot(settings, 'smoke-settings-light.png');
+    await waitFor(async () => (await settings.evaluate(`Boolean(document.querySelector('#syncPanel')) && (document.querySelector('#syncStatus')?.textContent || '').includes('Chrome profile') && (document.querySelector('#syncFolderPath')?.textContent || '').length > 0`)) === true, { label: 'sync panel rendered' });
+    const syncUi = await settings.evaluate(`({
+      status: document.querySelector('#syncStatus').textContent,
+      profile: document.querySelector('#syncFolderPath').textContent,
+      hasChooseButton: Boolean(document.querySelector('#syncChooseBtn')),
+      toggleDisabled: document.querySelector('#syncToggle').disabled,
+      nowDisabled: document.querySelector('#syncNowBtn').disabled,
+    })`);
+    assertEqual(syncUi.hasChooseButton, false, 'no shared/OneDrive sync folder button');
+    assertEqual(syncUi.toggleDisabled, false, 'Chrome profile sync toggle available without sign-in');
+    assertEqual(syncUi.nowDisabled, false, 'Chrome profile sync now available without sign-in');
+    ok('Settings shows direct Chrome profile sync panel (no shared/OneDrive folder)', syncUi.profile);
+    await settings.evaluate(`document.querySelector('#syncNowBtn').click()`);
+    await delay(500);
+    const syncAfterClick = await settings.evaluate(`({
+      status: document.querySelector('#syncStatus').textContent,
+      disabled: document.querySelector('#syncNowBtn').disabled,
+      text: document.querySelector('#syncNowBtn').textContent,
+      notice: document.querySelector('#syncNotice') ? document.querySelector('#syncNotice').textContent : '',
+      noticeHidden: document.querySelector('#syncNotice') ? document.querySelector('#syncNotice').hidden : true,
+    })`);
+    assertEqual(syncAfterClick.disabled, false, 'Sync now re-enables after completing');
+    assertEqual(syncAfterClick.text, 'Sync now', 'Sync now label restored after completing');
+    assert(syncAfterClick.status.includes('Last checked'), `sync status refreshed after Sync now (${syncAfterClick.status})`);
+    assertEqual(syncAfterClick.noticeHidden, false, 'Sync now shows a result notice');
+    assert(syncAfterClick.notice.includes('Sync complete'), `Sync now notice reports completion (${syncAfterClick.notice})`);
+    ok('Settings Sync now button completes and shows a result notice');
+    await settings.evaluate(`document.querySelector('.theme-card[data-theme-value="dark"]').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.documentElement.dataset.theme`)) === 'dark', { label: 'shell switches back to dark theme' });
+    await waitFor(async () => (await settings.evaluate(`document.documentElement.dataset.theme`)) === 'dark', { label: 'settings page switches back to dark theme' });
+    const darkInfo = await shell.evaluate(`({ tabstrip: getComputedStyle(document.querySelector('#titlebar')).backgroundColor, toolbar: getComputedStyle(document.querySelector('#toolbar')).backgroundColor })`);
+    assertEqual(darkInfo.tabstrip, 'rgb(0, 0, 0)', 'dark tab strip color');
+    assertEqual(darkInfo.toolbar, 'rgb(53, 53, 53)', 'dark toolbar color');
+    ok('settings theme cards switch the whole browser between Chrome light/dark palettes');
+    const pageHeightWithBar = await settings.evaluate(`window.innerHeight`);
+    await settings.evaluate(`document.querySelector('#bookmarksToggle').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#bookmarksBar').hidden`)) === true, { label: 'bookmarks bar hidden' });
+    await waitFor(async () => (await settings.evaluate(`window.innerHeight`)) === pageHeightWithBar + 34, { label: 'tab view grows by 34px when the bookmarks bar hides' });
+    await settings.evaluate(`document.querySelector('#bookmarksToggle').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#bookmarksBar').hidden`)) === false, { label: 'bookmarks bar shown again' });
+    try {
+      await waitFor(async () => (await settings.evaluate(`window.innerHeight`)) === pageHeightWithBar, { label: 'tab view shrinks back by 34px when the bookmarks bar returns' });
+    } catch (error) {
+      const debug = {
+        innerHeight: await settings.evaluate(`window.innerHeight`),
+        outerHeight: await settings.evaluate(`window.outerHeight`),
+        scrollY: await settings.evaluate(`window.scrollY`),
+        original: pageHeightWithBar,
+        barHidden: await shell.evaluate(`document.querySelector('#bookmarksBar').hidden`),
+        barHeight: await shell.evaluate(`document.querySelector('#bookmarksBar').getBoundingClientRect().height`),
+        shellInnerHeight: await shell.evaluate(`window.innerHeight`),
+      };
+      throw new Error(`${error.message} debug=${JSON.stringify(debug)}`);
+    }
+    ok('settings bookmarks bar toggle updates the shell and relayouts the active tab view (±34px)');
+    await waitFor(async () => {
+      try {
+        const profile = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+        return profile.settings.theme === 'dark' && profile.settings.bookmarksBar === true;
+      } catch { return false; }
+    }, { label: 'settings persisted to profile.json' });
+    ok('settings persisted to profile.json');
+    await screenshot(settings, 'smoke-settings-dark.png');
+    await chord(settings, 'delete', { ctrl: true, shift: true });
+    await waitFor(async () => (await settings.evaluate(`document.querySelector('.settings-nav-item.active')?.dataset.target === 'privacy' && document.getElementById('privacy').getBoundingClientRect().top < 140`)) === true, { label: 'Settings scrolled to Privacy section', timeout: 4000 });
+    ok('Ctrl+Shift+Delete opens Settings scrolled to the Privacy section');
+
+    // ------------------------------------------------------------------
+    console.log('9. Ctrl+T new tab, tab context menu, tab search');
+    // Dispatch the chord to the shell window itself: Ctrl+T makes the shell the
+    // focused webContents, so the key-up belongs there too (sending the key-up
+    // to the old tab target would refocus that WebContentsView in CDP).
+    await pressKey(shell, 't', 'KeyT', 2, 84);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 2, { label: 'Ctrl+T opens a second tab' });
+    await waitFor(async () => (await activeTitle(shell)) === 'New Tab', { label: 'new tab active' });
+    await waitFor(async () => (await shell.evaluate(`document.activeElement?.id === 'omniboxInput' && document.querySelector('#omnibox').classList.contains('focused')`)) === true, { label: 'new tab omnibox focused', timeout: 4000 });
+    await delay(400);
+    const afterCtrlT = await shell.evaluate(`({ active: document.activeElement?.id, placeholder: document.querySelector('#omniboxInput').placeholder, focused: document.querySelector('#omnibox').classList.contains('focused') })`);
+    assertEqual(afterCtrlT.active, 'omniboxInput', 'new tab focuses omnibox');
+    assert(afterCtrlT.placeholder.includes('AI Mode'), 'focused empty New Tab omnibox shows the Chrome 159 AI Mode placeholder');
+    ok('Ctrl+T opens a focused New Tab', `placeholder="${afterCtrlT.placeholder}"`);
+    await waitFor(async () => (await getTargets(cdpPort)).filter((item) => item.url === 'rattle://newtab/').length >= 1, { label: 'new NTP target' });
+    await screenshot(shell, 'smoke-shell-light-or-dark.png');
+
+    // Tab context menu on the first (Settings) tab.
+    await shell.evaluate(`(() => { const node = document.querySelectorAll('.tab')[0]; const r = node.getBoundingClientRect(); node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 60, clientY: r.top + 16, button: 2 })); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#tabContextMenu').hidden`)) === false, { label: 'tab context menu open' });
+    const contextLabels = await shell.evaluate(`[...document.querySelectorAll('#tabContextMenu .context-item')].map((node) => node.textContent.trim())`);
+    assert(contextLabels.some((label) => label.startsWith('Duplicate')), 'tab context menu contains Duplicate');
+    assert(contextLabels.some((label) => label.startsWith('Close')), 'tab context menu contains Close');
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#tabContextMenu .context-item')].find((node) => node.textContent.trim().startsWith('Duplicate')); item.click(); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 3, { label: 'Duplicate creates a tab' });
+    await waitFor(async () => (await activeTitle(shell)) === 'Settings', { label: 'duplicated tab active' });
+    ok('tab context menu Duplicate creates and activates a copy');
+    await shell.evaluate(`document.querySelector('.tab.active .tab-close').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 2, { label: 'close button closes tab' });
+    ok('tab close button closes the active tab');
+
+    await shell.evaluate(`document.querySelector('#tabSearchBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#tabSearchPanel').hidden`)) === false, { label: 'tab search panel open' });
+    const searchItems = await shell.evaluate(`document.querySelectorAll('#tabSearchList .tab-search-row').length`);
+    assertEqual(searchItems, 2, 'tab search lists both tabs');
+    await shell.evaluate(`(() => { const input = document.querySelector('#tabSearchInput'); input.value = 'Settings'; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('#tabSearchList .tab-search-row').length`)) === 1, { label: 'tab search filters' });
+    await shell.evaluate(`document.querySelector('#tabSearchList .tab-search-row').click()`);
+    await waitFor(async () => (await activeTitle(shell)) === 'Settings', { label: 'tab search activates chosen tab' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#tabSearchPanel').hidden`)) === true, { label: 'tab search closes after selection' });
+    ok('tab search filters and switches tabs');
+
+    // ------------------------------------------------------------------
+    console.log('10. Omnibox search query through the Rattle-dialect resolver');
+    await shell.evaluate(`document.querySelector('#newTabBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 3, { label: 'third tab created' });
+    await waitFor(async () => (await activeTitle(shell)) === 'New Tab', { label: 'third tab is New Tab' });
+    await typeInOmnibox(shell, 'hello world');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxDropdown').hidden`)) === false, { label: 'search suggestions open' });
+    const suggestion = await shell.evaluate(`(() => { const row = document.querySelector('.omni-row.selected'); return { primary: row?.querySelector('.row-primary')?.textContent, secondary: row?.querySelector('.row-secondary')?.textContent }; })()`);
+    assertEqual(suggestion.primary, 'hello world', 'search text row');
+    assertEqual(suggestion.secondary, 'Google Search', 'search row hint');
+    await pressEnterInOmnibox(shell);
+    const googleTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('https://www.google.com/search?q=hello%20world'), 'Google search request', { timeout: 12000 });
+    ok('Enter on a search query starts the Google search URL', googleTarget.url);
+    // Close the search tab with Ctrl+W through the page's before-input-event handler.
+    const googleCdp = track(await connectTarget(googleTarget, 'google search'));
+    await chord(googleCdp, 'w', { ctrl: true }).catch(() => {});
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 2, { label: 'Ctrl+W closes search tab', timeout: 8000 });
+    ok('Ctrl+W closes the active tab');
+
+    // ------------------------------------------------------------------
+    console.log('11. Find in page overlay');
+    await shell.evaluate(`document.querySelector('#newTabBtn').click()`);
+    await waitFor(async () => (await activeTitle(shell)) === 'New Tab', { label: 'new NTP for find test' });
+    const ntp2 = await tabTarget(cdpPort, (item) => item.url === 'rattle://newtab/', 'fresh NTP target');
+    const ntp2Cdp = track(await connectTarget(ntp2, 'ntp for find'));
+    await waitFor(async () => (await ntp2Cdp.evaluate(`document.querySelectorAll('.ntp-shortcut').length`)) >= 2, { label: 'fresh NTP ready' });
+    await ntp2Cdp.evaluate(`(() => { const input = document.querySelector('#ntpSearchInput'); input.value = ${JSON.stringify(siteUrl)}; input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#ntpSearchForm').requestSubmit(); return true; })()`);
+    const localHome = await tabTarget(cdpPort, (item) => item.url === siteUrl, 'local home for find');
+    const localCdp = track(await connectTarget(localHome, 'local home for find'));
+    await waitFor(async () => (await localCdp.evaluate(`document.querySelector('#home-title')?.textContent || ''`)).includes('local smoke site'), { label: 'local home ready for find' });
+    await chord(localCdp, 'f', { ctrl: true });
+    const findTargetInfo = await findTarget(cdpPort, isFind, { label: 'find overlay target', timeout: 8000 });
+    const findCdp = track(await connectTarget(findTargetInfo, 'find overlay'));
+    await waitFor(async () => (await findCdp.evaluate(`document.readyState === 'complete' && !!document.querySelector('#findInput')`)) === true, { label: 'find overlay DOM' });
+    await findCdp.evaluate(`(() => { const input = document.querySelector('#findInput'); input.value = 'needle'; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await waitFor(async () => (await findCdp.evaluate(`document.querySelector('#findCount').textContent`)) === '1/2', { label: 'find reports 1/2 matches', timeout: 8000 });
+    await findCdp.evaluate(`document.querySelector('#findNext').click()`);
+    await waitFor(async () => (await findCdp.evaluate(`document.querySelector('#findCount').textContent`)) === '2/2', { label: 'find next moves to 2/2' });
+    await findCdp.evaluate(`(() => { const input = document.querySelector('#findInput'); input.value = 'no-such-token-xyz'; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await waitFor(async () => (await findCdp.evaluate(`document.querySelector('#findCount').textContent`)) === '1/0', { label: 'find reports no results as 1/0' });
+    assertEqual(await findCdp.evaluate(`document.querySelector('#findCount').classList.contains('no-results')`), true, 'no-results styling applied');
+    ok('Ctrl+F opens find overlay, counts matches (1/2 -> 2/2) and shows 1/0 for no results');
+    await findCdp.evaluate(`document.querySelector('#findClose').click()`);
+    await delay(250);
+    await chord(localCdp, 'f', { ctrl: true });
+    await waitFor(async () => (await findCdp.evaluate(`document.querySelector('#findInput').value`)) === '', { label: 'find reopened with cleared query', timeout: 8000 });
+    ok('closing and reopening find clears the previous query');
+    await findCdp.evaluate(`document.querySelector('#findClose').click()`);
+
+    // ------------------------------------------------------------------
+    console.log('12. Incognito window');
+    const shellTargetsBefore = (await getTargets(cdpPort)).filter(isShell);
+    await shell.evaluate(`window.browserAPI.command({ type: 'window:incognito' }); true`);
+    const incognitoShellTarget = await waitFor(async () => {
+      const shells = (await getTargets(cdpPort)).filter(isShell);
+      return shells.find((item) => item.id !== shellTarget.id) || null;
+    }, { label: 'incognito window shell', timeout: 8000 });
+    const incognitoShell = track(await connectTarget(incognitoShellTarget, 'incognito shell'));
+    await waitFor(async () => (await incognitoShell.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'incognito window has one tab' });
+    const incognitoInfo = await incognitoShell.evaluate(`({ cls: document.body.className, incognito: document.body.classList.contains('incognito'), title: document.title, tabSearchTitle: document.querySelector('#tabSearchBtn').title, menuProfile: null })`);
+    assertEqual(incognitoInfo.incognito, true, 'incognito body class');
+    assert(incognitoInfo.tabSearchTitle.toLowerCase().includes('incognito'), 'tab strip shows incognito indicator');
+    assertEqual(shellTargetsBefore.length, 1, 'exactly one normal window before opening incognito');
+    await screenshot(incognitoShell, 'smoke-incognito-shell.png');
+    ok('New Incognito window opens with private chrome', incognitoInfo.tabSearchTitle);
+    await incognitoShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`);
+    await waitFor(async () => (await getTargets(cdpPort)).filter(isShell).length === 1, { label: 'incognito window closed', timeout: 8000 });
+    ok('closing incognito window leaves the normal window open');
+
+    // ------------------------------------------------------------------
+    console.log('13. New capabilities: compression, favicon cache, translate, passwords, safety, AI, updates, permissions, downloads, extensions');
+    // --- Tab compression: many tabs shrink smoothly before the strip scrolls.
+    const baseTabCount = await shell.evaluate(`document.querySelectorAll('.tab').length`);
+    const baseTabIds = await shell.evaluate(`[...document.querySelectorAll('.tab')].map((node) => node.dataset.id)`);
+    for (let i = 0; i < 9; i += 1) {
+      await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', background: true }); true`);
+    }
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === baseTabCount + 9, { label: 'background tabs created' });
+    const compression = await shell.evaluate(`(() => {
+      const active = document.querySelector('.tab.active');
+      const strip = document.querySelector('#titlebar');
+      return { width: active.getBoundingClientRect().width, count: document.querySelectorAll('.tab').length, overflow: strip.scrollWidth - strip.clientWidth };
+    })()`);
+    assert(compression.width < 240 && compression.width >= 46, `tab width compressed (${compression.width})`);
+    assert(compression.overflow <= 1, `tab strip does not overflow yet (${compression.overflow})`);
+    const addedTabIds = await shell.evaluate(`[...document.querySelectorAll('.tab')].map((node) => node.dataset.id).filter((id) => !${JSON.stringify(baseTabIds)}.includes(id))`);
+    await shell.evaluate(`(() => { for (const id of ${JSON.stringify(addedTabIds)}) window.browserAPI.command({ type: 'tab:close', id }); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === baseTabCount, { label: 'background tabs closed' });
+    ok('tab strip compresses many tabs before scrolling', `${compression.count} tabs at ${Math.round(compression.width)}px each`);
+
+    // --- Favicon cache: real favicon from the local site renders on History.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: 'chrome://history/' }); true`);
+    const favHistoryTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://history'), 'history page for favicon check');
+    const favHistory = track(await connectTarget(favHistoryTarget, 'history favicon'));
+    await waitFor(async () => (await favHistory.evaluate(`[...document.querySelectorAll('.favicon-icon img')].some((img) => img.src.startsWith('data:image') && img.naturalWidth > 0)`)) === true, { label: 'cached favicon rendered on history', timeout: 10000 });
+    ok('real site favicon cached and rendered on History');
+
+    // --- Translate page via the local mock endpoint.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}translate-page`)} }); true`);
+    const trTarget = await tabTarget(cdpPort, (item) => item.url === `${siteUrl}translate-page`, 'translate page target');
+    const trTab = track(await connectTarget(trTarget, 'translate page'));
+    await waitFor(async () => (await trTab.evaluate(`document.querySelector('#trTitle')?.textContent`)) === 'Hello world', { label: 'translate page ready' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#translateBtn').hidden === false`)) === true, { label: 'translate button visible' });
+    await shell.evaluate(`document.querySelector('#translateBtn').click(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#translateBubble').hidden === false`)) === true, { label: 'translate bubble open' });
+    await shell.evaluate(`(() => { const select = document.querySelector('#translateLang'); select.value = 'es'; select.dispatchEvent(new Event('change', { bubbles: true })); document.querySelector('#translateGo').click(); return true; })()`);
+    await waitFor(async () => (await trTab.evaluate(`document.querySelector('#trTitle')?.textContent`)).startsWith('Hola '), { label: 'page translated', timeout: 10000 });
+    const translatedTitle = await trTab.evaluate(`document.querySelector('#trTitle').textContent`);
+    assertEqual(translatedTitle, 'Hola Hello world', 'translated heading text');
+    await shell.evaluate(`(() => { const btn = document.querySelector('#translateRestore'); if (btn && !btn.hidden) btn.click(); return true; })()`);
+    await waitFor(async () => (await trTab.evaluate(`document.querySelector('#trTitle')?.textContent`)) === 'Hello world', { label: 'original page restored', timeout: 8000 });
+    ok('Translate translates page text and restores the original', translatedTitle);
+
+    // --- Password Manager page: add a password and verify encrypted storage.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: 'rattle://password-manager/' }); true`);
+    const pwTarget = await tabTarget(cdpPort, (item) => item.url.includes('password'), 'password manager target');
+    const pwTab = track(await connectTarget(pwTarget, 'password manager'));
+    await waitFor(async () => (await pwTab.evaluate(`document.readyState === 'complete' && (document.querySelector('#pwSummary')?.textContent || '').includes('saved password')`)) === true, { label: 'password manager rendered' });
+    await pwTab.evaluate(`(() => {
+      document.querySelector('#pwAddBtn').click();
+      document.querySelector('#pwSite').value = 'https://example.com';
+      document.querySelector('#pwUsername').value = 'smoke@example.com';
+      document.querySelector('#pwPassword').value = 's3cret-smoke-pw';
+      document.querySelector('#pwForm').requestSubmit();
+      return true;
+    })()`);
+    await waitFor(async () => (await pwTab.evaluate(`document.querySelector('#pwList')?.textContent || ''`)).includes('smoke@example.com'), { label: 'saved password listed', timeout: 8000 });
+    ok('Password Manager page saves a login entry');
+
+    // --- Safe Browsing warning and continue bypass for a seeded threat URL.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(phishUrl)} }); true`);
+    const safetyTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://safe-browsing'), 'safe browsing warning target');
+    const safetyTab = track(await connectTarget(safetyTarget, 'safe browsing'));
+    await waitFor(async () => (await safetyTab.evaluate(`document.querySelector('#sbTitle')?.textContent === 'Deceptive site ahead' && document.querySelector('#sbUrl')?.textContent === ${JSON.stringify(phishUrl)}`)) === true, { label: 'safe browsing warning rendered' });
+    const safetyUrlShown = await safetyTab.evaluate(`document.querySelector('#sbUrl').textContent`);
+    assertEqual(safetyUrlShown, phishUrl, 'warning shows blocked URL');
+    await safetyTab.evaluate(`document.querySelector('#sbContinue').click(); true`);
+    await waitFor(async () => (await safetyTab.evaluate(`location.href`)) === phishUrl, { label: 'continue bypass navigates to site', timeout: 10000 });
+    await waitFor(async () => (await safetyTab.evaluate(`document.querySelector('#bypassTitle')?.textContent || ''`)) === 'Bypassed warning', { label: 'bypassed site loads' });
+    ok('Safe Browsing blocks a listed URL before load and Continue bypass works');
+
+    // --- AI Mode with a local OpenAI-compatible mock.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: 'rattle://ai-mode/' }); true`);
+    const aiTarget = await tabTarget(cdpPort, (item) => item.url.includes('ai-mode'), 'ai mode target');
+    const aiTab = track(await connectTarget(aiTarget, 'ai mode'));
+    await waitFor(async () => (await aiTab.evaluate(`document.readyState === 'complete' && document.querySelector('#aiModel')?.value === 'gemini-2.5-flash'`)) === true, { label: 'AI Mode page rendered' });
+    await aiTab.evaluate(`(() => {
+      const provider = document.querySelector('#aiProvider');
+      provider.value = 'openai';
+      provider.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#aiModel').value = 'mock-model';
+      document.querySelector('#aiEndpoint').value = ${JSON.stringify(`http://127.0.0.1:${sitePort}/openai/chat/completions`)};
+      document.querySelector('#aiApiKey').value = 'smoke-key-12345';
+      document.querySelector('#aiSave').click();
+      return true;
+    })()`);
+    await waitFor(async () => (await aiTab.evaluate(`document.querySelector('#aiSetup').hidden`)) === true, { label: 'AI settings saved', timeout: 8000 });
+    await aiTab.evaluate(`(() => { document.querySelector('#aiInput').value = 'Hello AI'; document.querySelector('#aiForm').requestSubmit(); return true; })()`);
+    await waitFor(async () => (await aiTab.evaluate(`document.querySelector('#aiMessages')?.textContent || ''`)).includes('Mock AI reply: Hello AI'), { label: 'AI reply rendered', timeout: 10000 });
+    ok('AI Mode calls a configured OpenAI-compatible endpoint and renders the reply');
+
+    // --- Update service check against a local JSON feed.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: 'chrome://version/' }); true`);
+    const versionTarget = await tabTarget(cdpPort, (item) => item.url.includes('version'), 'version page target');
+    const versionTab = track(await connectTarget(versionTarget, 'version page'));
+    await waitFor(async () => (await versionTab.evaluate(`document.readyState === 'complete' && document.querySelectorAll('#versionRows .kv-row').length > 0`)) === true, { label: 'version page rendered' });
+    await versionTab.evaluate(`document.querySelector('#checkUpdatesBtn').click(); true`);
+    await waitFor(async () => (await versionTab.evaluate(`document.querySelector('#versionNote')?.textContent || ''`)).includes('9.9.9 is available'), { label: 'update check finds 9.9.9', timeout: 10000 });
+    assertEqual(await versionTab.evaluate(`document.querySelector('#downloadUpdateBtn').hidden`), false, 'download update button shown');
+    ok('Update service reports an available version from the configured feed');
+
+    // --- Chrome-style permission chip: allow notifications, block geolocation.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`http://127.0.0.1:${sitePort}/api/perms`)} }); true`);
+    const permsTarget = await tabTarget(cdpPort, (item) => item.url.endsWith('/api/perms'), 'permissions test page');
+    const permsTab = track(await connectTarget(permsTarget, 'permissions page'));
+    await waitFor(async () => (await permsTab.evaluate(`typeof window.askNotify === 'function'`)) === true, { label: 'permissions page ready' });
+    await permsTab.evaluate(`window.askNotify(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#permissionPrompt').hidden === false`)) === true, { label: 'permission chip shown', timeout: 8000 });
+    const permissionTitle = await shell.evaluate(`document.querySelector('#permissionTitle').textContent`);
+    assert(permissionTitle.includes('wants to show notifications'), `permission chip title (${permissionTitle})`);
+    await shell.evaluate(`document.querySelector('#permissionAllow').click(); true`);
+    await waitFor(async () => (await permsTab.evaluate(`window.__permResult`)) === 'granted', { label: 'notification permission granted', timeout: 8000 });
+    await permsTab.evaluate(`window.askGeo(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#permissionPrompt').hidden === false`)) === true, { label: 'geolocation permission chip shown', timeout: 8000 });
+    await shell.evaluate(`document.querySelector('#permissionBlock').click(); true`);
+    await waitFor(async () => (await permsTab.evaluate(`window.__geoResult`)) === 'denied', { label: 'geolocation permission blocked', timeout: 8000 });
+    ok('permission chip allows and blocks site permissions', permissionTitle);
+
+    // --- Dangerous download prompt: executable is quarantined until Keep.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}dangerous`)} }); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#dangerPrompt').hidden === false`)) === true, { label: 'dangerous download prompt shown', timeout: 10000 });
+    const dangerTitle = await shell.evaluate(`document.querySelector('#dangerDetail').textContent`);
+    assert(dangerTitle.includes('smoke-danger.exe'), `danger prompt names file (${dangerTitle})`);
+    assertEqual(fs.existsSync(path.join(DOWNLOAD_DIR, 'smoke-danger.exe')), false, 'dangerous file not placed in Downloads before decision');
+    await shell.evaluate(`document.querySelector('#dangerKeep').click(); true`);
+    await waitFor(async () => fs.existsSync(path.join(DOWNLOAD_DIR, 'smoke-danger.exe')), { label: 'kept dangerous download saved', timeout: 8000 });
+    ok('dangerous executable download is quarantined and saved only after Keep', dangerTitle);
+
+    // --- Extension store rejects an invalid ID with an inline error.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: 'rattle://extensions/' }); true`);
+    const extTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://extensions'), 'extensions page target');
+    const extTab = track(await connectTarget(extTarget, 'extensions page'));
+    await waitFor(async () => (await extTab.evaluate(`document.readyState === 'complete' && !!document.querySelector('#storeInput') && !!document.querySelector('#storeForm')`)) === true, { label: 'extensions page rendered' });
+    await extTab.evaluate(`(() => { document.querySelector('#storeInput').value = 'not-a-valid-id'; document.querySelector('#storeForm').requestSubmit(); return true; })()`);
+    await waitFor(async () => (await extTab.evaluate(`!document.querySelector('#storeStatus').hidden && document.querySelector('#storeStatus').classList.contains('error')`)) === true, { label: 'invalid store ID error shown', timeout: 8000 });
+    ok('extension store form validates Chrome Web Store IDs inline');
+
+    // ------------------------------------------------------------------
+    console.log('14. Clean up');
+    await shell.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
+    await waitFor(async () => childExited, { label: 'app exit', timeout: 8000 });
+    ok('window:exit quits the app and persists the session');
+    const profile = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+    assert(Array.isArray(profile.session.tabs) && profile.session.tabs.length >= 2, 'session tabs persisted');
+    assert(profile.history.some((entry) => entry.url === siteUrl), 'local site recorded in history');
+    ok('profile.json contains session and history', `${profile.session.tabs.length} tabs, ${profile.history.length} history entries`);
+    const localFavicon = Object.entries(profile.favicons || {}).find(([host, entry]) => host === '127.0.0.1' && entry && /^data:image\/png;base64,/i.test(entry.data || ''));
+    assert(Boolean(localFavicon), 'favicon cache persisted a data: URL for the local site');
+    const vaultPath = path.join(PROFILE_DIR, 'passwords.enc');
+    assert(fs.existsSync(vaultPath), 'password vault file created');
+    const vaultText = fs.readFileSync(vaultPath, 'utf8');
+    const vaultEnvelope = JSON.parse(vaultText);
+    assertEqual(vaultEnvelope.encrypted, true, 'password vault envelope is encrypted');
+    assert(!vaultText.includes('s3cret-smoke-pw') && !vaultText.includes('smoke@example.com'), 'passwords.enc does not contain plaintext credentials');
+    assertEqual(profile.ai.provider, 'openai', 'AI provider persisted');
+    assertEqual(profile.ai.model, 'mock-model', 'AI model persisted');
+    assert(String(profile.ai.endpoint || '').includes('/openai/chat/completions'), 'AI endpoint persisted');
+    const aiKeyPath = path.join(PROFILE_DIR, 'ai-key.enc');
+    assert(fs.existsSync(aiKeyPath), 'AI key file created');
+    const aiKeyRaw = fs.readFileSync(aiKeyPath);
+    assert(!aiKeyRaw.includes(Buffer.from('smoke-key-12345')), 'AI key file does not contain the plaintext key');
+    ok('profile.json persists favicon cache and AI config; vault + AI key files contain no plaintext secrets');
+
+    assertEqual(pageErrors.length, 0, `no uncaught renderer exceptions (${pageErrors.join(' | ')})`);
+    console.log(`\nSmoke test passed: ${passed} checks.`);
+    if (consoleErrors.length) {
+      console.log(`Console errors observed (${consoleErrors.length}), typically network errors for unavailable external hosts:`);
+      for (const line of [...new Set(consoleErrors)].slice(0, 12)) console.log(`  - ${line}`);
+    }
+  } finally {
+    for (const cdp of extraConnections) cdp.close();
+    if (!childExited) {
+      try { child.kill(); } catch { /* ignore */ }
+      await delay(500);
+      try { if (!childExited) child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    siteServer.close();
+    try { fs.closeSync(outFd); fs.closeSync(errFd); } catch { /* ignore */ }
+  }
+}
+
+main().catch((error) => {
+  console.error(`\nSmoke test FAILED: ${error.stack || error.message}`);
+  if (pageErrors.length) {
+    console.error('Page errors:');
+    for (const line of pageErrors) console.error(`  - ${line}`);
+  }
+  if (consoleErrors.length) {
+    console.error('Console errors:');
+    for (const line of [...new Set(consoleErrors)].slice(0, 10)) console.error(`  - ${line}`);
+  }
+  process.exitCode = 1;
+});

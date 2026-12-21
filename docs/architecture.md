@@ -1,0 +1,640 @@
+# Architecture
+
+Rattle Chrome runs on Castlabs' Electron for Content Security (ECS) 45.5.0+wvcus, an
+Electron 45 fork with Widevine CDM component support (stock Electron 45.8.2 is API-compatible
+but cannot load Widevine). Everything that draws pixels in a web page comes from ECS's bundled
+Chromium; everything Chrome-specific (window chrome, tabs, omnibox, internal pages, profile
+data) is implemented in the files listed below.
+
+| Concern | File(s) |
+|---|---|
+| Main process: windows, tabs, navigation, downloads, find, shortcuts, menus, protocol, IPC | `chrome-clone/src/main/main.js` |
+| JSON profile store | `chrome-clone/src/main/store.js` |
+| Chrome Web Store CRX download/parse/extract/install | `chrome-clone/src/main/crx.js` |
+| OS-encrypted password vault | `chrome-clone/src/main/password-vault.js` |
+| Page translation client/parser | `chrome-clone/src/main/translate.js` |
+| Safe Browsing blocklist + dangerous download classification | `chrome-clone/src/main/safety.js` |
+| AI Mode provider client (Gemini / OpenAI-compatible) | `chrome-clone/src/main/ai-service.js` |
+| Update feed check + SHA-256 verified download | `chrome-clone/src/main/update-service.js` |
+| Google account ListAccounts response parser + account sanitizer | `chrome-clone/src/main/google-account.js` |
+| Safe extension-folder copying (size/file limits) | `chrome-clone/src/main/extension-files.js` |
+| Live two-way bookmark + extension mirror with installed Google Chrome | `chrome-clone/src/main/chrome-sync.js` (uses `chrome-import.js`) |
+| Omnibox resolver (JS twin) and `chrome://` URL helpers | `chrome-clone/src/shared/url.js` |
+| TSV decoder for the Rattle-dialect core | `chrome-clone/src/shared/core-protocol.js` |
+| IPC channel names | `chrome-clone/src/shared/protocol.js` |
+| Sandboxed preloads | `chrome-clone/src/preload/{shell,tab,find}-preload.js` |
+| Shell renderer (browser chrome UI) | `chrome-clone/src/renderer/{index.html,app.js,styles.css}` |
+| Find overlay | `chrome-clone/src/renderer/{find.html,find.js,find.css}` |
+| Internal pages | `chrome-clone/src/pages/*` |
+| Rattle-dialect omnibox core | `rattle-core/src/{core.rs,main.rs}` → `rattle-core/bin/rattle-browser-core.exe` |
+
+## Process and view model
+
+```
+┌────────────────────────────── Electron main process ──────────────────────────────┐
+│ main.js                                                                            │
+│                                                                                    │
+│  BrowserWindowController (one per window)                                          │
+│   ├─ BrowserWindow  "shell"                                                        │
+│   │    └─ webContents: src/renderer/index.html  + shell-preload.js                 │
+│   │         window.browserAPI: ready / command / suggest / setOverlay / onState / onCommand │
+│   ├─ tabs: Map<tabId, Tab>                                                         │
+│   │    └─ WebContentsView + webContents + tab-preload.js                           │
+│   │         window.chromeClone (only when location.protocol === 'rattle:')         │
+│   ├─ findView: WebContentsView (lazy) src/renderer/find.html + find-preload.js     │
+│   └─ download bookkeeping, closed-tab stack, session-save timers                   │
+│                                                                                    │
+│  Store  <userData>/profile.json        core binary  rattle-core/bin/…exe (sync)    │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Shell window.** `BrowserWindow` with `titleBarStyle: 'hidden'` and `titleBarOverlay`
+  (Windows draws the minimize/maximize/close buttons in the strip color; the shell reserves
+  138 px on the right with `.titlebar-reserve`). It loads `src/renderer/index.html` with
+  `shell-preload.js`, `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`.
+  The shell never renders web content; it only renders the browser chrome.
+- **Tabs.** Each live tab owns a `WebContentsView` created with `tab-preload.js`,
+  `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`,
+  `spellcheck: false`. Normal windows share the persistent partition `persist:rattle-chrome`;
+  each Incognito window gets an in-memory partition `incognito:<windowId>`. Tabs restored from
+  the saved session start as metadata-only entries (`view: null, wc: null, discarded: true`) and
+  `ensureTabView()` mounts a `WebContentsView` the first time the tab is activated. A tab strip
+  entry therefore survives without a renderer process.
+- **Memory Saver.** `maybeDiscardBackgroundTabs()` runs on a timer (20 s default). It discards
+  background tabs that have been idle for at least 2 minutes, and when the sum of
+  `app.getAppMetrics()` private bytes exceeds the 560 MB soft budget it discards older idle
+  background tabs (at most two per sweep, never the active, audible, error-page or Safe Browsing
+  tab, and never while find is open). Before `wc.close()`, up to 40 navigation-history entries
+  (URL + title only; `pageState` blobs are dropped) are saved on `tab.discardedHistory`;
+  activating the tab calls `navigationHistory.restore()` (falling back to `loadURL()`), so
+  back/forward state survives sleeping. The constants and env overrides are
+  `TAB_DISCARD_IDLE_MS` (`RATTLE_TAB_DISCARD_MS`), `TAB_MEMORY_SWEEP_MS`
+  (`RATTLE_MEMORY_SWEEP_MS`) and `TAB_MEMORY_PRESSURE_BYTES` (`RATTLE_TAB_MEMORY_LIMIT_MB`).
+  All tab operations null-check `tab.wc`/`tab.view` so a sleeping or lazily restored tab can be
+  closed, bookmarked, reordered or saved without touching a destroyed WebContents.
+- **Layout.** The main process positions the active tab's view with `setBounds` below the
+  chrome: `40` (tab strip) + `46` (toolbar) + `34` when the bookmarks bar is shown
+  (`TAB_STRIP_HEIGHT`, `TOOLBAR_HEIGHT`, `BOOKMARKS_BAR_HEIGHT` in `main.js`). Only the active
+  tab's view is attached to `win.contentView`; switching tabs removes the previous child view
+  and adds the new one. The find overlay is added as another child view above the page. While
+  a shell popup is open, the active tab view (and find view) is temporarily detached and the
+  shell paints a captured snapshot instead (see "Shell popup overlay").
+- **Tab registry.** `tabRegistry: webContents.id → { controller, tab }` lets IPC handlers map
+  a sender to its window and tab without trusting anything the renderer sends.
+
+## Startup
+
+1. `app.setName('Rattle Chrome')`, single-instance lock; a second launch forwards URLs to the
+   first instance (`second-instance`), which opens them in tabs of the focused window.
+2. `app.whenReady()`: create `Store` at `app.getPath('userData')/profile.json`, create and
+   load `PasswordVault` (`<userData>/passwords.enc`, Electron `safeStorage` crypto box), load
+   AI settings/key (`ai-key.enc`), load the Safe Browsing list (`threat-list.json`), purge
+   `<userData>/quarantine/`, locate the core executable (`getCoreExecutable`), register IPC
+   handlers, configure sessions (`ensureSession`), restore persisted extensions, subscribe to
+   `nativeTheme` changes, and schedule `prewarmFavicons()` (1.5 s) and
+   `refreshThreatListIfStale()` (2.5 s, OpenPhish; disabled by
+   `RATTLE_DISABLE_THREAT_FEED=1`).
+3. Decide the first window: `--incognito` forces an Incognito window; URL arguments (http,
+   https, `chrome://`, `www.`) suppress session restore and become tabs; `--no-session-restore`
+   suppresses restore.
+4. `BrowserWindowController` loads `index.html`. On its `did-finish-load`,
+   `bootstrapTabs()` either restores the saved session (when `startup === 'continue'` and
+   `restoreTabs` is true, up to 24 tabs with pinned flags and active index) or opens one
+   `rattle://newtab/` tab focused on the omnibox. Restored tabs are metadata-only
+   (`fromSession: true`), and only the active restored tab mounts a `WebContentsView` at
+   startup; the rest stay lazy until clicked.
+
+## Protected content (Widevine DRM)
+
+Stock Electron does not ship or load Widevine CDM, which makes DRM pages fail with errors
+such as Netflix `M7701-1003`. Rattle Chrome therefore uses the Castlabs ECS runtime
+(`vendor/ecs/electron-v45.5.0+wvcus-win32-x64.zip`, extracted into
+`node_modules/electron/dist` by `scripts/use-ecs-runtime.mjs` and used by
+`npm.cmd run package` via `--electron-version`/`--electron-zip-dir`) and awaits
+`components.whenReady()` in the main process. The ECS `components` API uses Chromium's
+component updater to download/update the Widevine Content Decryption Module into
+`<userData>/WidevineCdm/<version>`.
+
+- `ensureProtectedContentReady()` starts when `app.whenReady()` fires, overlapping other
+  startup work, and the first `BrowserWindow` is created only after it settles or a 15 s
+  timeout elapses. Installation/update failures and timeouts are logged as warnings and do
+  not block startup.
+- Set `RATTLE_DISABLE_WIDEVINE=1` to skip component initialization (the smoke test sets it
+  so it stays offline and fast).
+- The CDM is not bundled in the repository; first launch needs network access to Google's
+  component service. ECS community builds are VMP-signed for **development** only (Castlabs
+  README: usable with Widevine UAT or other servers that accept development clients).
+  Production services such as Netflix require a **production VMP signature** from Castlabs'
+  EVS service; `scripts/evs-sign.mjs` (`npm.cmd run sign`) invokes
+  `python -m castlabs_evs.vmp sign-pkg` on the packaged folder for that purpose. Signing
+  needs a free EVS account (e-mail-confirmed signup) and must be repeated after each
+  repackage because the signature lives in the packaged runtime files.
+- Verified on the packaged build with the real profile: on `netflix.com`,
+  `navigator.requestMediaKeySystemAccess('com.widevine.alpha', …)` resolves and
+  `createMediaKeys()` completes, so the old protected-content error (`M7701-1003`) is gone.
+  Starting playback on the development-signed build then produces a Netflix player error
+  (`M7111-1957-…`, "session has expired"). Netflix's web bundle handles device-exit player
+  errors (`should_reset_device`, `should_exit_device`, `received_soad`) by navigating to
+  `/SignOut?lnkctr=mL`, which redirects to `/logout`; that is why a freshly signed-in
+  account is immediately redirected back to the login page on a development VMP build.
+  Signing the package with EVS is the missing requirement for production Netflix playback.
+
+## Omnibox resolution data flow
+
+```
+omnibox Enter / suggestion chosen
+        │  window.browserAPI.command({type:'nav:go', input})     (shell → main, shell:command)
+        ▼
+handleCommand('nav:go') → navigateActiveInput(input)
+        ▼
+resolveInput(text)                                  main.js
+   ├─ coreResolve(text): execFileSync(coreExe, ['resolve', text], {timeout: 1500})
+   │      parseCoreOutput() in src/shared/core-protocol.js decodes the 5-field TSV record
+   │      → {kind, page, url, displayUrl, query}; only the trailing line break is stripped,
+   │      the trailing empty query field is preserved, and \\ \t \n \r escapes are decoded
+   │      (returns null on missing binary, non-zero exit, timeout or wrong field count)
+   ├─ every successful core result is compared with the JS twin; mismatches are logged once
+   │  per input with console.warn
+   └─ fallback: urlTools.resolveInput(text)          src/shared/url.js
+        ▼
+navigateTabResolved(tab, resolution) → navigateTab(tab, resolution.url, resolution.displayUrl)
+```
+
+- The resolver returns `kind: 'url' | 'search' | 'internal'`, the real `url` to load, a
+  `displayUrl` for the omnibox (search text for searches, `chrome://host/` for internal
+  pages), and the search `query`.
+- The exact overload rules are tabulated in [`rattle-core/README.md`](../rattle-core/README.md#what-the-core-does);
+  the JS twin in `src/shared/url.js` is kept behaviourally identical and is the parity oracle.
+- **Suggestions** take a different path: the shell calls
+  `browserAPI.suggest(text)` → `ipcMain.handle('shell:suggest')` → `controller.getSuggestions`.
+  That combines `store.searchHistory` (top 5), `store.searchBookmarks` (top 3) and, only when
+  the resolver classifies the text as a search, `googleSuggest(query)` — an HTTPS request to
+  `https://suggestqueries.google.com/complete/search?client=chrome&hl=en&q=…` with a 1.4 s
+  timeout and a 64 KB body cap. The shell debounces input by 55 ms and drops stale responses
+  by sequence number.
+- The dropdown is built in `app.js` (`buildSuggestionItems`): a URL row first for URL-like
+  input, then up to 6 search suggestions, then history and bookmark rows (deduplicated by
+  URL), capped at 10 rows.
+
+## Tab creation and navigation
+
+```
+createTab({url, title, activate, pinned, index, focusOmnibox, background, fromSession})
+  ├─ normalizeForLoad(url)                         chrome://host → rattle://page/, about:newtab → rattle://newtab/,
+  │                                                other schemes → resolveInput(url).url
+  ├─ insert metadata into tabs / tabOrder (pinned tabs sort first)
+  ├─ fromSession ? (lazy: view = null, wc = null, discarded = true)
+  │              : ensureTabView(tab, {initialLoad: true})
+  │                  ├─ new WebContentsView({preload: tab-preload.js, partition, …})
+  │                  ├─ wireTab(tab)               event listeners (below)
+  │                  ├─ Safe Browsing check → showSafetyWarning or wc.loadURL(target)
+  │                  └─ restore discardedHistory (≤40 URL/title entries) if present
+  └─ activateTab(id) → ensureTabView if sleeping, attach view, layout(), coalesced notifyState()
+```
+
+`wireTab` forwards Chromium events into tab state and shell state:
+
+| Event | Effect |
+|---|---|
+| `did-start-loading`, `did-stop-loading`, `did-start-navigation` (main frame) | `isLoading`, navigation buttons, `notifyState()` |
+| `did-navigate` | commit `actualUrl`/`targetUrl`, set display `url` via `toDisplayUrl`, apply cached per-site zoom (`zoomLevels` by origin), clear the Safe Browsing flag, reset translation state, cancel pending permission prompts for the tab, record history for `http(s)` pages (normal windows only), close find, schedule session save |
+| `did-navigate-in-page` (main frame) | update URL/history state without reloading |
+| `did-fail-load` (main frame, not `ERR_ABORTED`) | store `tab.error`, load `rattle://error/?url=…&code=…&description=…` in the same tab; reload re-attempts the failed URL |
+| `render-process-gone` | show an error page with `ERR_RENDERER_GONE` |
+| `page-title-updated`, `page-favicon-updated` | update tab title/favicon; title updates are written back to history; `page-favicon-updated` fetches the icon via `net.fetch` (4 s timeout, image/*, ≤24 KB) and caches it as a `data:` URL in `store.favicons[host]` |
+| `media-started-playing`, `media-paused` | audible indicator |
+| `zoom-changed` | Ctrl+wheel zoom steps of 0.1 |
+| `found-in-page` | forwarded to the find overlay |
+| `before-input-event` | `handleShortcutInput(event, input, 'tab')` |
+| `context-menu` | native Electron menu for links, editable fields, selections, navigation, save/print, view source, inspect |
+| `setWindowOpenHandler` | denies native popups; opens `http(s):` targets from any page, and `rattle:`/`file:` targets only when the opener is itself a `rattle:`/`file:` page, as a new tab (foreground, or background for `background-tab` disposition) |
+| `will-navigate` | blocks renderer-initiated navigations to disallowed schemes via `isAllowedUrlFrom`: only `http(s):` (or `rattle:`/`file:` when the current page is local) are allowed; checks `safetyThreatFor(url)` unless bypassed and shows the Safe Browsing warning |
+| `will-redirect` | applies the same `isAllowedUrlFrom` allowlist and Safe Browsing check to server-side redirects |
+| `destroyed` | cancels any permission requests and dangerous-download prompts owned by the tab/window |
+
+`normalizeForLoad` refuses anything that is not `http:`, `https:`, `file:`, `rattle:`,
+`view-source:` or a `chrome://` / `about:` internal URL: everything else goes through
+`resolveInput`, so `javascript:` and unknown schemes become Google searches rather than
+navigations.
+
+## State broadcast
+
+```
+main.js                                          shell renderer (app.js) / find overlay / internal pages
+─────────                                        ───────────────────────────────────────────────────────
+notifyState() ──coalesced 16 ms──▶ shell:state ──▶ applyState(state)        [shell]
+              └─ui:find-theme (if find open)──▶ find.js                   [find]
+
+broadcastState()      = notifyState() for every open window
+broadcastInternalData() = snapshots store → internal:data for every tab on rattle://
+sendToShell(payload)  ──shell:command (ui:focus-omnibox | ui:toast | ui:close-popups | ui:blur-omnibox |
+                        ui:permission-prompt | ui:danger-prompt | ui:translate-state)──▶ app.js
+```
+
+`shellState()` contains: window id, Incognito flag, resolved theme, active tab id, the ordered
+tab list (title, display URL, actual URL, favicon, loading, back/forward, pinned, muted,
+audible, zoom, error flags, internal/new-tab flags, bookmarked flag, active flag), bookmarks
+bar visibility, the six most recent downloads plus the active download count, settings, window
+flags (maximized, full screen, focused), find state, active zoom, version numbers and whether
+the core executable was found. `bookmarks` and `favicons` are included only when
+`store.collectionsVersion` changed since the window last received them; the shell's
+`applyState()` keeps its previous collections when those fields are omitted. The shell
+re-renders from this snapshot; it holds no persistent state of its own.
+
+`notifyState()` is called from every mutation (tab lifecycle, navigation events, downloads,
+bookmarks, zoom, focus/blur, theme changes from `nativeTheme`, settings updates) but only
+schedules one 16 ms delivery (`scheduleNotify()`), so bursts of events produce a single
+snapshot. `focusShellOmnibox()` flushes a pending snapshot before sending
+`ui:focus-omnibox` so the shell knows the active tab/placeholder when focus lands.
+`persistSessionNow()` skips the profile write when the serialized session signature is
+unchanged.
+
+## IPC channels
+
+Channel names are defined in `chrome-clone/src/shared/protocol.js`. The sandboxed preloads
+use the same string literals because they cannot `require` project files.
+
+| Channel | Direction | Kind | Purpose |
+|---|---|---|---|
+| `shell:command` | shell → main | `send` | User actions from the shell chrome (`tab:*`, `nav:*`, `bookmark:*`, `zoom:*`, `window:*`, `edit:*`, `settings:*`, `downloads:*`, `page:clear-data`, `ui:find-close`). |
+| `shell:command` | main → shell | `send` | UI directives: `ui:focus-omnibox`, `ui:toast`, `ui:close-popups`, `ui:blur-omnibox`. |
+| `shell:state` | main → shell | `send` | Full state snapshot. |
+| `shell:ready` | shell → main | `send` | Shell finished loading; main answers with a state snapshot. |
+| `shell:suggest` | shell → main | `invoke` | Omnibox suggestions (history, bookmarks, Google Suggest). |
+| `shell:overlay` | shell → main | `invoke` | `true` while a shell popup is visible → main detaches the active tab (and find) view and resolves with a PNG data URL of the page from `capturePage()`, or `null`; `false` re-attaches the views and re-runs layout. |
+| `shell:permission-decision` | shell → main | `invoke` | `{id, allow}` answer to the in-browser permission chip. |
+| `shell:danger-decision` | shell → main | `invoke` | `{id, keep}` answer to the dangerous-download prompt. |
+| `internal:bootstrap` | internal page → main | `invoke` | Theme, Incognito flag, platform, profile data, version info, profile path, command line, core path. |
+| `internal:data` | internal page → main | `invoke` | Fresh theme + profile data. |
+| `internal:data` | main → internal page | `send` | Push after any profile change (`broadcastInternalData`). |
+| `internal:action` | internal page → main | `invoke` | Profile mutations and commands from internal pages (see below); resolves with the updated data. |
+| `internal:open` | internal page → main | `send` | Navigate the sending tab to a URL (New Tab search, shortcut tiles, links). |
+| `find:command` | find overlay → main | `send` | `{type: 'query' | 'next' | 'prev' | 'close'}`. |
+| `find:result` | main → find overlay | `send` | `ui:find-open`, `ui:find-result`, `ui:find-theme`. |
+| `tab:user-input` | tab preload → main | `send` | Real `pointerdown`/`keydown` in a tab (no payload); cancels a pending omnibox focus reclaim. |
+
+`handleCommand(type, payload)` in `main.js` is the single entry point for shell commands;
+`handleInternalAction(action, payload, senderTab)` is the single entry point for internal
+page actions.
+
+## Internal pages and the `rattle://` scheme
+
+Chrome's own pages are addressed as `chrome://<host>/`, but Chromium will not load that
+scheme here. The app therefore serves its pages from a custom privileged scheme:
+
+1. `protocol.registerSchemesAsPrivileged([{scheme: 'rattle', privileges: {standard: true,
+   secure: true, supportFetchAPI: true, corsEnabled: true, stream: true}}])`.
+2. `ensureSession(partition)` installs `ses.protocol.handle('rattle', handleRattleProtocol)`.
+   `resolveRattleFile(url)` maps:
+   - `rattle://assets/<name>` → `chrome-clone/assets/<basename>` (logo images, Web Store icon);
+   - `rattle://<known host>/` → the page file from `INTERNAL_PAGE_FILES` (`newtab.html`,
+     `history.html`, `downloads.html`, `bookmarks.html`, `settings.html`, `extensions.html`,
+     `passwords.html` for `password-manager`/`passwords`, `ai-mode.html`,
+     `safe-browsing.html`, `version.html`, `error.html`, `unknown.html`; `new-tab-page`
+     aliases `newtab`);
+   - any path whose basename has an extension (relative `pages.css`, `newtab.js`, …) →
+     `chrome-clone/src/pages/<basename>`.
+   Only base names are used, so paths cannot escape these two directories. Files are returned
+   with `net.fetch(file://…)`.
+3. Display/target conversion lives in `src/shared/url.js`: `toDisplayUrl('rattle://history/')`
+   → `chrome://history/`; `toTargetUrl('chrome://settings/privacy')` → `rattle://settings/`;
+   unknown hosts → `rattle://unknown/?host=<host>`. The resolver (`resolveInput`) performs
+   the same mapping for typed text. `normalizeForLoad` applies it to every requested URL.
+4. Internal pages are ordinary tabs, so they are subject to the same partition, layout and
+   keyboard handling as web pages. When an internal page loads, its script calls
+   `chromeClone.getBootstrap()`; subsequent profile changes arrive through
+   `chromeClone.onData` and `chromeClone.refresh()`.
+5. Fragments are not part of the resolver's internal-page mapping, so `Ctrl+Shift+Delete`
+   opens `rattle://settings/#privacy` directly through `navigateTab`; `settings.js` scrolls to
+   `location.hash` on load and on `hashchange`. Internal pages render cached favicons from
+   `data.favicons` (`pages-common.js` `faviconData`) and request missing ones through the
+   `favicons.ensure` action; when no icon is cached they draw an offline letter circle from
+   an FNV-1a hash of the hostname. No third-party favicon service is contacted.
+
+Actions accepted by `internal:action` (`handleInternalAction`):
+
+| Area | Actions |
+|---|---|
+| History | `history.remove`, `history.clear` |
+| Bookmarks | `bookmarks.add`, `bookmarks.update`, `bookmarks.remove` |
+| Settings | `settings.update`, `reset-settings`, `clear-browsing-data`, `choose-download-dir` |
+| Downloads | `downloads.open`, `downloads.show`, `downloads.remove`, `downloads.clear`, `downloads.pause`, `downloads.resume`, `downloads.cancel` |
+| Navigation | `navigate` (resolved via `resolveInput`), `open-url`, `new-tab`, `new-window`, `open-external` (http/https/mailto only) |
+| New Tab | `shortcuts.add`, `shortcuts.remove` |
+| Favicons | `favicons.ensure` (fetch and cache `<origin>/favicon.ico` for URLs whose host has no cached icon) |
+| Passwords | `passwords.add`, `passwords.update`, `passwords.remove`, `passwords.touch` (encrypted `PasswordVault`) |
+| AI Mode | `ai.configure` (provider/model/endpoint and encrypted key; `clearKey`), `ai.chat` (returns `actionResult.text` or `actionError`) |
+| Safety | `safety.back`, `safety.continue` (adds to the bypass set and navigates) |
+| Updates | `updates.check`, `updates.download` (feed URL = `RATTLE_UPDATE_FEED` or `settings.updateFeed`; SHA-256 verified, saved to the downloads folder) |
+| Extensions | `extensions.load` (directory picker → `session.loadExtension` on `persist:rattle-chrome`), `extensions.install-store` (parse ID/link → `crx.js` download/unpack into `<userData>/extensions/<id>` → `loadExtension`), `extensions.toggle`, `extensions.remove` (also removes store-installed files) |
+
+`clear-browsing-data` empties history, clears the cache and clears cookies, local storage,
+IndexedDB, service workers and cache storage for `persist:rattle-chrome`. `reset-settings`
+restores `DEFAULT_SETTINGS` and leaves bookmarks, history and downloads untouched.
+
+## Downloads
+
+```
+web page (or save-page) triggers a Chromium download
+  → session 'will-download' → handleWillDownload
+      ├─ filename dangerous (safety.isDangerousFilename: exe/msi/bat/ps1/vbs/jar/apk/…)?
+      │     ├─ savePath = <userData>/quarantine/<unique filename>
+      │     ├─ record state 'blocked', danger: true; prompt shown in shell (#dangerPrompt)
+      │     └─ decision: Keep → item.setSavePath(final downloads path) and state 'completed',
+      │                  danger: true; Discard → cancel/delete and remove record
+      ├─ otherwise savePath = uniqueDownloadPath(filename): settings.downloadDirectory ||
+      │             OS Downloads, illegal characters replaced, " (n)" suffix on collision;
+      │             candidates are also reserved in memory so simultaneous downloads never
+      │             share a path
+      ├─ item.setSavePath(savePath)
+      ├─ record = controller.registerDownload(base)   → store (normal) or in-memory (Incognito)
+      ├─ activeDownloadItems.set(record.id, item)
+      ├─ item 'updated' → state progressing/interrupted, receivedBytes, totalBytes, paused
+      └─ item 'done'    → completed / cancelled / interrupted, endTime
+```
+
+The quarantine directory is purged at startup; pending dangerous-download prompts are
+queued per window (`dangerQueue` / `activeDangerousDownload`) and resolved via
+`shell:danger-decision`. The Safe Browsing URL blocklist is checked before loads (tab
+creation, navigation, `will-navigate`, `will-redirect`) and shows the `rattle://safe-browsing/`
+warning page; `safety.continue` adds the URL to the controller's `safetyBypass` set.
+
+## Feature-specific data flows
+
+- **Permission chip.** `ensureSession` `setPermissionRequestHandler` → `decidePermission`:
+  silent permissions (`fullscreen`, `clipboard-sanitized-write`) allow immediately; a cached
+  `permissionDecisions[partition|origin|permission]` answers; otherwise a request object is
+  queued on the window (`permissionQueue`/`activePermissionRequest`), sent to the shell as
+  `ui:permission-prompt`, and answered through `shell:permission-decision`. The shell renders
+  `#permissionPrompt` above a page snapshot. Navigation, tab destruction and window close
+  cancel pending requests; concurrent requests for the same origin+permission share one chip.
+- **Per-site zoom.** `store.zoomLevels` maps origin (`zoomKeyFor`: http/https origin, or
+  `file://`) to a factor. `setZoom` persists it (normal windows only) and `did-navigate`
+  reapplies the stored factor. Incognito windows keep zoom in memory.
+- **Translate.** `translate:run`/`translate:restore` commands drive `runTranslate` /
+  `restoreTranslation` in the active tab: up to 80 visible text nodes (skipping
+  script/style/code/pre/svg/iframe/`[translate=no]`) are translated with `translate.js`
+  (public `translate.googleapis.com/translate_a/single`, overridable with
+  `RATTLE_TRANSLATE_ENDPOINT`) through a bounded worker pool, applied to the DOM, and
+  remembered in `window.__rattleTranslation`; `translate:restore` puts the originals back.
+  State/status goes to the shell as `ui:translate-state`.
+- **Password Manager.** `PasswordVault` stores `{v:1, encrypted, data}` in
+  `<userData>/passwords.enc`; `safeStorage` encrypts the JSON entries when available, else
+  the vault warns and uses base64 JSON. `internalData().passwords` exposes entries only to the
+  browser's own `rattle://` pages. Note: a vault file that cannot be decrypted loads as empty
+  (a later save would overwrite it) — a deliberate safe-failure behaviour, not silent recovery.
+- **AI Mode.** `ai.configure` sanitizes `{provider, endpoint, model}` into `store.data.ai` and
+  encrypts the API key in `<userData>/ai-key.enc` (`safeStorage`); if OS encryption is
+  unavailable the key is held in memory for the session only. `ai.chat` sends the last ≤24
+  messages to `ai-service.js` (Gemini `generateContent` or an OpenAI-compatible
+  `/chat/completions` endpoint, 60 s timeout) and returns `{actionResult: {text}}` or
+  `actionError`. The key is sent only in headers.
+- **Chrome Web Store installs.** `extensions.install-store` parses a 32-character ID or store
+  URL (`crx.parseExtensionId`), downloads
+  `clients2.google.com/service/update2/crx?...&prodversion=<chrome>`, locates the ZIP payload
+  after the CRX header, extracts it safely (`extractZip` rejects path traversal), loads it
+  with `session.loadExtension` on `persist:rattle-chrome`, and records `source: 'store'`.
+  Startup `restorePersistedExtensions()` reloads enabled entries. CRX signatures are not
+  verified (see [`extensions-store.md`](extensions-store.md)).
+- **Favicons.** `page-favicon-updated` → `cacheFaviconFromPage` → `net.fetch` the icon URL,
+  accept image bytes ≤24 KB (checked via `content-length` and streamed with a hard cap, so an
+  oversized or endless response is cancelled), build a `data:` URL and store it in
+  `store.favicons[host]` (≤250 entries). `favicons.ensure` / `prewarmFavicons` fill missing
+  icons for bookmarks, shortcuts and history from `<origin>/favicon.ico` (prewarm is limited to
+  the first 32 unique hosts with 4 requests in flight; failed hosts are capped at 1000).
+  Pages render the cached image or their
+  deterministic letter circle.
+- **Update service.** `updates.check` fetches the configured JSON feed
+  (`{version, url, sha256, notes}`), compares versions and returns availability;
+  `updates.download` downloads the file into the downloads folder with an optional SHA-256
+  check. No update server or automatic install is bundled.
+
+`downloadAction(action, payload)` handles `open` (`shell.openPath`), `show`
+(`shell.showItemInFolder`), `pause`, `resume`, `cancel` and `remove` (both cancel the live
+`DownloadItem` and drop it from `activeDownloadItems`), and `clear` (keeps items still in
+progress). Records persisted as `progressing` when the app last exited are marked
+`interrupted` (not paused, with an `endTime`) by `Store.load()` so they can be cleared and are
+not counted as active forever. `shellState.downloads` carries the six
+newest records, the shell's downloads bubble lists the first five of them,
+`chrome://downloads/` lists them all from `internal:data`, and the toolbar button shows a
+badge with the number of active downloads.
+
+## Find overlay
+
+1. `Ctrl+F` (or menu `window:find`) calls `openFind()`. A reusable `WebContentsView`
+   (`find.html`, 56 px high, right-aligned, at most 390 px wide, 8 px below the chrome,
+   transparent background, partition `persist:rattle-find`) is lazily created and added as a
+   child view of the window's content view, then focused.
+2. The overlay sends `find:command` `{type: 'query', text}` on each input change; main calls
+   the active tab's `webContents.findInPage(query, {findNext: false, forward: true})`.
+   `Enter`/`F3` send `next`, `Shift+Enter`/`Shift+F3` send `prev` (`findNext: true`,
+   `forward` true/false). An empty query calls `stopFindInPage('clearSelection')`.
+3. Chromium's `found-in-page` event updates `findResult` and is pushed to the overlay as
+   `ui:find-result`; the overlay shows `active/matches` or `1/0` with a "no results" style.
+4. `Escape` (handled both by the overlay and by the tab's shortcut handler), the close button
+   or any commit navigation closes the overlay and clears the highlight. Reopening starts
+   with an empty query.
+
+`find:command` messages are routed to the controller whose `findView` sent them (falling back
+to the focused window's controller).
+
+## Shell popup overlay
+
+A native `WebContentsView` always paints above the shell `BrowserWindow`'s own web contents, so
+HTML popups in `index.html` (main menu, omnibox dropdown, downloads bubble, tab-search panel,
+tab context menu, permission chip, danger prompt, translate bubble) would otherwise be covered
+by the active tab's view.
+
+1. `app.js` observes the `hidden` attribute of those popup elements with a
+   `MutationObserver`; `popupVisible()` returns true while any of them is open.
+2. `syncPageOverlay()` calls `browserAPI.setOverlay(true)` (`shell:overlay`). Main's
+   `setShellOverlay(true)` captures the active tab with `wc.capturePage()`, removes the tab
+   view (and the find view if open) from `win.contentView`, records what it detached, and
+   resolves with a JPEG data URL (`toJPEG(82)`; PNG fallback), keeping snapshots small.
+3. The renderer places the data URL in `<img id="contentSnapshot" class="content-snapshot">`
+   directly beneath the chrome (its top follows the bookmarks-bar toggle) and above the page
+   area, so the popup is drawn above a still image of the page.
+4. When all popups close, `setOverlay(false)` → `closeShellOverlay()` re-adds the tab view (and
+   find view) and calls `layout()`. Switching tabs also closes the overlay with
+   `ui:close-popups`; a generation token discards captures that finish after a close or tab
+   switch.
+
+The same generation/cancellation idea guards the Ctrl+T omnibox focus reclaim
+(`scheduleOmniboxFocusReclaim` + `cancelOmniboxFocusReclaim`): pending reclaim checks are
+invalidated by navigation, so a late check cannot rewrite the omnibox or reopen suggestions on
+top of a page that just loaded. A new tab's WebContentsView can take native focus late while
+its renderer starts, so main retries the reclaim (up to 16 attempts, ~1.5 s) until the user
+interacts with the page (`tab:user-input` cancels it and sends `ui:blur-omnibox`). The shell
+guards against transient window `blur` events during that window, preserves typed text in
+`syncOmniboxFromActive`, and ignores reclaim messages once the user is typing.
+
+## Persistence
+
+`Store` (`src/main/store.js`) is a single JSON document at `<userData>/profile.json`:
+
+| Key | Contents |
+|---|---|
+| `settings` | `theme` (system/light/dark), `bookmarksBar`, `homepage`, `searchEngine` (google), `startup` (continue/newtab), `restoreTabs`, `confirmToQuit` (stored, unused by the UI), `downloadDirectory`, `updateFeed` |
+| `bookmarks` | `{id, url, title, folder, dateAdded}`; URLs limited to `http(s):`, `file:`, `rattle:`, `view-source:`; de-duplicated by URL |
+| `history` | `{id, url, title, lastVisitTime, visitCount}`, `http(s)` only, de-duplicated by URL, newest first, capped at 5,000 |
+| `downloads` | download records (`filename`, `url`, `path`, `state`, byte counts, timestamps, `paused`, `danger`), newest first, capped at 200 |
+| `extensions` | `{id, name, version, description, path, enabled, loadedAt, source?}` for unpacked and store-installed extensions |
+| `shortcuts` | New Tab shortcuts `{title, url}`, capped at 10 |
+| `favicons` | host → `{data: 'data:image/…;base64,…', time}`, cached site icons capped at 250 hosts |
+| `zoomLevels` | origin (`https://host[:port]` or `file://`) → zoom factor; absent means 1 |
+| `ai` | sanitized AI provider config `{provider, endpoint, model}` (never the API key) |
+| `session` | `{tabs: [{url, title, pinned}], activeIndex, closed: [{url, title}]}`; non-web schemes are normalised, `rattle://newtab` and `rattle://unknown` are stored as `rattle://newtab/`, closed stack capped at 25 |
+
+Separate files outside `profile.json`: `<userData>/passwords.enc` (encrypted vault),
+`<userData>/ai-key.enc` (encrypted AI key when `safeStorage` is available),
+`<userData>/threat-list.json` (Safe Browsing feed cache), and
+`<userData>/extensions/<id>/` (store-installed extension files).
+
+- Writes are debounced 120 ms and performed atomically (`profile.json.tmp` → rename).
+  `before-quit` and `window-all-closed` flush pending writes.
+- On load, missing keys are filled from defaults and a corrupt or unreadable file silently
+  falls back to a fresh default profile. History is de-duplicated and visit times are forced
+  to be strictly increasing so ordering is deterministic.
+- **Session save** (`scheduleSessionSave` → `persistSessionNow`, 300 ms debounce, plus on
+  window close and `before-quit`): serialises `tabOrder` URLs (the failed URL for error tabs),
+  titles and pinned flags, the active index, and the closed-tab stack. With several normal
+  windows open, only the most recently focused window writes the session.
+- **Incognito** windows never write to the store: no history, no session, no download records;
+  their downloads live in `controller.incognitoDownloads` for the lifetime of the window.
+
+## Themes
+
+`currentTheme(controller)` resolves the palette: Incognito windows always use `dark`;
+otherwise the `theme` setting wins if it is `light` or `dark`; `system` follows
+`nativeTheme.shouldUseDarkColors`. `chromePalette(theme, incognito)` supplies the tab-strip,
+toolbar, symbol and page colors used by `setTitleBarOverlay`, the window background, the
+shell CSS (via the `theme` field of `shell:state`) and the internal pages (via
+`internal:bootstrap` / `internal:data`). `nativeTheme.on('updated')` re-applies title-bar
+colors, broadcasts state to every window and calls `broadcastInternalData()` so internal pages
+follow OS theme changes under the `system` setting.
+
+## Keyboard shortcuts plumbing
+
+Shortcuts are not implemented with the application menu. Each shell `webContents` and each
+tab `webContents` has a `before-input-event` listener that calls
+`controller.handleShortcutInput(event, input, context)`. The handler inspects
+`input.control || input.meta`, `shift`, `alt` and `key`, calls `event.preventDefault()` for
+keys it owns, and ignores auto-repeat where appropriate. Because content pages are separate
+`WebContentsView`s, the same handler receives shortcuts whether the shell or the page has
+focus. The find overlay has its own small handler for `Escape` only. The shortcut table is in
+[`chrome-ui-reverse-engineering.md`](chrome-ui-reverse-engineering.md#5-keyboard-shortcuts).
+
+## Permissions, protocol and session setup
+
+`ensureSession(partition)` runs once per Electron session object:
+
+- registers the `rattle` protocol handler;
+- sets the user agent to a desktop Google Chrome identity built from the runtime's real
+  Chromium version (`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.109 Safari/537.36`,
+  `app.userAgentFallback` plus `ses.setUserAgent(..., 'en-US,en')`) and rewrites
+  `User-Agent`, `Accept-Language` and the low- and high-entropy `sec-ch-ua*` Client Hints
+  (`full-version-list`, `full-version`, `arch`, `bitness`, `platform-version`, `model`,
+  `wow64`, `form-factors`) on outgoing requests to the same values. Because page scripts
+  read `navigator.userAgentData` and `window.chrome` before `dom-ready`, `tab-preload.js`
+  injects those shims at preload time through `contextBridge.executeInMainWorld` for http(s)
+  pages, passing the same runtime Chromium version from the preload; `main.js` also
+  re-applies them on `dom-ready` / `did-frame-finish-load` for subframes. This removes the
+  Electron identity leak that made Google reject sign-in while keeping page-visible and
+  HTTP identities consistent;
+- installs permission request and check handlers. Only `fullscreen` and
+  `clipboard-sanitized-write` are granted silently. Any other known permission (camera/mic,
+  notifications, pointer lock, idle detection, speaker selection, geolocation, MIDI,
+  clipboard read, display capture, …) calls `decidePermission`, which queues a request to the
+  window's Chrome-style in-browser permission chip (`#permissionPrompt`, sent as
+  `ui:permission-prompt`, answered with `shell:permission-decision`) naming the requesting
+  origin and action, and caches the answer in `permissionDecisions` under
+  `partition|origin|permission` for the session. The check handler returns `true` only for
+  silent permissions or a cached allow; everything else is denied. Opaque origins are never
+  cached (they always prompt, labelled by the top-level host when possible), concurrent
+  requests for the same key share one chip via `pendingPermissionRequestsByKey`, navigation
+  or tab destruction cancels pending prompts, and a chip failure settles as deny;
+- subscribes to `will-download`.
+
+The shell popup overlay (`shell:overlay`) and focus-reclaim cancellation are described under
+"Shell popup overlay" above. `tab-preload.js` reports real pointer/key input with the
+`tab:user-input` channel (no payload; main resolves the controller from the sender's
+webContents id) so a pending Ctrl+T focus reclaim stops once the user interacts with the page.
+
+## Google account sign-in state
+
+Sign-in itself uses Google's real web flow (`accounts.google.com/ServiceLogin`, opened from
+Settings). After any main-frame load on a `google.com` host, `scheduleGoogleAccountRefresh`
+debounces a call to `refreshGoogleAccount()`, which fetches
+`https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard` from
+the persistent session (with its cookies) and parses the response in `google-account.js`
+(JSON or the `postMessage`-wrapped escaped form). The first account's `gaiaId`, `email`,
+`name` and `picture` are stored in `profile.json` under `account`; the profile avatar, main
+menu and Settings render it, and `account.signout` removes Google cookies from every active
+session and clears the stored summary. No OAuth tokens are requested or stored, and no
+Google sync backend is contacted.
+
+## Bookmark and extension sync (direct Chrome profile)
+
+Shared-folder/OneDrive sync has been removed. Sync is a direct live mirror with the installed
+Google Chrome profile implemented in `chrome-sync.js`; it does not use Google's proprietary
+sync protocol or any OneDrive/Dropbox folder. `syncPublicState()` exposes the direct mirror
+status (toggle, Chrome profile path, last check/pending write). `extension-files.js` holds the
+safe folder-copy helpers (512 MB / 25000 files, symlinks skipped) used when mirroring Chrome
+extension folders into `<userData>/extensions/<id>/`.
+
+### Mirroring with installed Google Chrome
+
+`chromeSyncTools.syncChromeProfile()` runs at startup and from a 2-second watcher
+(`RATTLE_DISABLE_CHROME_WATCH=1` disables the watcher; `chromeSyncEnabled: false` pauses it).
+The watcher first compares a stat signature (`chromeProfileWatchSignature()`) of Chrome's
+bookmark/preference/favicon files and profiles, and skips the sync entirely when nothing
+changed; when a Rattle → Chrome write is pending it re-checks only every 5 s. The sync state
+file is rewritten only when its signature changes, bookmark files are read/parsed once, and
+favicon import reads the SQLite metadata first and queries image blobs only for the icons
+actually needed. It reads the local Google
+Chrome `User Data` directory (`Default` and `Profile N`; override with
+`RATTLE_CHROME_DATA_DIR`, and tests set it to a nonexistent directory to stay isolated).
+A state snapshot in `<userData>/chrome-sync-state.json` drives three-way change detection
+between Chrome and Rattle:
+
+- **Bookmarks** use Chrome's `AccountBookmarks` when present (signed-in synced bookmarks),
+  otherwise `Bookmarks`, preserving nested folder paths (for example
+  `Bookmarks bar/Projects`). WebKit microsecond timestamps are converted to Unix ms. Chrome
+  additions, title/folder edits and deletions propagate into Rattle (deletions create sync
+  tombstones). Rattle bookmark additions/edits/deletions are written back to the same Chrome
+  file with a valid Chromium bookmark checksum; writes are deferred while a Chrome window is
+  open (`getProcess chrome` with a non-zero `MainWindowHandle`) because Chrome would
+  overwrite them from memory, and applied automatically as soon as the window closes. The
+  previous Chrome file is backed up to `<userData>/chrome-sync-backups/` (last 5 kept).
+  First-run reconciliation is an additive union so nothing is lost; later conflicts prefer the
+  Rattle edit.
+- **Extensions** come from `Secure Preferences` → `extensions.settings` entries with location
+  `1` (Web Store/user-installed) or `4` (unpacked); built-in component extensions (locations
+  `5`/`10`) are skipped. Each extension folder is copied to `<userData>/extensions/<id>/`
+  with the same safe copy/limits as sync, enabled entries are loaded with
+  `session.fromPartition('persist:rattle-chrome').loadExtension`, and the record is stored
+  with `importedFromChrome: true` (disabled Chrome extensions stay disabled; an extension
+  Electron rejects is kept for sync but recorded disabled with `loadError` and a warning).
+  Later Chrome installs, enable/disable toggles, version/file changes and removals are
+  mirrored automatically (runtime load/unload, folder copy/removal, tombstones). Chrome's
+  cached localized manifest name/version/description are preferred over raw `__MSG_*`
+  placeholder keys. Extensions installed only in Rattle Chrome are not injected into Chrome's
+  protected preferences; they remain in Rattle Chrome only.
+
+Extensions are loaded, unloaded or removed at runtime through
+`session.fromPartition('persist:rattle-chrome')` callbacks. Because Chromium derives an
+unpacked extension's runtime ID from its absolute path when the manifest has no key, each
+local extension record keeps a device-local `runtimeId` alongside the stable Chrome extension
+`id`; `loadExtension` returns the loaded runtime ID, and remove/toggle operations use it.
+`restorePersistedExtensions()` refreshes `runtimeId` at startup as well.
+
+Triggers: startup, the 2-second watcher, the Settings toggle (`chromeSyncEnabled`), and the
+Settings **Sync now** button (`sync.run`). `profile.json` records the account in `account`
+and bookmarks/extensions plus `syncTombstones`. Chrome mirror state lives in
+`<userData>/chrome-sync-state.json`. History, settings, passwords, open tabs and other profile
+data are not synced. No OneDrive or shared folder is read or written.
+
+The three sessions in use are `persist:rattle-chrome` (normal tabs, extensions),
+`persist:rattle-find` (find overlays, so the overlay gets the `rattle` protocol registered
+even though it loads a local file) and one ephemeral `incognito:<windowId>` per Incognito
+window.

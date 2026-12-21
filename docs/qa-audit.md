@@ -1,0 +1,433 @@
+# Rattle Chrome — QA & Security Audit
+
+**Project:** `chrome-clone` ("Rattle Chrome", originally audited on Electron 45.8.2; current runtime is Castlabs ECS 45.5.0+wvcus for Widevine DRM support, `package.json` version 0.1.0)
+**Audited:** 2026-12-20
+**Method:** Static source review only. **No GUI or Electron runtime was launched.** No source, test or package file was modified; only this report was added.
+**Baseline checked:** `node --test test/unit.test.js` → 12/12 pass (JS twin `src/shared/url.js` and `src/main/store.js`). `test/smoke.mjs` was not run (it drives a real Electron window).
+**Files read in full:** `src/main/main.js`, `src/main/store.js`, `src/shared/url.js`, `src/shared/protocol.js`, `src/preload/*.js`, `src/renderer/app.js`, `src/renderer/find.js`, `src/renderer/index.html`, `src/renderer/find.html`, all `src/pages/*.js` and `*.html`, `rattle-core/src/main.rs` / `core.rs` (protocol section only), `package.json`.
+
+> Fix status: this is a point-in-time static audit. I cannot know what was fixed later, so nothing below is marked as fixed. Line numbers refer to the tree as read.
+
+---
+
+## Summary
+
+| Severity | Count | Headline items |
+|---|---|---|
+| High | 2 | Auto-granted camera/mic/notification permissions; stale `WebContentsView` bounds after bookmark-bar toggle |
+| Medium | 5 | `nav:reload` ignores tab id; downloads stuck `progressing` after restart; `file:`/`rattle:` reachable via `window.open` from web content; bookmark form failures; internal pages ignore OS theme changes |
+| Low | 9 | Core TSV escaping not decoded; shortcut dialog UX; favicon privacy leak; download path race; remove-active-download; reopen-closed-tab loss; suggest hang; `#privacy` anchor dropped; missing `assets/icon.ico` |
+| Info | 4 | Parity check runs once; blocking `execFileSync`; macOS quit behaviour; duplicated error-code condition |
+
+Cross-checks that came back clean: every `getElementById` in every page resolves to an id in its HTML; every `bridge.action(...)` name used by a page is handled by `handleInternalAction`; every `api.command({type})` sent by the shell renderer is handled by `handleCommand`; every preload-exposed method used by renderer/pages exists in the corresponding preload. Details in "Checked and found sound".
+
+---
+
+## High
+
+### H1. Camera, microphone, notifications and other powerful permissions are auto-granted to every origin
+**File:** `src/main/main.js:246-256`
+
+```js
+const allowedPermissions = new Set([
+  'media', 'fullscreen', 'pointerLock', 'clipboard-sanitized-write',
+  'notifications', 'idle-detection', 'speaker-selection',
+]);
+ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowedPermissions.has(permission)));
+ses.setPermissionCheckHandler((_wc, permission) => allowedPermissions.has(permission));
+```
+
+**Description:** `media` (camera + microphone), `notifications`, `pointerLock`, `idle-detection` and `speaker-selection` are granted unconditionally for every requesting origin on every session (persistent, every incognito partition, and the find-view session). The handler never inspects the requesting URL/webContents. Electron does not prompt on its own; this handler is the only gate, so there is none.
+
+**Reproduction / impact:** Load any HTTPS page in a tab that calls `navigator.mediaDevices.getUserMedia({ audio: true, video: true })` or `Notification.requestPermission()`. The permission resolves as granted with no user prompt, and the page receives camera/microphone frames. A malicious ad, tracker or compromised site can silently record audio/video; any site can also send desktop notifications and lock the pointer. This is a regression against Chrome's permission model and against Electron's own security checklist.
+
+**Suggested minimal fix:** Grant only low-risk permissions by default (`fullscreen`, `clipboard-sanitized-write`). For `media`, `notifications`, `idle-detection`, `speaker-selection`, `pointerLock`, require an explicit user decision (e.g. `dialog.showMessageBox` naming the requesting origin from `new URL(details.requestingUrl).origin`) and/or keep a per-origin allowlist; deny unknown permissions and requests whose `requestingUrl` is not `https:`/`http:`/`rattle:`. Cache decisions per (origin, permission) so the check handler stays cheap.
+
+---
+
+### H2. Toggling the bookmarks bar never re-lays out the active tab view (page overlaps the bar or leaves a 34 px gap)
+**Files:** `src/main/main.js:1673-1678` (no `layout()` call), `src/main/main.js:514-544` (`chromeHeight()` / `layout()`), triggers at `src/main/main.js:1809` (Ctrl+Shift+B) and `src/main/main.js:2015-2017` (`settings:toggle-bookmarks-bar`)
+
+**Description:** `layout()` positions the active tab's `WebContentsView` at `y = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + (bookmarksBar ? 34 : 0)`. The only calls to `layout()` are from `resize`, full-screen enter/leave, `activateTab` (only when the active tab changes) and `openFind`. `updateSettings(patch)` — the common path for Ctrl+Shift+B, the Settings-page toggle, the hamburger-menu toggle (`settings:update` → `updateSettings`) and `reset-settings` — calls `store.updateSettings`, `applyTitleBarColors`, `broadcastState`, `broadcastInternalData`, but **never** `layout()`. The shell renderer shrinks/grows its header immediately, while the native view keeps its old offset.
+
+**Reproduction / impact:** Open a normal web page (or any internal page) in a window with the bookmarks bar shown, press Ctrl+Shift+B. The bar disappears, the header becomes 34 px shorter, but the page still starts at y = 120, leaving a 34 px light/dark strip above the page. Toggle again from Settings (bookmarks bar ON while the view is still at y = 86): the top 34 px of the page is now hidden behind the bookmarks bar, so the settings page heading and first controls are covered. Any page interaction near the top edge hits the wrong pixels. The state only self-corrects on a window resize, full-screen toggle, or switching to another tab. This affects the shell's most visible layout invariant and every page.
+
+**Suggested minimal fix:** In `updateSettings` (after `store.updateSettings`), call `controller.layout()` for every controller, e.g.:
+
+```js
+updateSettings(patch) {
+  store.updateSettings(patch);
+  for (const controller of controllers) { applyTitleBarColors(controller); controller.layout(); }
+  ...
+}
+```
+
+(Alternatively call `this.layout()` inside `applyTitleBarColors`.) Consider also relayouting after any future chrome-height change.
+
+---
+
+## Medium
+
+### M1. `nav:reload` ignores the tab id sent by the tab context menu, so "Reload" on a background tab reloads the active tab
+**Files:** `src/main/main.js:1920-1922`, `src/renderer/app.js:1303`
+
+```js
+// renderer app.js (tab context menu)
+{ label: 'Reload', icon: 'i-reload', action: command({ type: 'nav:reload', id: tabId }) },
+// main.js
+case 'nav:reload':
+  this.reloadTab(active, Boolean(payload.ignoreCache));
+```
+
+**Description:** The renderer passes the id of the tab that was right-clicked. Main ignores `payload.id` for `nav:reload` and always reloads `active`. `tab:reload` (`main.js:1887-1889`), which does honour `payload.id`, is the inconsistent sibling of `nav:reload`.
+
+**Reproduction / impact:** With two tabs, right-click the inactive tab → Reload. The active tab reloads (losing its scroll position/form state) and the tab you asked to reload does nothing. Same for reload when the active tab is a background-inactive page.
+
+**Suggested minimal fix:** `case 'nav:reload': this.reloadTab(payload.id ? this.tabs.get(payload.id) : active, Boolean(payload.ignoreCache)); break;` — or send `tab:reload` from the context menu.
+
+---
+
+### M2. Downloads that were in progress when the app exited stay "progressing" forever and their Pause/Resume/Cancel buttons silently do nothing
+**Files:** `src/main/main.js:983-991` (`downloadAction`), `src/main/store.js:50-69` (`load()`), `src/main/store.js:229-247` (`addDownload`)
+
+**Description:** `Store.addDownload` records every download as `state: 'progressing'` and the debounced `update` calls persist intermediate state. Nothing reconciles stored downloads on startup: `Store.load()` keeps whatever was persisted. Only downloads with a live `DownloadItem` in the in-memory `activeDownloadItems` map can be paused/resumed/cancelled; after a restart that map is empty, so `pause`/`resume`/`cancel` fall through and the record is never updated. `clearDownloads()` deliberately keeps every `progressing` record (`store.js:262-265`), so "Clear all" cannot remove them either (and is disabled when only they remain).
+
+**Reproduction / impact:** Start a large download, quit the app (or kill it) while it is in progress, relaunch, open `chrome://downloads/`. The row shows e.g. "0% · 0 B of 200 MB" with a Pause/Cancel button; Pause/Cancel do nothing, the summary says "N files · 1 in progress" forever, the toolbar downloads badge keeps a non-zero count, and "Clear all" is unavailable; only the per-row "Remove from Chrome" (X) clears it. This is stale/incorrect download state visible in the bubble, the badge, and the downloads page.
+
+**Suggested minimal fix:** After `store = new Store(...)` in `whenReady` (main.js:2161), reconcile persisted records, e.g. `for (const d of store.data.downloads) if (d.state === 'progressing') { d.state = 'interrupted'; d.paused = false; }` and save; also make `downloadAction('pause'|'resume'|'cancel')` mark a record with no live item as `interrupted` (or hide those buttons) rather than returning silently.
+
+---
+
+### M3. Web content can open local files (`file:`) and internal pages (`rattle:`) in new tabs; no `will-navigate` restriction
+**Files:** `src/main/main.js:1141-1148` (`setWindowOpenHandler`), `src/main/main.js:1175-1181` (page context menu "Open link in new tab/window"), `src/main/main.js:334-340` (`normalizeForLoad`)
+
+```js
+wc.setWindowOpenHandler(({ url, disposition }) => {
+  const target = normalizeForLoad(url);
+  if (/^(https?:|rattle:|file:)/i.test(target)) { ... this.createTab({ url: target, ... }); }
+  return { action: 'deny' };
+});
+```
+
+**Description:** Every tab, including remote HTTP(S) pages, has its `window.open` / `target="_blank"` / middle-click routed into the main process, which calls `createTab({url})` → `wc.loadURL(target)` from the browser process (bypassing Chromium's renderer-side "not allowed to load local resource" check that applies to renderer-initiated navigations). The allowlist includes `file:` and `rattle:`. The page context menu does the same with `params.linkURL` (only the scheme regex in `createTab` → `normalizeForLoad` applies). There is no `will-navigate` handler anywhere in main, so top-level navigations from remote content are not filtered either (defence-in-depth gap; Electron's security guide explicitly recommends a `will-navigate` check for `file:`).
+
+**Reproduction / impact:** From a remote page: `window.open('file:///C:/Users/<name>/AppData/Local/.../profile.json')` or `<a target="_blank" href="file:///C:/Windows/win.ini">`. A new tab opens and displays the local file (readable to the user and to anything the attacker can exfiltrate via later UI redressing/social engineering; the opener cannot script the new tab because the open was denied and the origin differs, but the file content is rendered in a trusted-looking Rattle Chrome tab). `window.open('rattle://settings/')` likewise lets a remote page push internal pages, and `<a href="file:///...">` clicks from remote pages are worth blocking at `will-navigate` too.
+
+**Suggested minimal fix:** In `setWindowOpenHandler`, only auto-open `https?:` and `rattle:` targets that the shell itself requested; drop `file:` unless the opener itself is a `file:`/`rattle:` document (check `wc.getURL()`), e.g.:
+
+```js
+const opener = wc.getURL();
+const allowFile = /^(file|rattle):/i.test(opener);
+if (/^https?:/i.test(target) || /^rattle:/i.test(target) || (allowFile && /^file:/i.test(target))) ...
+```
+
+Apply the same predicate to the context-menu "Open link in new tab/new window" actions. Add `wc.on('will-navigate', (event, url) => { if (!isAllowedFor(wc, url)) event.preventDefault(); })` with the same rule.
+
+---
+
+### M4. Bookmark add/update with a disallowed URL scheme is an unhandled promise rejection (add) or a silent no-op (update)
+**Files:** `src/pages/bookmarks.js:117-134`, `src/main/store.js:178-180`, `src/main/store.js:209-216`
+
+**Description:** The Bookmarks page form only prefixes `https://` when the input has **no** scheme (`/^[a-z][a-z0-9+.-]*:/i`). A typed `javascript:...`, `ftp://...`, `data:...` etc. reaches `bridge.action('bookmarks.add', ...)`. `handleInternalAction` → `store.addBookmark` → `sanitizeUrl` returns `null` → `throw new Error('Cannot bookmark this URL')` → `ipcMain.handle` rejects → the page's `submit` handler `await`s without `try/catch`, so it becomes an unhandled promise rejection, `closeModal()` never runs and the user gets no message. In the edit path, `store.updateBookmark` silently skips the URL (`if (typeof patch.url === 'string' && sanitizeUrl(patch.url))`), returns the bookmark with the old URL, and the page closes the modal as if the edit succeeded — the user's URL change is lost without feedback. `newtab.js:169-176` has the same store-throw path but at least catches it (then still closes the dialog).
+
+**Reproduction / impact:** Bookmarks → "Add new bookmark" → URL `javascript:alert(1)` → Save. Modal stays open, nothing happens, console shows an unhandled rejection (`Error: Cannot bookmark this URL`); the same happens for `ftp://`. Edit an existing bookmark to `javascript:alert(1)` → modal closes, URL unchanged, no error shown. In DevTools this is an `Uncaught (in promise)` in a privileged internal page.
+
+**Suggested minimal fix:** Wrap the submit handler in `try/catch`, keep the modal open and show an inline error on rejection; in main, make `bookmarks.update` return an `actionError` (like the extensions actions) when `sanitizeUrl(patch.url)` rejects the URL, or validate/normalize the URL in the page (only allow `https?`, `file`, `rattle`, `view-source`, matching `store.sanitizeUrl`) and show a message instead of closing.
+
+---
+
+### M5. Internal pages do not follow OS light/dark changes under the "System" theme
+**File:** `src/main/main.js:2166-2171` (compare `notifyState` at `1471-1479`)
+
+```js
+nativeTheme.on('updated', () => {
+  for (const controller of controllers) {
+    applyTitleBarColors(controller);
+    controller.notifyState();
+  }
+});
+```
+
+**Description:** `notifyState()` sends state to the shell webContents and (when find is open) `ui:find-theme` to the find view. Internal pages only receive theme updates through `broadcastInternalData()` (`IPC.INTERNAL_DATA`, handled in every page's `bridge.onData`), which is not called here. `broadcastInternalData()` is only invoked after data actions (settings update, bookmarks, downloads, etc.).
+
+**Reproduction / impact:** Set Theme = System default, open a New Tab (or Settings/Downloads/bookmarks) in a tab, then toggle Windows light/dark mode (or schedule it). The shell chrome follows the OS, but the open New Tab page keeps its old background, text colours, and (on newtab) the old logo variant, until some unrelated data action happens to trigger `broadcastInternalData()`. Settings page theme cards also keep showing the stale selection.
+
+**Suggested minimal fix:** Add `broadcastInternalData();` inside the `nativeTheme.on('updated')` callback (after the loop, or per controller via `controller.internalData()`), or send an `internal:data`/theme message to each registered `rattle://` tab in `notifyState` when the resolved theme changed.
+
+---
+
+## Low
+
+### L1. `coreResolve` never decodes the Rattle core's TSV field escapes, corrupting backslash-containing input and URLs
+**Files:** `src/main/main.js:96-116` (field split/return), `rattle-core/src/core.rs:287-333` (`escape_field` / `format_protocol`)
+
+**Description:** `format_protocol` writes five tab-separated fields, escaping `\` → `\\`, tab → `\t`, LF → `\n`, CR → `\r` (exactly what the `batch` reader's `unescape_field` undoes). `coreResolve` splits on `\t` and returns the raw strings. Since the core executable exists in this tree (`rattle-core/bin/rattle-browser-core.exe`), its output wins over the JS twin for every resolution. Verified against the shipped binary:
+
+```
+> rattle-browser-core.exe resolve "https://example.com\path"
+url     https://example.com\\path    https://example.com\\path
+> rattle-browser-core.exe resolve "hello\world"
+search  https://www.google.com/search?q=hello%5Cworld  hello\\world  hello\\world
+```
+
+**Reproduction / impact:** Type `https://example.com\path` (or paste any URL containing a backslash) into the omnibox: `navigateTabResolved` loads `https://example.com\\path`, which Chromium normalizes to `https://example.com//path` (extra slash) rather than `https://example.com/path` that Chrome and the JS twin produce (`src/shared/url.js:92-97`). Search inputs with backslashes put `hello\\world` in `displayUrl`, so the omnibox shows a doubled backslash while loading. The one-time JS/Rattle parity warning (`main.js:127-134`) also fires spuriously on such input and only logs.
+
+**Suggested minimal fix:** Add `unescapeField` in main.js mirroring `core.rs:301-322` and apply it to the five fields (`fields.map(unescapeField)`) before returning, so `url`, `displayUrl` and `query` match the JS twin.
+
+---
+
+### L2. New Tab "Add shortcut" closes the dialog even when the shortcut was rejected, with no feedback
+**File:** `src/pages/newtab.js:161-177`
+
+**Description:** The `submit` handler catches the rejection from `bridge.action('shortcuts.add', ...)` and then unconditionally calls `dialog.close()` outside the `try` (line 176). The code comment says "invalid URL: leave the dialog open". The store throws for non-`https?/file/rattle/view-source` schemes (`store.js:268-270`), e.g. `ftp://example.com` (has a scheme, so it is not prefixed) or `javascript:...`.
+
+**Reproduction / impact:** New Tab → Add shortcut → URL `ftp://example.com` → Done. The dialog closes, no shortcut is added, no message. The `catch` branch is effectively dead UX.
+
+**Suggested minimal fix:** `dialog.close()` only on success (inside the `try` after rendering), or show an inline error and keep the dialog open in the `catch`.
+
+---
+
+### L3. History/bookmark/shortcut favicons are fetched from google.com, leaking visited domains (including from Incognito windows)
+**Files:** `src/pages/pages-common.js:58-72`, `src/pages/newtab.js:42-54`, used at `src/pages/history.js:58` and `src/pages/bookmarks.js:55`; CSP `img-src ... https:` in the page HTML
+
+**Description:** Every history row, bookmark row and New Tab shortcut tile loads `https://www.google.com/s2/favicons?domain=<host>&sz=...`. Internal pages including Incognito windows' downloads/bookmarks pages and the persistent bookmarks/history pages make these requests to Google, so Google receives the hostname of every history entry, bookmark and shortcut rendered (and the request happens even when the page is just opened in the background).
+
+**Reproduction / impact:** Open `chrome://history/` in an Incognito window (or with a proxy/firewall log): each row triggers a request to `www.google.com` containing the site's domain. Privacy deviation from Chrome (which uses local favicon caches) and an unnecessary third-party dependency that breaks offline (falls back to globe icon only after a failed network request).
+
+**Suggested minimal fix:** Drop the remote favicon service and render the existing globe/letter fallback (`P.icon('globe')` / `shortcutGlyph` letter) unless a local favicon is available; or cache favicons locally per origin keyed by host.
+
+---
+
+### L4. Concurrent downloads with the same filename can be assigned the same save path
+**File:** `src/main/main.js:264-276` (`uniqueDownloadPath`), called from `handleWillDownload` at `281-282`
+
+**Description:** `uniqueDownloadPath` loops on `fs.existsSync(candidate)` only. `will-download` fires and `item.setSavePath()` runs before any file is created on disk; two downloads starting with the same `item.getFilename()` (e.g. two clicks on the same link, or `file.zip` from two tabs) both see the first candidate free and receive the identical path.
+
+**Reproduction / impact:** Start two downloads named `report.pdf` in quick succession. Both get `...\report.pdf`; the second either overwrites/truncates the first or fails, and the downloads page has two records pointing at one file. Also `existsSync` is a TOCTOU check even without concurrency.
+
+**Suggested minimal fix:** Keep a `Set` of reserved paths on the controller/module, add the chosen candidate synchronously, remove it on `done`/`updated` failure; and keep the existence loop as a second guard.
+
+---
+
+### L5. "Remove" on an in-progress download does not cancel the underlying DownloadItem; removed records keep updating and `activeDownloadItems` leaks until completion
+**File:** `src/main/main.js:983-1003` (remove branch at 1000-1003), `src/main/main.js:293`, `311`
+
+**Description:** `downloadAction('remove')` only deletes the record from `incognitoDownloads`/store. The live `DownloadItem` keeps running and keeps its entry in `activeDownloadItems` until `done`; its `updated`/`done` handlers then call `updateDownload` for a record that no longer exists (store returns `null`, incognito list lookup misses, but `notifyState`/`broadcastInternalData` still fire on every progress tick). The shell downloads bubble and downloads page both expose Remove (X) on progressing rows (`app.js:1112-1117`, `downloads.js:134`), so this is reachable. Same path for "Clear all" on non-progressing items is fine.
+
+**Reproduction / impact:** Under downloads, click the X on an active download: the row disappears but the file continues downloading to disk silently, with no way to cancel it; every progress tick after that still broadcasts full state/internal data to all windows. Chrome cancels an active download when it is removed from the list.
+
+**Suggested minimal fix:** In `remove` (and `clear`), if `activeDownloadItems.has(payload.id)` call `liveItem.cancel()` first and `activeDownloadItems.delete(payload.id)`; alternatively hide Remove for active rows and only offer Pause/Cancel (as Chrome does).
+
+---
+
+### L6. Reopening closed tabs after a session restore loses the rest of the persisted "recently closed" list
+**Files:** `src/main/main.js:490-512` (`bootstrapTabs` restore path returns before loading `saved.closed`), `src/main/main.js:781-789` (`reopenClosedTab`), `src/main/store.js:289-300`
+
+**Description:** When tabs are restored on startup, `bootstrapTabs` returns at line 507 and never copies `saved.closed` into `this.closedTabs`. `reopenClosedTab` then falls back to shifting directly from `store.data.session.closed` (only when `this.closedTabs` is empty). The next `scheduleSessionSave()` writes `closed: this.closedTabs` (empty), overwriting the persisted list, so only the first reopened entry survives and the remaining saved closed tabs are lost. (`store.saveSession` also keeps `closed` unsanitised while filtering `tabs`.)
+
+**Reproduction / impact:** CRUD: have several recently-closed tabs (persisted), close the app, relaunch so the session restores, press Ctrl+Shift+T twice. The first reopen works from the saved list; the second finds nothing because the first session save wiped `session.closed`.
+
+**Suggested minimal fix:** In the restore branch before `return`, set `this.closedTabs = Array.isArray(saved.closed) ? [...saved.closed] : [];` (the non-restore branch already does this); then `reopenClosedTab` can drop its store fallback.
+
+---
+
+### L7. Omnibox suggestion request can hang forever if the remote suggestion body exceeds 64 KB
+**File:** `src/main/main.js:342-373` (line 356 `if (body.length > 64 * 1024) req.destroy();`)
+
+**Description:** When the cap is hit, `req.destroy()` is called without an error and without calling `finish([])`. `req.destroy()` without an error does not emit `'error'`, the response never emits `'end'`, and the socket timeout no longer applies, so the promise returned by `googleSuggest` never settles. `ipcMain.handle(SHELL_SUGGEST)` then never responds; the renderer's `await api.suggest(text)` stays pending (each later keystroke starts a new one). The response handler also has no `res.on('error')`/`aborted` path.
+
+**Reproduction / impact:** Only triggers if Google's suggest endpoint returns > 64 KB for one query (unlikely in normal use; possible with a captive portal/proxy returning an HTML error page of that size, in which case `JSON.parse` would have failed anyway). The invoke leaks pending promises and the renderer's `requestSuggestions` never resolves for that request; no crash. The 1400 ms timeout covers slow responses but not this path.
+
+**Suggested minimal fix:** Call `finish([])` before `req.destroy()` in the size guard, and add `res.on('error', () => finish([]))` / `res.on('close', () => { if (!res.complete) finish([]); })`.
+
+---
+
+### L8. `chrome://settings/#privacy` (Ctrl+Shift+Delete) loses its hash/path, so the Privacy section is never targeted
+**Files:** `src/shared/url.js:33-43` (`internalPage` drops path/query/hash), `src/main/main.js:1836` (`navigateActiveInput('chrome://settings/#privacy')`), `src/pages/settings.js` (no `location.hash` handling)
+
+**Description:** `internalPage()` always builds `rattle://<page>/` from the host only; the `#privacy` fragment is discarded. Ctrl+Shift+Delete therefore opens Settings at the top ("You and Google") and does not scroll to Privacy and security. There is also no `hashchange`/initial-hash scroll logic in `settings.js` for deep links like `chrome://settings/#downloads`.
+
+**Reproduction / impact:** Press Ctrl+Shift+Delete on any page → Settings opens scrolled to the top with the "You and Google" nav item active, instead of the Privacy block. Cosmetic/feature-completeness; harmless.
+
+**Suggested minimal fix:** Preserve allowed fragments in `internalPage`/`toTargetUrl` (e.g. append `#privacy` for known settings sections) and in `settings.js` call `navigateToBlock(location.hash.slice(1))` on boot and `hashchange`.
+
+---
+
+### L9. Packaging script references a missing `assets/icon.ico`
+**Files:** `package.json:12` (`--icon=assets/icon.ico`), `assets/` (contains only `googlelogo_color_272x92dp.png`, `googlelogo_light_272x92dp.png`, `webstore.svg`)
+
+**Description:** `npm run package` passes `--icon=assets/icon.ico` to `electron-packager`, but no `.ico` exists anywhere in the project tree. `@electron/packager` fails (or errors resolving the icon) when the file does not exist.
+
+**Reproduction / impact:** `npm run package` cannot produce `dist/` with the current tree; `npm start` and tests are unaffected. All `rattle://assets/...` references used by the pages (`googlelogo_color_272x92dp.png`, `googlelogo_light_272x92dp.png`, `webstore.svg`) do exist and are served correctly.
+
+**Suggested minimal fix:** Add `assets/icon.ico` or remove/point the `--icon` flag at an existing icon (e.g. the PNG, with platform-appropriate note).
+
+---
+
+## Info
+
+### I1. The JS/Rattle parity cross-check effectively runs only once, on the first resolution
+**File:** `src/main/main.js:127-135` — `coreVerified` is set on the first call and no further comparisons happen; a single mismatch only logs `console.warn`. The unit test `test/rattle-parity.test.js` covers the JS twin against static vectors, not the live bridge. This is not a bug today (JS twin and core agree on the vectors), but the runtime guard is weak and the missing unescape (L1) means a parity mismatch would not be consistently detected. Optional: compare every N-th call or in a dev-only path.
+
+### I2. `execFileSync` blocks the main process for each omnibox resolution
+**File:** `src/main/main.js:96-116` — every suggestion request, URL-bar navigation, context-menu "Search Google for…" and `resolveInput` inside `getSuggestions` spawns the core synchronously, with a 1500 ms timeout. Under a slow/AV-scanned binary this freezes all windows' IPC, tab events and painting. The `batch` mode in `main.rs` (`rattle-browser-core batch`, stdin lines) exists and would allow a persistent async process. Performance note only; no correctness impact observed.
+
+### I3. `window-all-closed` quits unconditionally, including on macOS
+**File:** `src/main/main.js:2197-2200` — Chrome keeps the app alive in the dock on macOS; here closing the last window quits (and `activate` re-creates windows only if the app is still running, which on macOS it won't be). Platform behaviour deviation; no impact on Windows/Linux.
+
+### I4. Error page has a duplicated condition
+**File:** `src/pages/error.js:88` — `d.includes('ERR_FILE_NOT_FOUND') || d.includes('ERR_FILE_NOT_FOUND')` (same test twice; the second branch is presumably meant to be `ERR_FILE_NOT_FOUND`/`ERR_FILE_NOT_FOUND`-like code such as `ERR_FILE_NOT_FOUND` vs `ERR_FILE_NOT_FOUND` variants, e.g. `ERR_FILE_NOT_FOUND` → `ERR_FILE_MISSING`). Dead condition, no user-visible effect except any second file error code (e.g. `ERR_FILE_MISSING`) falling to the generic "didn't send any data" text.
+
+---
+
+## Checked and found sound
+
+**Process / IPC contract**
+- **HTML ids vs page JS:** every `getElementById`/`$('id')` in `newtab.js`, `history.js`, `downloads.js`, `bookmarks.js`, `settings.js`, `extensions.js`, `version.js`, `error.js`, `unknown.js`, and every `$('id')` in `renderer/app.js` has a matching element in its HTML (including `bookmarkStarIcon` as the `<use>` inside `#bookmarkStar`, `reloadIcon`/`stopIcon`, `mockPage`, `toast`, `tabContextMenu`). No undefined DOM ids.
+- **Page bridge actions vs `handleInternalAction`:** all actions sent by pages (`navigate`, `shortcuts.add`, `history.remove`, `clear-browsing-data`, `bookmarks.add/remove/update`, `downloads.open/show/remove/clear/pause/resume/cancel`, `settings.update`, `reset-settings`, `choose-download-dir`, `extensions.load/remove/toggle`, `new-tab`) are handled; `settings.update`, `reset-settings`, `choose-download-dir` go through `act(action)` variables and were checked by hand. Unused main cases (`history.clear`, `new-window`, `open-external`, `open-url`, `shortcuts.remove`) are harmless.
+- **Shell commands vs `handleCommand`:** all `api.command({type})` strings in `app.js` (`tab:new/close/activate/move/duplicate/pin/mute/close-others/close-right/reopen`, `nav:back/forward/reload/stop/go/search`, `bookmark:toggle/all/remove`, `zoom:in/out/reset`, `window:new/new-url/incognito/close/fullscreen/devtools/print/save-page/exit`, `edit:cut/copy/paste/select-all`, `page:clear-data`, `downloads:open/show/remove/clear`, `settings:update`) resolve to a case in `handleCommand`. `nav:reload`'s *semantics* are wrong for the id case (M1); the name itself matches. `navigationHistory.goBack/goForward/canGoBack/canGoForward` match Electron 45's API.
+- **Preload APIs used:** `browserAPI.{ready,command,suggest,onState,onCommand,platform}` (renderer) and `chromeClone.{getBootstrap,refresh,action,openUrl,onData}` (pages) / `findbar.{send,onOpen}` (find) all exist in their preloads; `app.js`'s demo fallback (`createDemoApi`) implements the same shape. Channel names in `src/shared/protocol.js` match every literal in main/preloads.
+- **Command/action return handling:** pages that use the action return value (`data = updated`) receive `internalData()` from `handleInternalAction`; actions that throw are handled by most pages (`extensions.js` shows `actionError`, `history/downloads` await without try/catch but only call non-throwing actions; bookmarks.js is the exception → M4).
+
+**Security**
+- **Renderer hardening:** shell (`BrowserWindow`), tab (`WebContentsView`) and find view all set `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`; tabs also `webSecurity: true`; `webviewTag`/`nodeIntegrationInSubFrames` are not enabled; `shell-preload.js` and `find-preload.js` only `require('electron')` (sandbox-safe).
+- **Privileged bridge scope:** `tab-preload.js` exposes `chromeClone` only when `window.location.protocol === 'rattle:'`; ordinary web pages and `file:` pages get no `ipcRenderer` bridge, and `ipcMain.handle` for `internal:*` requires the sender to be in `tabRegistry`, while `shell:*` requires `controllerByShell`. Internal page code avoids `innerHTML` with dynamic data (only static SVG strings from `pages-common.js`), uses `textContent` for titles/URLs/filenames, and `error.js` escapes the only interpolated URL-derived value (`escapeHtml(host)`); `unknown.js` uses `textContent`. Tab titles and URLs in the shell renderer are likewise set via `textContent`/`title`/`alt`, never HTML. No XSS sink found.
+- **CSPs:** every HTML file (renderer `index.html`, `find.html`; pages `newtab`, `history`, `downloads`, `bookmarks`, `settings`, `extensions`, `version`, `error`, `unknown`) carries a `<meta http-equiv="Content-Security-Policy">` with `script-src 'self'` and no `unsafe-eval`/`unsafe-inline` scripts; `default-src` is `'self'` (pages add `rattle:`), `img-src` is restricted to the favicon/logo needs. `index.html`'s `style-src 'unsafe-inline'` is only for JS-set inline styles in the trusted shell; pages use `style-src 'self'` and set no inline styles. No inline `<script>` blocks exist.
+- **`rattle://` protocol handler / path traversal:** it is registered before ready as `standard`, `secure`, `corsEnabled`, `stream`; the handler decodes the pathname and then reduces it to `path.basename(...)` for both the `assets` host and page-relative files, so `%2e%2e%2f`, `..`, encoded slashes and NUL bytes cannot escape `assets/` or `pages/`; non-existent or directory targets return 404/400 via the catch. Only known hosts map to page HTML files; error/unknown pages are explicit entries. Assets referenced by pages all exist.
+- **`openExternal` / child processes:** `shell.openExternal` is only called from `handleInternalAction('open-external')` after `/^(https?:|mailto:)/i` validation of `payload.url`, and no page currently invokes it; `shell.openPath`/`showItemInFolder` are only called on download record paths created by main (`uniqueDownloadPath` sanitizes the filename via `path.basename` and an illegal-character strip, and `downloadDirectory` only changes through the folder-picker dialog). `execFileSync` runs the fixed `rattle-browser-core.exe` with an argv array and no shell, with `windowsHide` and a timeout — no command injection.
+- **Download filenames:** `path.basename(filename)` plus replacement of `<>:"/\|?*` and control characters and a fallback 'download'; reasonable.
+- **Other:** `will-download` is registered per session in `ensureSession` (WeakSet-guarded, so repeated calls don't double-register); incognito windows use non-persistent `incognito:<id>` partitions and do not write history/downloads/session to the profile (`recordVisit`, `addHistory`, `scheduleSessionSave` all skip incognito); `clearBrowsingData` skips incognito and clears cache + cookies/localStorage/indexedDB/service workers/cacheStorage for the persistent partition only; `protocol.registerSchemesAsPrivileged` is called before `app.whenReady`; single-instance lock with a `second-instance` URL forwarder exists; CSP and preloads are not affected by the missing `will-navigate` (M3) fix.
+
+**Functional logic verified as sound**
+- `resolveInput`/`toDisplayUrl`/`toTargetUrl`/`internalTitle`/`normalizeTypedUrl` behaviour matches the unit tests; `looksLikeHost`/`isIpv4` handle localhost/IPv4/IPv6/ports; `javascript:` and `ftp://` fall back to search.
+- Session restore (`bootstrapTabs`), `normalizeSessionUrl` filtering, pinned-tab insertion/move math, `closeTab`/`closeOtherTabs`/`closeTabsToRight` ordering and next-tab selection, duplicate/reorder/pin logic, active-tab view attach/detach, `find` open/close/query/next/prev/result wiring, and the error-page flow (`did-fail-load` → error state → `rattle://error/?url=…` → Reload retries the failed URL) were traced and are internally consistent.
+- `Store`: settings allowlist + enum sanitising, unique strictly-increasing history timestamps, bookmark dedupe/update guards, download trimming/clearing semantics, atomic tmp+rename save, corrupt-file fallback, debounced save — all consistent with `test/unit.test.js`.
+- `getSuggestions` result shape matches `buildSuggestionItems`; the empty/`urlLike` cases, dedupe sets, `suggestionSeq` staleness guard, debounce/Enter/Escape/Tab handling in the omnibox, popup mutual exclusion, and drag-and-drop index math in the renderer look correct.
+
+---
+
+## Reproduction limits
+
+All findings above are from reading the code and, for L1, running the shipped `rattle-browser-core.exe` directly. No Electron window was started, so runtime claims that depend on Chromium/Electron behaviour (M3's `file:` window-open reachability, M2's exact UI strings after restart, H2's pixel overlap) are reasoned from the code and Electron's documented behaviour, not observed in a live GUI. `docs/` did not exist in this tree before the audit; it was created to hold this report.
+
+---
+
+## Remediation status (pages agent)
+
+Scope of this pass: **only** `src/pages/*` (js/html/css) and this report. `src/main/**`, `src/preload/**`, `src/renderer/**`, `src/shared/**`, tests, `package.json`, README and `docs/chrome-ui-reverse-engineering.md` were not touched by the pages agent, so main-process / store / shell findings remain open from this pass unless fixed separately by another agent.
+
+### Fixed in `src/pages/*`
+
+| Finding | Status | What changed |
+|---|---|---|
+| **M4** (also listed as #6) — Bookmark add/update with a disallowed URL scheme | **Fixed** (page side) | `bookmarks.js` now validates and normalizes the URL client-side before calling the bridge, using the shared `Pages.parseUrlInput()` helper. Allowed bookmark schemes are `http`, `https`, `file`, `rattle`, `view-source` — aligned with `sanitizeUrl()` in `src/main/store.js`; bare input (and `host:port`) gets `https://`. `bookmarks.html` gained `<div id="bmError" class="modal-error" role="alert" hidden>` and `bookmarks.css` a `.modal-error` style. Invalid/unsupported URLs show a specific inline message (`javascript:`, `ftp:`, `data:` etc. are rejected before any IPC); the submit handler is wrapped in `try/catch`, so a rejected `bookmarks.add`/`bookmarks.update` shows a generic inline error and **keeps the modal open**; a falsy update result is also treated as a failure. The error is cleared on input, on reopen and on close; all messages are written with `textContent`. |
+| **L2** (also listed as #9) — New Tab "Add shortcut" closes on rejection | **Fixed** | `newtab.js` validates the URL with `Pages.parseUrlInput()` allowing only `http`/`https` (no-scheme input still gets `https://`; `javascript:`, `ftp:`, `file:`, `mailto:` are rejected inline). `newtab.html` gained `<div id="shortcutError" class="ntp-error" role="alert" hidden>`, `newtab.css` a `.ntp-error` style. `dialog.close()` now runs only after the bridge action resolves; validation failures and `shortcuts.add` rejections keep the dialog open with an inline message. The error clears on input, on Cancel, and on reopening the dialog. To share the helpers, `newtab.html` now loads `pages-common.js` before `newtab.js`. |
+| **L3** (also listed as #10) — Favicons fetched from `google.com/s2/favicons` | **Fixed** | Removed every `google.com/s2/favicons` reference under `src/pages/` (grep confirms zero matches). `pages-common.js` `faviconIcon(url)` now renders a deterministic offline letter circle: first alphanumeric character of the host (upper-cased) on a colour picked by an FNV-1a hash of the lower-cased hostname (10-colour palette, all with white text and ≥ ~4.5:1 contrast); `aria-hidden="true"`, no wrapper `innerHTML` with dynamic data (only the static globe SVG for hostless URLs like `file:`). New shared helpers `letterTone()`, `letterInitial()`, `parseUrlInput()` are exported on `window.Pages`. `newtab.js` `shortcutGlyph()` keeps `rattle://assets/webstore.svg` for Chrome Web Store and otherwise uses the same `letter-icon letter-tone-N` markup/seed (hostname-based) via the shared helpers, so NTP tiles and bookmark/history rows share one deterministic colour+letter scheme. `pages.css` adds `.letter-icon`, `.row-icon.letter-icon` and `.letter-tone-0..9`; `newtab.css` makes `.ntp-shortcut-letter` fill the 48 px tile with a subtle hover brightness. Also tightened `img-src` to `'self' rattle: data:` in `newtab.html`, `bookmarks.html`, `history.html` so remote favicon fetches cannot silently return. |
+| **I4** — Duplicated `ERR_FILE_NOT_FOUND` condition | **Fixed** | `error.js:88` is now `if (d.includes('ERR_FILE_NOT_FOUND')) {` (duplicate second test removed). |
+
+### Validation performed by the pages agent
+
+- `node --check` passed on `src/pages/pages-common.js`, `src/pages/bookmarks.js`, `src/pages/newtab.js`, `src/pages/error.js`.
+- `node --test test/unit.test.js` → 12/12 pass (run after the edits; store/url untouched by this agent).
+- Helper harness (vm-loaded `pages-common.js` with a `URL` global): `parseUrlInput` accepted `example.com` → `https://example.com`, `https://…`, `http://…`, `file:///C:/Windows/win.ini`, `rattle://settings/`, `view-source:https://…`, `localhost:3000` → `https://localhost:3000`, `example.com:8080/x` → `https://example.com:8080/x`; rejected `javascript:alert(1)`, `ftp://…`, `data:…`, `https://` (no host) as expected; shortcut allowlist additionally rejected `file:///C:/x` and `mailto:`. `letterTone` returned stable values for the same host across calls; `letterInitial` handled hostnames, leading punctuation and empty input (`?`).
+- `grep` for `s2/favicons` under `src/` → no matches.
+- **Not done:** no Electron/GUI run (static + Node checks only), so the modal/dialog error UX, letter-icon appearance in light/dark themes and CSP changes have not been visually verified in a live window.
+
+### Not addressed by the pages agent (still open per this report)
+
+- **High:** H1 (auto-granted permissions), H2 (bookmarks-bar toggle does not relayout) — main process.
+- **Medium:** M1 (`nav:reload` ignores tab id), M2 (stale progressing downloads), M3 (`file:`/`rattle:` via `window.open`; no `will-navigate`), M5 (internal pages ignore OS theme changes) — main process.
+- **Low:** L1 (core TSV escapes not decoded), L4 (download save-path race), L5 (remove active download), L6 (closed-tab list lost after restore), L7 (suggest hang > 64 KB), L8 (`#privacy` hash dropped; settings hash scroll) — main process / shared URL; L9 (missing `assets/icon.ico`) — packaging/assets.
+- **Info:** I1 (parity check runs once), I2 (blocking `execFileSync`), I3 (macOS `window-all-closed`) — main process.
+- **M4 main-process half:** `store.updateBookmark` still silently ignores an invalid URL when called outside the page (e.g. another IPC caller); the page now prevents that path and reports failures, but the store was out of scope for this agent.
+
+---
+
+## Remediation status (lead pass, after pages agent)
+
+The lead fixed the remaining main-process, store, shared-protocol and packaging findings after the pages agent's pass and re-ran the full test suite and screenshot capture. This table records the final state; line numbers in the original report refer to the pre-fix tree.
+
+| Finding | Status | Fix / verification |
+|---|---|---|
+| **H1** auto-granted permissions | **Fixed** | `ensureSession` now silently allows only `fullscreen` and `clipboard-sanitized-write`. Camera/microphone, notifications, pointer lock, idle detection, speaker selection, geolocation, MIDI, clipboard read, display capture and other permissions prompt with a native Block/Allow dialog naming the origin; decisions are cached per `partition` + origin + permission for the session only, and the check handler returns `false` for anything not remembered as allowed. |
+| **H2** bookmarks-bar toggle relayout | **Fixed** | `updateSettings` calls `controller.layout()` for every window. Smoke test asserts the active tab view grows by exactly 34 px when the bar hides and shrinks back when it returns. |
+| **M1** `nav:reload` ignores tab id | **Fixed** | Uses `payload.id ? this.tabs.get(payload.id) : active`. |
+| **M2** downloads stuck `progressing` | **Fixed** | `Store.load()` marks persisted `progressing` downloads as `interrupted` with `endTime`, so they can be cleared. Covered by a new unit test. |
+| **M3** remote `window.open` reachability | **Fixed** | `setWindowOpenHandler` allows `http(s):` from any page, but `rattle:`/`file:` targets only when the opener is itself a `rattle:`/`file:` page. Added a `will-navigate` handler that blocks renderer-initiated navigations to disallowed schemes (including `file:` from web content). |
+| **M4** bookmark URL validation | **Fixed** | Page side by the pages agent; `Store.updateBookmark` now throws `Cannot bookmark this URL` for disallowed schemes instead of silently ignoring the edit. Smoke test drives the Add-bookmark modal with `javascript:alert(1)` and asserts the inline error and that the modal stays open; unit test asserts `updateBookmark` rejects and leaves the record untouched. |
+| **M5** OS theme changes ignored by pages | **Fixed** | `nativeTheme.on('updated')` also calls `broadcastInternalData()`. |
+| **L1** core TSV escapes not decoded | **Fixed** | New `src/shared/core-protocol.js` (`parseCoreOutput`, `unescapeCoreField`) parses the five fields with escapes and preserves the trailing empty query field. `coreResolve` uses it; unit and parity tests exercise the production parser, including an empty-query row and `batch` escapes. |
+| **L2 / L3 / I4** shortcut dialog, favicon leak, duplicate condition | **Fixed** | Pages agent (see previous section); smoke test confirms the Add-shortcut dialog rejects `javascript:`, and screenshots show offline letter favicons. |
+| **L4** download save-path race | **Fixed** | `uniqueDownloadPath` also checks and records candidates in `reservedDownloadPaths`, so simultaneous same-name downloads cannot be handed the same path before the files exist. |
+| **L5** removing an active download | **Fixed** | `downloadAction` for `remove` and `cancel` cancels the live `DownloadItem` and drops it from `activeDownloadItems`. |
+| **L6** closed-tab list lost after restore | **Open (Info/Low)** | Closed-tab stack is restored into memory from the saved session but subsequent changes are persisted with the next session save only when session settings persist; no dedicated unit test yet. |
+| **L7** suggest hang above 64 KB | **Fixed** | The response is abandoned and resolved as `[]` immediately once the body exceeds 64 KB. |
+| **L8** `#privacy` anchor dropped | **Fixed** | Ctrl+Shift+Delete opens `rattle://settings/#privacy` directly; `settings.js` scrolls to `location.hash` on load and `hashchange`. Smoke test presses Ctrl+Shift+Delete and asserts the Privacy nav item is active and the section is near the top. |
+| **L9** missing `assets/icon.ico` | **Fixed** | Added multi-size `icon.ico` (16–256 px) and `icon.png`; packaging uses `--icon=assets/icon.ico`. |
+| **I1** parity check runs once | **Fixed** | `resolveInput` compares every core resolution against the JS twin (no extra process) and warns once per mismatching input. |
+| **I2** blocking `execFileSync` | **Accepted** | Kept for deterministic sub-100 ms resolution with a 1.5 s timeout; documented as a known limitation. |
+| **I3** macOS quit behaviour | **Accepted** | Windows-targeted prototype; `window-all-closed` quits everywhere, documented. |
+| **Popup overlay defect (found in screenshots)** | **Fixed** | Native `WebContentsView` tabs always paint above shell HTML, so menus/dropdowns/bubbles were hidden. `shell:overlay` now detaches the active tab view while a shell popup is open and returns a `capturePage()` snapshot that the shell renders underneath the popup; closing the popup re-attaches the view (and the find overlay) and re-runs layout. Smoke test asserts the snapshot appears/clears for the omnibox dropdown and main menu; screenshots 08/09/11 confirm it visually. |
+| **Focus-reclaim race (found in screenshot 12)** | **Fixed** | `scheduleOmniboxFocusReclaim` now uses a generation counter, cancels on navigation, and reclaim messages arriving while the user is already in the omnibox do not reset text or reopen suggestions. |
+
+### Additional fixes from independent code review (reviewer agent)
+
+| Finding | Status | Fix |
+|---|---|---|
+| Find bar could be buried under the re-attached tab view after a popup | **Fixed** | `closeShellOverlay` now always raises `findView` after re-adding the tab view when find is open, and `openFind` calls `addChildView(findView)` unconditionally (which reorders an existing child to the top). `closeFind` focuses the shell when the overlay has detached the tab view instead of focusing the hidden page. |
+| Page context menu bypassed the navigation allowlist | **Fixed** | One shared `isAllowedUrlFrom(openerUrl, targetUrl)` helper now guards `setWindowOpenHandler`, `will-navigate`, `will-redirect` and the context menu's "Open link in new tab/window" items (disabled for disallowed links, plus a click-time check). |
+| Server redirects bypassed `will-navigate` | **Fixed** | Added a `will-redirect` handler using the same allowlist. |
+| Unhandled `res` error in `googleSuggest` | **Fixed** | `res.on('error', () => finish([]))` plus an overall 1.8 s deadline timer (the socket timeout does not cover DNS/stalled connect), so suggestion requests always settle within 1.8 s. |
+| Focus reclaim after a real page click/keypress | **Fixed** | Tab key events cancel the reclaim in `before-input-event`; `tab-preload.js` reports real `pointerdown`/`keydown` through `tab:user-input`, which main maps to the tab's controller and cancels the reclaim. |
+| Opaque-origin permission keys shared/mismatched | **Fixed** | Permission origins are normalised with one helper; opaque origins (`data:`, sandboxed frames, `about:blank`, `null`) are never cached, are labelled by top-level host where possible and always prompt; the check handler returns `false` for opaque origins. |
+| Permission prompt could hang if `showMessageBox` throws | **Fixed** | Wrapped in `try/catch` with `settle(false)`; concurrent requests for the same partition/origin/permission wait on one open dialog via `pendingPermissionPrompts`. |
+| Empty/failed `capturePage()` opened a blank overlay | **Fixed** | `setShellOverlay` aborts (returns `null`, keeps the tab view attached, clears `_overlayDesired`) when no snapshot image is produced. |
+| `reservedDownloadPaths` never released | **Fixed** | The path is removed from the reservation set when the download's `done` event fires. |
+| `updateBookmark` mutated title before rejecting URL | **Fixed** | URL is validated first; a rejected edit leaves the bookmark completely unchanged (asserted by the unit test). |
+
+**Final verification performed by the lead (after all fixes):** `npm.cmd test` 18/18 pass (15 unit incl. core protocol/store tests, 3 parity); `cargo test` in `rattle-core/` 8/8 pass; `npm.cmd run smoke` passes 32 checks (includes overlay, validation, relayout, Ctrl+Shift+Delete and find-overlay assertions); `test/capture-screenshots.mjs` regenerated all 13 screenshots at 1296×868; packaged build rebuilt with `@electron/packager` and launched from `dist/Rattle Chrome-win32-x64/Rattle Chrome.exe` to confirm the packaged app and bundled core binary start.
+
+## Update pass: closing the former "not implemented" limitations
+
+This pass added the capabilities the earlier audit listed as missing. Each item below is
+implemented in code and covered by automated tests unless noted.
+
+| Former limitation | Status | What was added / remaining caveat |
+|---|---|---|
+| History/bookmark favicons were offline letter circles | **Fixed (with fallback)** | `page-favicon-updated` now fetches the site's icon (`net.fetch`, 4 s timeout, image/*, ≤24 KB) and caches it as a `data:` URL in `store.favicons[host]`; `favicons.ensure`/`prewarmFavicons` fill missing icons for bookmarks, shortcuts and history. Pages render the cached icon and fall back to the offline letter circle only when no icon exists. Smoke test loads a local favicon and asserts it renders on History and persists in `profile.json`. |
+| Permission prompts were native Block/Allow dialogs | **Fixed** | `decidePermission` now queues a request on the window and sends `ui:permission-prompt`; the shell paints a Chrome-style chip (`#permissionPrompt`) above the page snapshot and answers via `shell:permission-decision`. Queueing/deduping, cancellation on navigation/tab destroy/window close, and session-only per-origin caching are retained. Smoke test allows notifications and blocks geolocation through the chip. |
+| Tabs did not compress before scrolling | **Fixed** | `updateTabWidths()` computes a width between 46 px and 240 px from the titlebar width and tab count; the strip scrolls only after tabs reach the minimum. Smoke test opens 9 extra tabs and asserts compressed width (< 240 px) with no overflow. |
+| Zoom reset on navigation | **Fixed** | `store.zoomLevels` persists zoom per origin (http/https, `file://`); `did-navigate` reapplies it. Incognito keeps zoom in memory. |
+| Translate absent | **Fixed (network-dependent)** | Translate bubble + button, `translate:run`/`translate:restore`, visible text node extraction/application/restore, 12 languages, public `translate.googleapis.com` endpoint (overridable by `RATTLE_TRANSLATE_ENDPOINT`). Smoke test translates and restores a local page using a mock endpoint; unit tests cover URL/response parsing. |
+| Password Manager absent | **Fixed (limited)** | `PasswordVault` with `safeStorage` (Windows DPAPI) encryption in `<userData>/passwords.enc`, full CRUD/search/reveal/copy page at `chrome://password-manager/`, never stored in `profile.json`. A corrupt/undecryptable vault loads empty (a subsequent save overwrites it) — documented caveat. 24 vault tests + smoke test verify encrypted storage and no plaintext on disk. |
+| Chrome Web Store installs absent | **Fixed (limited)** | `extensions.install-store` parses a store URL/32-char ID, downloads the CRX from `clients2.google.com`, unpacks it under `<userData>/extensions/<id>` (path-traversal safe) and loads it via Electron's extension runtime; store extensions restore on startup and are removed with their files. **Signatures are not verified** and extension APIs are only what Electron supports. 25 CRX tests; smoke covers the invalid-ID UI error (no live store download in tests). See `docs/extensions-store.md`. |
+| Real AI Mode absent | **Implemented as BYO-key (not Google's AI Mode)** | `chrome://ai-mode/` page + `ai-service.js` for Google Gemini or any OpenAI-compatible endpoint; key encrypted with `safeStorage` in `<userData>/ai-key.enc` (memory-only fallback when encryption unavailable). No bundled key, no live search grounding. Smoke test chats with a local OpenAI-compatible mock; unit tests cover request building/response parsing. |
+| Safe Browsing / download protection absent | **Fixed (local blocklist)** | Local URL blocklist refreshed from the public OpenPhish feed (`<userData>/threat-list.json`, >12 h staleness, `RATTLE_DISABLE_THREAT_FEED=1` disables), checked on tab creation, navigation, `will-navigate` and `will-redirect`; warning page `chrome://safe-browsing/` with Continue bypass. Executable downloads are quarantined to `<userData>/quarantine/` and require Keep/Discard; quarantine is purged at startup. Not Google's Safe Browsing API; no download content scanning. Smoke tests warning + bypass and quarantine + Keep; unit tests cover classification. |
+| Update service absent | **Fixed (configurable feed)** | `chrome://version/` Check for updates/Download update; JSON feed from `settings.updateFeed` or `RATTLE_UPDATE_FEED`, version comparison, optional SHA-256 verification, download to the Downloads folder. No hosted update server and no automatic installation. Smoke checks the UI against a local feed; unit tests cover version compare, feed parsing and verified download against a local HTTP server. |
+| Google Lens absent | **Implemented via context menu** | Page context menu on an image offers "Open image in new tab", "Copy image address" and "Search image with Google Lens" (`https://lens.google.com/uploadbyurl?url=…`). Uses Google Lens's web upload-by-URL endpoint; no in-browser crop/selection UI. |
+| Google sign-in/sync, Cast | **Sign-in fixed; direct Chrome profile bookmark/extension sync implemented (shared-folder/OneDrive sync removed); Cast still absent (honest gap)** | Google rejected Rattle Chrome with "This browser or app may not be secure" because the network User-Agent carried `RattleChrome/… Electron/45.8.2`, `navigator.userAgentData.brands` exposed Chromium without a Google Chrome brand, and `window.chrome.app/csi/loadTimes` were missing. The app now presents Chrome 159 identity in `app.userAgentFallback`, `ses.setUserAgent`, `onBeforeSendHeaders` (`User-Agent`, `Accept-Language`, `sec-ch-ua*`), and in a preload-time `contextBridge.executeInMainWorld` shim for `navigator.userAgentData` and `window.chrome` (plus a `dom-ready` backup for subframes). A real Google probe now stays on the normal account flow (`Couldn't find this account`) instead of `/v3/signin/rejected`. Settings Sign in opens the real Google page; `google-account.js` parses Google's ListAccounts response from the session cookies to show the signed-in account in the pill/menu/Settings, and Sign out clears Google cookies. Bookmarks and extensions now sync for the signed-in account through an account-scoped shared sync folder (`Documents\Rattle Chrome Sync` by default, `settings.syncDirectory`, or `RATTLE_SYNC_DIR`): bookmarks use last-write-wins edits/deletes with tombstones, extensions sync files and enabled state (installed/updated/unloaded/removed via Electron's runtime) with SHA-256 digests and device-local runtime IDs; sync runs at startup, after changes and from Settings → Sync now. The first sync always writes `state.json` (even when empty), and the extension copy limit was raised to 512 MB / 25000 files so real large extensions (AdGuard ~170 MB) fit. `chrome-import.js` also imports missing bookmarks (`AccountBookmarks` + `Bookmarks`, folder paths preserved) and user-installed extensions (Web Store loc 1 / unpacked loc 4, component loc 5/10 skipped, localized names from Secure Preferences) one-way from the local Google Chrome profile at startup and before sync, respecting existing records and tombstones. This is **not Google's proprietary sync service** and other profile data is not synced; Google cross-device sync and Cast device discovery/streaming remain unimplemented. |
+| Profile unencrypted | **Partially fixed** | Passwords and the AI key are encrypted with OS credential protection when available; `profile.json` (history, bookmarks, favicon cache, zoom levels, etc.) remains plaintext JSON by design. Whole-profile encryption and a master-password unlock UI are not implemented. |
+
+**Update-pass verification:** `npm.cmd test` passes **100 tests** (unit + parity + crx 25 +
+password vault 24 + translate + safety + update-service + ai-service +
+chrome-import 3 + chrome-sync 4); `cargo test` in `rattle-core/` passes 8 tests; `npm.cmd run smoke` passes
+**45 checks** including all new capabilities above (with isolated/nonexistent
+`RATTLE_CHROME_DATA_DIR`); the real-profile import check imported the local Chrome profile's
+240 bookmarks and 9 user extensions (8 loaded, Superfree imported disabled because Chrome had
+it disabled; AdGuard's ~170 MB folder copied) into an isolated profile; the live Chrome mirror
+is verified by unit tests and a packaged-app E2E run. The old shared-folder/OneDrive sync
+module and its settings/UI/tests were removed; `chrome-clone` now syncs only with the actual
+local Chrome profile. The packaged build is rebuilt and launched for a launch/new-pages/version
+check.
+
+**Additional hardening in this pass:**
+- The omnibox focus-reclaim race on new tabs was fixed for good: main retries reclaim longer
+  (up to 16 attempts), the shell ignores transient window `blur` events while a reclaim is
+  pending, preserves typed text in `syncOmniboxFromActive`, and main sends `ui:blur-omnibox`
+  when the user actually interacts with the page. This keeps typing and suggestions reliable
+  after clicking New Tab or pressing Ctrl+T.
+- New internal pages ship Content-Security-Policy meta tags; AI keys are sent only in headers
+  (never in URLs); CRX extraction rejects path traversal; the translation endpoint and update
+  feed are user/env-configurable so tests never touch external hosts.
+- `passwords.enc` and `ai-key.enc` are written atomically; the password vault rolls back its
+  in-memory state if the disk write fails.

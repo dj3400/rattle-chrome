@@ -1,0 +1,16 @@
+[package]
+name = "rattle-browser-core"
+version = "0.1.0"
+edition = "2021"
+description = "Omnibox resolution core written in the Rust dialect accepted by Rattle"
+license = "MIT"
+
+[[bin]]
+name = "rattle-browser-core"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

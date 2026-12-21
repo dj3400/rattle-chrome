@@ -1,0 +1,173 @@
+'use strict';
+
+/**
+ * Omnibox input resolution.
+ *
+ * This is the JavaScript twin of rattle-core/src/core.rs. Both sides are kept
+ * behaviourally identical and share test vectors (test/rattle-parity.test.js).
+ */
+
+const INTERNAL_PAGES = new Map([
+  ['newtab', 'newtab'],
+  ['new-tab-page', 'newtab'],
+  ['history', 'history'],
+  ['downloads', 'downloads'],
+  ['bookmarks', 'bookmarks'],
+  ['settings', 'settings'],
+  ['extensions', 'extensions'],
+  ['version', 'version'],
+  ['password-manager', 'passwords'],
+  ['passwords', 'passwords'],
+  ['ai-mode', 'ai-mode'],
+  ['safe-browsing', 'safe-browsing'],
+]);
+
+const INTERNAL_TITLES = {
+  newtab: 'New Tab',
+  history: 'History',
+  downloads: 'Downloads',
+  bookmarks: 'Bookmarks',
+  settings: 'Settings',
+  extensions: 'Extensions',
+  version: 'Version',
+  'password-manager': 'Password Manager',
+  passwords: 'Password Manager',
+  'ai-mode': 'AI Mode',
+  'safe-browsing': 'Safety warning',
+};
+
+const INTERNAL_HOSTS = Object.keys(INTERNAL_TITLES);
+
+function internalPage(host) {
+  const page = INTERNAL_PAGES.get(host) || 'unknown';
+  const target = page === 'unknown' ? `rattle://unknown/?host=${encodeURIComponent(host)}` : `rattle://${page}/`;
+  return {
+    kind: 'internal',
+    page,
+    url: target,
+    displayUrl: `chrome://${host}/`,
+    query: '',
+  };
+}
+
+function searchResult(query) {
+  return {
+    kind: 'search',
+    page: '',
+    url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+    displayUrl: query,
+    query,
+  };
+}
+
+function isIpv4(hostPort) {
+  const host = hostPort.replace(/:\d+$/, '');
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+function looksLikeHost(hostPort) {
+  // Strip port and optional trailing dot.
+  let host = hostPort.replace(/:\d+$/, '').replace(/\.$/, '');
+  if (!host || host.length > 253) return false;
+  if (host.startsWith('[') && host.endsWith(']')) return true; // IPv6
+  if (host.toLowerCase() === 'localhost') return true;
+  if (isIpv4(host)) return true;
+  const labels = host.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => /^[A-Za-z0-9_-]{1,63}$/.test(label))) return false;
+  const tld = labels[labels.length - 1];
+  return /^[A-Za-z]{2,63}$/.test(tld) || /^xn--[A-Za-z0-9-]{2,}$/i.test(tld);
+}
+
+function resolveInput(rawInput) {
+  const input = String(rawInput == null ? '' : rawInput).trim();
+  if (!input) {
+    return internalPage('newtab');
+  }
+
+  // Internal pages: chrome://, rattle://, about:newtab / about:blank.
+  let internalMatch = /^(?:chrome|rattle):\/\/([^/?#]+)/i.exec(input);
+  if (internalMatch) {
+    return internalPage(internalMatch[1].toLowerCase());
+  }
+  if (/^about:newtab\/?$/i.test(input) || /^about:blank\/?$/i.test(input)) {
+    return internalPage('newtab');
+  }
+
+  // Explicit scheme.
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(input);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme === 'http' || scheme === 'https' || scheme === 'file' || scheme === 'view-source') {
+      return { kind: 'url', page: '', url: input, displayUrl: input, query: '' };
+    }
+    return searchResult(input);
+  }
+
+  // file: and view-source: without slashes.
+  if (/^file:/i.test(input) || /^view-source:/i.test(input)) {
+    return { kind: 'url', page: '', url: input, displayUrl: input, query: '' };
+  }
+
+  // No whitespace and looks like a host: default scheme.
+  if (!/\s/.test(input)) {
+    const authority = input.split(/[/?#]/, 1)[0];
+    if (!authority.includes('@') && looksLikeHost(authority)) {
+      const bareLocal = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(authority);
+      const target = `${bareLocal || isIpv4(authority) ? 'http' : 'https'}://${input}`;
+      return { kind: 'url', page: '', url: target, displayUrl: input, query: '' };
+    }
+  }
+
+  return searchResult(input);
+}
+
+function toDisplayUrl(url) {
+  const value = String(url || '');
+  const m = /^rattle:\/\/([^/?#]+)/i.exec(value);
+  if (!m) return value;
+  return `chrome://${m[1].toLowerCase()}/`;
+}
+
+function toTargetUrl(url) {
+  const value = String(url || '');
+  const m = /^chrome:\/\/([^/?#]+)/i.exec(value);
+  if (!m) return value;
+  const page = INTERNAL_PAGES.get(m[1].toLowerCase());
+  return page ? `rattle://${page}/` : `rattle://unknown/?host=${encodeURIComponent(m[1])}`;
+}
+
+function internalTitle(url) {
+  const m = /^rattle:\/\/([^/?#]+)/i.exec(String(url || ''));
+  if (!m) return '';
+  return INTERNAL_TITLES[m[1].toLowerCase()] || 'Untitled';
+}
+
+function isInternalUrl(url) {
+  return /^rattle:\/\//i.test(String(url || ''));
+}
+
+function isWebUrl(url) {
+  return /^https?:\/\//i.test(String(url || ''));
+}
+
+function normalizeTypedUrl(url) {
+  // Used when restoring sessions: only allow safe schemes.
+  const value = String(url || '');
+  return /^(https?:|file:|rattle:|view-source:)/i.test(value) ? value : 'rattle://newtab/';
+}
+
+module.exports = {
+  INTERNAL_HOSTS,
+  INTERNAL_TITLES,
+  internalPage,
+  internalTitle,
+  isInternalUrl,
+  isWebUrl,
+  normalizeTypedUrl,
+  resolveInput,
+  toDisplayUrl,
+  toTargetUrl,
+};

@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data: https: http:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="settings.css">
+</head>
+<body>
+  <header class="settings-top">
+    <div class="settings-brand">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.1"/><path d="M19.2 13.5a7.8 7.8 0 0 0 0-3l2-1.5-2-3.4-2.4 1a8 8 0 0 0-2.6-1.5L13.9 2h-3.8l-.3 2.6A8 8 0 0 0 7.2 6.1l-2.4-1-2 3.4 2 1.5a7.8 7.8 0 0 0 0 3l-2 1.5 2 3.4 2.4-1a8 8 0 0 0 2.6 1.5l.3 2.6h3.8l.3-2.6a8 8 0 0 0 2.6-1.5l2.4 1 2-3.4-2-1.5Z"/></svg>
+      <span>Settings</span>
+    </div>
+    <label class="search-field settings-search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
+      <input id="settingsSearch" type="search" placeholder="Search settings" spellcheck="false" autocomplete="off" aria-label="Search settings">
+    </label>
+    <div class="settings-top-right">
+      <button id="topExtensions" class="settings-round" type="button" title="Extensions" aria-label="Extensions">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 4.5a2 2 0 1 1 4 0V6H18a1 1 0 0 1 1 1v4.2h-1.4a2 2 0 1 0 0 4H19V19a1 1 0 0 1-1 1h-4.2v-1.4a2 2 0 1 0-4 0V20H5.6a1 1 0 0 1-1-1v-4.2H6a2 2 0 1 0 0-4H4.6V7a1 1 0 0 1 1-1h3.9V4.5Z"/></svg>
+      </button>
+      <button id="topProfile" class="settings-round" type="button" title="Your Chrome" aria-label="Your Chrome">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9.5" r="3.1"/><path d="M5.7 18.6a7.6 7.6 0 0 1 12.6 0" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="settings-layout">
+    <nav class="settings-nav" aria-label="Settings sections">
+      <button class="settings-nav-item active" type="button" data-target="you">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9.5" r="3.1"/><path d="M5.7 18.6a7.6 7.6 0 0 1 12.6 0" stroke-linecap="round"/></svg>
+        You and Google
+      </button>
+      <button class="settings-nav-item" type="button" data-target="autofill">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+        Autofill and passwords
+      </button>
+      <button class="settings-nav-item" type="button" data-target="privacy">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 5.8v5.4c0 4.4 2.9 7.8 7 9.8 4.1-2 7-5.4 7-9.8V5.8L12 3Z"/><path d="m9 12 2.2 2.2L15.3 10"/></svg>
+        Privacy and security
+      </button>
+      <button class="settings-nav-item" type="button" data-target="performance">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16a8 8 0 1 1 16 0"/><path d="m12 14 3.5-4.5"/><circle cx="12" cy="15" r="1.4" fill="currentColor" stroke="none"/></svg>
+        Performance
+      </button>
+      <button class="settings-nav-item" type="button" data-target="appearance">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3.2a8.8 8.8 0 1 0 0 17.6c1.2 0 1.8-.8 1.8-1.7 0-.8-.4-1.3-.4-2 0-.8.6-1.4 1.5-1.4h1.7a3.9 3.9 0 0 0 3.9-3.9c0-4.8-3.8-8.6-8.5-8.6Z"/><circle cx="7.7" cy="11.2" r="1" fill="currentColor" stroke="none"/><circle cx="10.3" cy="7.6" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="7.6" r="1" fill="currentColor" stroke="none"/></svg>
+        Appearance
+      </button>
+      <button class="settings-nav-item" type="button" data-target="search-engine">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
+        Search engine
+      </button>
+      <button class="settings-nav-item" type="button" data-target="default-browser">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="1.6"/><path d="M3.5 8.5h17"/><circle cx="12" cy="13.8" r="2.1"/><path d="M12 11.7V9.8M12 15.9v1.7M9.9 13.8H8M16 13.8h-1.9"/></svg>
+        Default browser
+      </button>
+      <button class="settings-nav-item" type="button" data-target="on-startup">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M5 20V5.5A1.5 1.5 0 0 1 6.5 4h11A1.5 1.5 0 0 1 19 5.5V20l-7-4-7 4Z"/><path d="M9 9h6"/></svg>
+        On startup
+      </button>
+      <button class="settings-nav-item" type="button" data-target="languages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.9 5.6 3.9 9s-1.3 6.4-3.9 9c-2.6-2.6-3.9-5.6-3.9-9S9.4 5.6 12 3Z"/></svg>
+        Languages
+      </button>
+      <button class="settings-nav-item" type="button" data-target="downloads">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v11m-4.2-4.2L12 14.5l4.2-4.2M4.5 19.5h15"/></svg>
+        Downloads
+      </button>
+      <button class="settings-nav-item" type="button" data-target="system">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10m4 0h2M4 17h2m4 0h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg>
+        System
+      </button>
+      <button class="settings-nav-item" type="button" data-target="reset-settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 8.8"/><path d="M4.5 4.5v4.3h4.3"/></svg>
+        Reset settings
+      </button>
+      <button class="settings-nav-item" type="button" data-target="extensions">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 4.5a2 2 0 1 1 4 0V6H18a1 1 0 0 1 1 1v4.2h-1.4a2 2 0 1 0 0 4H19V19a1 1 0 0 1-1 1h-4.2v-1.4a2 2 0 1 0-4 0V20H5.6a1 1 0 0 1-1-1v-4.2H6a2 2 0 1 0 0-4H4.6V7a1 1 0 0 1 1-1h3.9V4.5Z"/></svg>
+        Extensions
+      </button>
+      <button class="settings-nav-item" type="button" data-target="about">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.6" r=".9" fill="currentColor" stroke="none"/></svg>
+        About Rattle Chrome
+      </button>
+    </nav>
+
+    <main class="settings-main" id="settingsMain">
+      <section class="settings-block" id="you" data-keywords="you google profile sign in sync account customize">
+        <h2 class="settings-h">You and Google</h2>
+        <div class="settings-card">
+          <div class="profile-card">
+            <span class="profile-avatar-large" id="profileAvatar">
+              <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9.5" r="3.1"/><path d="M5.7 18.6a7.6 7.6 0 0 1 12.6 0" stroke-linecap="round"/></svg>
+            </span>
+            <div class="profile-info">
+              <div class="profile-info-title">Your Chrome</div>
+              <div class="profile-info-sub" id="profileSub">You’re not signed in. Sign in to sync bookmarks, history and settings across devices.</div>
+            </div>
+            <button id="signInBtn" class="btn tonal" type="button">Sign in</button>
+          </div>
+          <div class="sync-panel" id="syncPanel">
+            <div class="sync-row">
+              <div class="sync-row-text">
+                <div class="sync-title">Sync with Google Chrome</div>
+                <div class="sync-sub" id="syncStatus">Syncing bookmarks and extensions directly with your installed Google Chrome profile.</div>
+              </div>
+              <button id="syncToggle" class="toggle" type="button" role="switch" aria-checked="true" aria-label="Sync with Google Chrome" title="Turn Chrome profile sync on or off"></button>
+            </div>
+            <div class="sync-folder-row">
+              <div class="sync-row-text">
+                <div class="sync-folder-label">Chrome profile</div>
+                <div class="sync-folder-path" id="syncFolderPath"></div>
+              </div>
+              <div class="sync-folder-actions">
+                <button id="syncNowBtn" class="btn primary" type="button">Sync now</button>
+              </div>
+            </div>
+          </div>
+          <div class="sync-notice" id="syncNotice" role="status" hidden></div>
+        </div>
+        <div class="settings-card settings-card-spaced">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Customize Rattle Chrome</div>
+              <div class="settings-line-desc">Change themes, shortcuts and the look of your New Tab page.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="customizeBtn" class="btn" type="button">Customize</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="autofill" data-keywords="autofill passwords payment methods addresses save fill credit card">
+        <h2 class="settings-h">Autofill and passwords</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Password Manager</div>
+              <div class="settings-line-desc">Manage passwords saved in Rattle Chrome’s encrypted vault.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="openPasswordsBtn" class="btn" type="button">Open Password Manager</button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Payment methods</div>
+              <div class="settings-line-desc">Save and fill payment methods you use on sites.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="paymentsToggle" class="toggle" type="button" role="switch" aria-label="Save and fill payment methods" aria-checked="true"></button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Addresses and more</div>
+              <div class="settings-line-desc">Save and fill addresses and contact information.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="addressesToggle" class="toggle" type="button" role="switch" aria-label="Save and fill addresses" aria-checked="true"></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="privacy" data-keywords="privacy security cookies site data cache clear browsing data history safe browsing safety check privacy guide do not track incognito">
+        <h2 class="settings-h">Privacy and security</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Safety Check</div>
+              <div class="settings-line-desc">Check your browser’s safety, privacy and security settings.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="safetyCheckBtn" class="btn" type="button">Check now</button>
+            </div>
+          </div>
+          <div class="settings-inline-note" id="safetyCheckNote" hidden></div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Privacy Guide</div>
+              <div class="settings-line-desc">Get a guided tour of Chrome’s privacy and security controls.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="privacyGuideBtn" class="btn" type="button">Get started</button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Safe Browsing</div>
+              <div class="settings-line-desc">Warn you before you visit dangerous sites. Rattle Chrome uses the local OpenPhish threat list.</div>
+            </div>
+            <div class="settings-line-control">
+              <select id="safeBrowsingSelect" class="settings-dropdown" aria-label="Safe Browsing protection level">
+                <option value="standard">Standard protection</option>
+                <option value="off">No protection</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Send a “Do Not Track” request</div>
+              <div class="settings-line-desc">Send a Do Not Track request with your browsing traffic.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="dntToggle" class="toggle" type="button" role="switch" aria-label="Send a Do Not Track request" aria-checked="false"></button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Clear browsing data</div>
+              <div class="settings-line-desc">Delete history, cookies, cached files and site data. Bookmarks and downloaded files you kept are not affected.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="clearDataBtn" class="btn" type="button">Clear browsing data</button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Incognito</div>
+              <div class="settings-line-desc">Browse privately in a separate window that doesn’t save history, cookies or site data after it closes. Press Ctrl+Shift+N.</div>
+            </div>
+            <div class="settings-line-control">
+              <span class="chip">Available from the menu</span>
+            </div>
+          </div>
+        </div>
+        <div id="privacyNote" class="settings-note" hidden></div>
+      </section>
+
+      <section class="settings-block" id="performance" data-keywords="performance memory saver energy saver ram tabs battery background">
+        <h2 class="settings-h">Performance</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Memory Saver</div>
+              <div class="settings-line-desc">Frees memory from inactive tabs. Inactive tabs reload when you return to them. Active, audible, error and Safe Browsing tabs are never discarded.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="memorySaverToggle" class="toggle" type="button" role="switch" aria-label="Memory Saver" aria-checked="true"></button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Energy Saver</div>
+              <div class="settings-line-desc">Limits background activity and uses a lower memory budget to save power.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="energySaverToggle" class="toggle" type="button" role="switch" aria-label="Energy Saver" aria-checked="false"></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="appearance" data-keywords="appearance theme dark mode light mode system bookmarks bar show home button homepage zoom page">
+        <h2 class="settings-h">Appearance</h2>
+        <div class="settings-card">
+          <div class="theme-grid" role="radiogroup" aria-label="Theme">
+            <button class="theme-card" type="button" role="radio" data-theme-value="system">
+              <span class="theme-preview system"><span class="theme-preview-bar"></span><span class="theme-preview-line"></span><span class="theme-preview-line short"></span></span>
+              <span class="theme-name"><span class="theme-radio"></span>System default</span>
+            </button>
+            <button class="theme-card" type="button" role="radio" data-theme-value="light">
+              <span class="theme-preview light"><span class="theme-preview-bar"></span><span class="theme-preview-line"></span><span class="theme-preview-line short"></span></span>
+              <span class="theme-name"><span class="theme-radio"></span>Light</span>
+            </button>
+            <button class="theme-card" type="button" role="radio" data-theme-value="dark">
+              <span class="theme-preview dark"><span class="theme-preview-bar"></span><span class="theme-preview-line"></span><span class="theme-preview-line short"></span></span>
+              <span class="theme-name"><span class="theme-radio"></span>Dark</span>
+            </button>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Show bookmarks bar</div>
+              <div class="settings-line-desc">Show the bookmarks bar on every page. Press Ctrl+Shift+B to toggle it at any time.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="bookmarksToggle" class="toggle" type="button" role="switch" aria-label="Show bookmarks bar" aria-checked="true"></button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Show home button</div>
+              <div class="settings-line-desc">Show the Home button on the toolbar. Press Alt+Home to open your homepage at any time.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="homeButtonToggle" class="toggle" type="button" role="switch" aria-label="Show home button" aria-checked="false"></button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Homepage</div>
+              <div class="settings-line-desc">The page the Home button opens. Leave empty to use the New Tab page.</div>
+            </div>
+            <div class="settings-line-control settings-inline-form">
+              <input id="homepageInput" class="settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="chrome://newtab/" aria-label="Homepage URL">
+              <button id="homepageSaveBtn" class="btn" type="button">Save</button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Page zoom</div>
+              <div class="settings-line-desc">Set the default zoom level for pages. Zoom changes you make with Ctrl + / − are remembered per site.</div>
+            </div>
+            <div class="settings-line-control">
+              <select id="pageZoomSelect" class="settings-dropdown" aria-label="Page zoom">
+                <option value="0.25">25%</option>
+                <option value="0.33">33%</option>
+                <option value="0.5">50%</option>
+                <option value="0.67">67%</option>
+                <option value="0.75">75%</option>
+                <option value="0.8">80%</option>
+                <option value="0.9">90%</option>
+                <option value="1">100%</option>
+                <option value="1.1">110%</option>
+                <option value="1.25">125%</option>
+                <option value="1.5">150%</option>
+                <option value="1.75">175%</option>
+                <option value="2">200%</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div id="homepageNote" class="settings-note" hidden></div>
+      </section>
+
+      <section class="settings-block" id="search-engine" data-keywords="search engine google bing duckduckgo yahoo ecosia brave address bar omnibox">
+        <h2 class="settings-h">Search engine</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Search engine used in the address bar</div>
+              <div class="settings-line-desc">Text that isn’t a URL is searched with this engine.</div>
+            </div>
+            <div class="settings-line-control">
+              <select id="searchEngineSelect" class="settings-dropdown" aria-label="Search engine used in the address bar">
+                <option value="google">Google</option>
+                <option value="bing">Bing</option>
+                <option value="duckduckgo">DuckDuckGo</option>
+                <option value="yahoo">Yahoo</option>
+                <option value="ecosia">Ecosia</option>
+                <option value="brave">Brave Search</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="default-browser" data-keywords="default browser make default windows">
+        <h2 class="settings-h">Default browser</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Rattle Chrome as your default browser</div>
+              <div class="settings-line-desc" id="defaultBrowserStatus">Checking whether Rattle Chrome is your default browser…</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="makeDefaultBtn" class="btn" type="button">Make default</button>
+            </div>
+          </div>
+        </div>
+        <div id="defaultBrowserNote" class="settings-note" hidden></div>
+      </section>
+
+      <section class="settings-block" id="on-startup" data-keywords="on startup open new tab page continue where you left off restore tabs session specific pages">
+        <h2 class="settings-h">On startup</h2>
+        <div class="settings-card" role="radiogroup" aria-label="On startup">
+          <button class="choice-row" type="button" role="radio" data-startup="continue">
+            <span class="choice-radio"></span>
+            <span><span class="choice-title">Continue where you left off</span><span class="choice-desc">Reopen the tabs that were open when you last closed Rattle Chrome.</span></span>
+          </button>
+          <button class="choice-row" type="button" role="radio" data-startup="newtab">
+            <span class="choice-radio"></span>
+            <span><span class="choice-title">Open the New Tab page</span></span>
+          </button>
+          <button class="choice-row" type="button" role="radio" data-startup="pages">
+            <span class="choice-radio"></span>
+            <span><span class="choice-title">Open a specific page or set of pages</span><span class="choice-desc">Open the pages you choose every time Rattle Chrome starts.</span></span>
+          </button>
+          <div class="startup-pages" id="startupPagesPanel" hidden>
+            <div class="startup-pages-list" id="startupPagesList"></div>
+            <div class="startup-page-add">
+              <input id="startupPageInput" class="settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="Enter a URL, e.g. https://www.google.com" aria-label="Add a startup page">
+              <button id="addStartupPageBtn" class="btn primary" type="button">Add a new page</button>
+            </div>
+            <div id="startupPagesNote" class="settings-note" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="languages" data-keywords="languages language translate translation spell check">
+        <h2 class="settings-h">Languages</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Preferred language</div>
+              <div class="settings-line-desc">Used as the preferred language for Rattle Chrome’s internal pages and translation controls.</div>
+            </div>
+            <div class="settings-line-control">
+              <select id="languageSelect" class="settings-dropdown" aria-label="Preferred language">
+                <option value="en">English</option>
+                <option value="es">Español</option>
+                <option value="fr">Français</option>
+                <option value="de">Deutsch</option>
+                <option value="it">Italiano</option>
+                <option value="pt">Português</option>
+                <option value="ru">Русский</option>
+                <option value="ja">日本語</option>
+                <option value="zh-CN">中文（简体）</option>
+                <option value="ko">한국어</option>
+                <option value="ar">العربية</option>
+                <option value="hi">हिन्दी</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Offer to translate pages that aren’t in a language you read</div>
+              <div class="settings-line-desc">Show the Translate button in the address bar when a page can be translated.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="translateToggle" class="toggle" type="button" role="switch" aria-label="Offer to translate pages" aria-checked="true"></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="downloads" data-keywords="downloads location folder save files directory ask where to save">
+        <h2 class="settings-h">Downloads</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Location</div>
+              <div class="settings-line-desc">Files you download are saved to this folder.</div>
+            </div>
+            <div class="settings-line-control">
+              <span id="downloadPath" class="path-box"></span>
+              <button id="changeDownloadBtn" class="btn" type="button">Change</button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Ask where to save each file before downloading</div>
+              <div class="settings-line-desc">Show a save dialog every time a download starts.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="askWhereToggle" class="toggle" type="button" role="switch" aria-label="Ask where to save each file" aria-checked="false"></button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Downloads page</div>
+              <div class="settings-line-desc">See everything you’ve downloaded and find files on disk.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="openDownloadsBtn" class="btn" type="button">Open downloads</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="system" data-keywords="system graphics acceleration hardware acceleration proxy network restart relaunch">
+        <h2 class="settings-h">System</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Use graphics acceleration when available</div>
+              <div class="settings-line-desc">Use hardware acceleration for page rendering. Takes effect after Rattle Chrome is relaunched.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="hardwareToggle" class="toggle" type="button" role="switch" aria-label="Use graphics acceleration when available" aria-checked="true"></button>
+            </div>
+          </div>
+          <div class="settings-inline-note settings-inline-note-action" id="hardwareNote" hidden>
+            <span id="hardwareNoteText">Restart Rattle Chrome to apply this change.</span>
+            <button id="relaunchBtn" class="btn primary" type="button">Relaunch</button>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Open your computer’s proxy settings</div>
+              <div class="settings-line-desc">Rattle Chrome uses the proxy settings configured in Windows.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="proxyBtn" class="btn" type="button">Open proxy settings</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="reset-settings" data-keywords="reset settings restore defaults">
+        <h2 class="settings-h">Reset settings</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Restore settings to their original defaults</div>
+              <div class="settings-line-desc">This resets appearance, startup, search, privacy and download-folder settings. Bookmarks, history and downloads are kept.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="resetBtn" class="btn" type="button">Reset settings</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="extensions" data-keywords="extensions chrome web store add remove manage">
+        <h2 class="settings-h">Extensions</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Manage extensions</div>
+              <div class="settings-line-desc">See which extensions are installed, turn them on or off, and load new ones.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="manageExtensionsBtn" class="btn" type="button">Open extensions</button>
+            </div>
+          </div>
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title">Chrome Web Store</div>
+              <div class="settings-line-desc">Discover and install extensions from the Chrome Web Store.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="webStoreBtn" class="btn" type="button">Open Chrome Web Store</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-block" id="about" data-keywords="about version chrome rattle chrome extensions chromium electron">
+        <h2 class="settings-h">About Rattle Chrome</h2>
+        <div class="settings-card">
+          <div class="settings-line">
+            <div class="settings-line-text">
+              <div class="settings-line-title" id="versionTitle">Rattle Chrome</div>
+              <div class="settings-line-desc" id="versionDesc">A Chrome-inspired browser shell with a Rattle-dialect omnibox core.</div>
+            </div>
+            <div class="settings-line-control">
+              <button id="aboutBtn" class="btn" type="button">Version details</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div id="noResults" class="settings-no-results" hidden>
+        <strong>No settings found</strong>
+        Try a different search term.
+      </div>
+    </main>
+  </div>
+
+  <div id="resetModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="resetTitle">
+      <h2 id="resetTitle">Reset settings?</h2>
+      <p>Appearance, startup, search, privacy and download-folder preferences return to their defaults. Bookmarks, history and downloads stay untouched.</p>
+      <div class="modal-actions">
+        <button id="resetCancel" class="btn" type="button">Cancel</button>
+        <button id="resetConfirm" class="btn primary" type="button">Reset settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="pages-common.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>New Tab</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="newtab.css">
+</head>
+<body class="ntp">
+  <div class="ntp-top">
+    <button id="linkGmail" class="ntp-link" type="button">Gmail</button>
+    <button id="linkImages" class="ntp-link" type="button">Images</button>
+    <button id="appsBtn" class="ntp-apps-btn" type="button" title="Google apps" aria-label="Google apps" aria-expanded="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+        <circle cx="5" cy="5" r="1.7"/><circle cx="12" cy="5" r="1.7"/><circle cx="19" cy="5" r="1.7"/>
+        <circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>
+        <circle cx="5" cy="19" r="1.7"/><circle cx="12" cy="19" r="1.7"/><circle cx="19" cy="19" r="1.7"/>
+      </svg>
+    </button>
+  </div>
+
+  <div id="appsPanel" class="apps-panel" hidden>
+    <button class="app-tile" type="button" data-url="https://accounts.google.com/">
+      <span class="app-circle app-account">A</span><span>Account</span>
+    </button>
+    <button class="app-tile" type="button" data-url="https://www.google.com/search">
+      <span class="app-circle app-search">G</span><span>Search</span>
+    </button>
+    <button class="app-tile" type="button" data-url="https://maps.google.com/">
+      <span class="app-circle app-maps">M</span><span>Maps</span>
+    </button>
+    <button class="app-tile" type="button" data-url="https://www.youtube.com/">
+      <span class="app-circle app-youtube">Y</span><span>YouTube</span>
+    </button>
+    <button class="app-tile" type="button" data-url="https://mail.google.com/">
+      <span class="app-circle app-gmail">M</span><span>Gmail</span>
+    </button>
+    <button class="app-tile" type="button" data-url="https://drive.google.com/">
+      <span class="app-circle app-drive">D</span><span>Drive</span>
+    </button>
+  </div>
+
+  <main class="ntp-main">
+    <img id="ntpLogo" class="ntp-logo" src="rattle://assets/googlelogo_color_272x92dp.png" alt="Google" draggable="false">
+    <form id="ntpSearchForm" class="ntp-search" role="search" autocomplete="off">
+      <svg class="ntp-search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/>
+      </svg>
+      <input id="ntpSearchInput" type="text" placeholder="Search Google or type a URL" spellcheck="false" autocomplete="off" aria-label="Search Google or type a URL">
+      <button id="ntpMic" class="ntp-tool" type="button" title="Search by voice" aria-label="Search by voice">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <rect x="9" y="3.5" width="6" height="11" rx="3" fill="#4285f4"/>
+          <path d="M6.2 11.2a5.8 5.8 0 0 0 11.6 0" fill="none" stroke="#34a853" stroke-width="2" stroke-linecap="round"/>
+          <path d="M12 17v3.4M8.8 20.4h6.4" fill="none" stroke="#fbbc05" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button id="ntpLens" class="ntp-tool" type="button" title="Search by image" aria-label="Search by image">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path d="M4.5 8.2V6.4a1.9 1.9 0 0 1 1.9-1.9h1.8M15.8 4.5h1.8a1.9 1.9 0 0 1 1.9 1.9v1.8M19.5 15.8v1.8a1.9 1.9 0 0 1-1.9 1.9h-1.8M8.2 19.5H6.4a1.9 1.9 0 0 1-1.9-1.9v-1.8" fill="none" stroke="#4285f4" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="3.4" fill="#34a853"/>
+          <circle cx="12" cy="12" r="1.5" fill="#4285f4"/>
+        </svg>
+      </button>
+    </form>
+    <div id="ntpShortcuts" class="ntp-shortcuts" aria-label="Shortcuts"></div>
+  </main>
+
+  <button id="customizeBtn" class="ntp-customize" type="button">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4 20h4L19.2 8.8a1.5 1.5 0 0 0 0-2.1l-1.9-1.9a1.5 1.5 0 0 0-2.1 0L4 16v4Z"/><path d="m13.8 6.2 4 4"/>
+    </svg>
+    <span>Customize Chrome</span>
+  </button>
+
+  <dialog id="shortcutDialog" class="ntp-dialog">
+    <form id="shortcutForm" method="dialog">
+      <h2>Add shortcut</h2>
+      <label class="ntp-field">Name<input id="shortcutName" type="text" maxlength="80" placeholder="e.g. Wikipedia" autocomplete="off"></label>
+      <label class="ntp-field">URL<input id="shortcutUrl" type="text" placeholder="e.g. https://wikipedia.org" autocomplete="off" required></label>
+      <div id="shortcutError" class="ntp-error" role="alert" hidden></div>
+      <div class="ntp-dialog-actions">
+        <button id="shortcutCancel" class="btn" type="button">Cancel</button>
+        <button class="btn primary" type="submit">Done</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="pages-common.js"></script>
+  <script src="newtab.js"></script>
+</body>
+</html>

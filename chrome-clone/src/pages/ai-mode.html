@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Mode</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="ai-mode.css">
+</head>
+<body class="ai-body">
+  <div class="ai-shell">
+    <header class="ai-header">
+      <div class="ai-brand">
+        <span class="ai-brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M10.2 3.6c.2-.7 1.2-.7 1.4 0l1.5 4.6a3 3 0 0 0 1.9 1.9l4.5 1.5c.7.2.7 1.2 0 1.4l-4.5 1.5a3 3 0 0 0-1.9 1.9l-1.5 4.5c-.2.7-1.2.7-1.4 0l-1.5-4.5a3 3 0 0 0-1.9-1.9l-4.5-1.5c-.7-.2-.7-1.2 0-1.4l4.5-1.5a3 3 0 0 0 1.9-1.9l1.5-4.5Z"/><path d="M18.6 15.6c.1-.35.6-.35.7 0l.55 1.65c.1.3.3.5.6.6l1.6.55c.35.1.35.6 0 .7l-1.6.55c-.3.1-.5.3-.6.6l-.55 1.6c-.1.35-.6.35-.7 0l-.55-1.6c-.1-.3-.3-.5-.6-.6l-1.6-.55c-.35-.1-.35-.6 0-.7l1.6-.55c.3-.1.5-.3.6-.6l.55-1.65Z"/></svg>
+        </span>
+        <span class="ai-brand-name">AI Mode</span>
+        <span class="ai-brand-badge">Bring your own key</span>
+      </div>
+      <button id="aiSettingsToggle" class="btn ai-settings-toggle" type="button" aria-expanded="false">Configure</button>
+    </header>
+
+    <section id="aiSetup" class="ai-setup" aria-label="AI Mode settings">
+      <h2>Connect an AI provider</h2>
+      <p class="ai-setup-note">AI Mode calls the provider you choose directly from this browser. No key is bundled. Your key is encrypted with your operating system’s credential protection when available and is never shown to web pages.</p>
+      <div class="ai-form-grid">
+        <label class="ai-field">
+          <span>Provider</span>
+          <select id="aiProvider">
+            <option value="gemini">Google Gemini API</option>
+            <option value="openai">OpenAI-compatible endpoint</option>
+          </select>
+        </label>
+        <label class="ai-field">
+          <span>Model</span>
+          <input id="aiModel" type="text" spellcheck="false" autocomplete="off" placeholder="gemini-2.5-flash">
+        </label>
+        <label class="ai-field ai-field-wide">
+          <span>Endpoint <em id="aiEndpointHint">(optional — leave blank for the provider default)</em></span>
+          <input id="aiEndpoint" type="url" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1/chat/completions">
+        </label>
+        <label class="ai-field ai-field-wide">
+          <span>API key</span>
+          <input id="aiApiKey" type="password" spellcheck="false" autocomplete="off" placeholder="Paste API key">
+        </label>
+      </div>
+      <div class="ai-setup-actions">
+        <button id="aiSave" class="btn primary" type="button">Save settings</button>
+        <button id="aiClearKey" class="btn" type="button" hidden>Remove saved key</button>
+        <span id="aiKeyStatus" class="ai-key-status" role="status"></span>
+      </div>
+      <p id="aiSetupError" class="ai-error" role="alert" hidden></p>
+    </section>
+
+    <main id="aiChat" class="ai-chat" aria-live="polite">
+      <div id="aiEmpty" class="ai-empty">
+        <div class="ai-empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="34" height="34" fill="currentColor"><path d="M10.2 3.6c.2-.7 1.2-.7 1.4 0l1.5 4.6a3 3 0 0 0 1.9 1.9l4.5 1.5c.7.2.7 1.2 0 1.4l-4.5 1.5a3 3 0 0 0-1.9 1.9l-1.5 4.5c-.2.7-1.2.7-1.4 0l-1.5-4.5a3 3 0 0 0-1.9-1.9l-4.5-1.5c-.7-.2-.7-1.2 0-1.4l4.5-1.5a3 3 0 0 0 1.9-1.9l1.5-4.5Z"/></svg>
+        </div>
+        <h1>Ask anything</h1>
+        <p>AI Mode answers with the provider and model you configured. Your conversation stays in this tab.</p>
+        <div class="ai-suggestions">
+          <button type="button" class="ai-suggestion" data-prompt="Explain how Chrome renderer processes work in simple terms.">Explain renderer processes</button>
+          <button type="button" class="ai-suggestion" data-prompt="Draft a polite email asking to reschedule a meeting.">Draft an email</button>
+          <button type="button" class="ai-suggestion" data-prompt="Give me a 20-minute beginner workout with no equipment.">Plan a quick workout</button>
+          <button type="button" class="ai-suggestion" data-prompt="Compare HTTP/2 and HTTP/3 in a short table.">Compare HTTP/2 and HTTP/3</button>
+        </div>
+      </div>
+      <div id="aiMessages" class="ai-messages"></div>
+    </main>
+
+    <form id="aiForm" class="ai-composer">
+      <textarea id="aiInput" rows="1" placeholder="Ask AI Mode" spellcheck="true" aria-label="Ask AI Mode"></textarea>
+      <button id="aiSend" class="btn primary ai-send" type="submit">Send</button>
+    </form>
+    <div id="aiStatus" class="ai-status" role="status" aria-live="polite"></div>
+    <div class="ai-footnote">Responses are generated by a third-party AI provider and may be inaccurate. AI Mode is not Google’s AI Mode service and cannot search the live web.</div>
+  </div>
+  <script src="pages-common.js"></script>
+  <script src="ai-mode.js"></script>
+</body>
+</html>

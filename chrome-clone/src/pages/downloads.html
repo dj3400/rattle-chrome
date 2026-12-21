@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data: https: http:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Downloads</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="downloads.css">
+</head>
+<body>
+  <main class="page narrow">
+    <header class="page-header">
+      <div>
+        <h1>Downloads</h1>
+        <p id="downloadsSummary" class="subtitle"></p>
+      </div>
+      <div class="toolbar-line dl-tools">
+        <button id="clearDownloadsBtn" class="link-btn" type="button">Clear all</button>
+      </div>
+    </header>
+
+    <div class="toolbar-line">
+      <label class="search-field">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
+        <input id="downloadsSearch" type="search" placeholder="Search downloads" spellcheck="false" autocomplete="off" aria-label="Search downloads">
+      </label>
+    </div>
+
+    <div id="downloadsList"></div>
+  </main>
+
+  <script src="pages-common.js"></script>
+  <script src="downloads.js"></script>
+</body>
+</html>

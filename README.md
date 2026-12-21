@@ -1,0 +1,605 @@
+# Rattle Chrome
+
+A Chrome 159–inspired desktop browser for Windows: an Electron shell that recreates the
+Google Chrome 159 desktop UI closely (measured from the Chrome installed on this machine)
+and implements the everyday browsing features, paired with a small omnibox resolver written
+in the Rust dialect accepted by [anthropics/rattle](https://github.com/anthropics/rattle).
+
+| Path | What it is |
+|---|---|
+| [`chrome-clone/`](chrome-clone/) | The browser itself — Castlabs Electron for Content Security 45.5.0+wvcus (Electron 45 fork with Widevine support), plain JavaScript. |
+| [`rattle-core/`](rattle-core/) | The omnibox resolver — canonical Rust source, generated Rattle-dialect sources, a CLI binary the app calls. |
+| [`docs/`](docs/) | Reverse-engineering notes, architecture, screenshots. |
+
+## Scope and honesty statement
+
+Read this before anything else in this repository.
+
+- **This is not a rewrite of Google Chrome.** It is a new browser shell that looks and
+  behaves like Chrome 159 for core browsing, and it reuses Chromium for everything a browser
+  engine does (Blink, V8, networking, media, the download manager). Nothing in Blink, V8 or
+  Chromium's content layer was rewritten.
+- **It is not literally identical to Chrome.** Key dimensions and colors were measured from
+  the installed Chrome 159.0.8154.108 and reproduced; other details are close approximations
+  or deliberately simplified. The full comparison is in
+  [`docs/chrome-ui-reverse-engineering.md`](docs/chrome-ui-reverse-engineering.md).
+- **The Rattle core was not compiled with the real Rattle compiler.** The source in
+  [`rattle-core/src/core.rs`](rattle-core/src/core.rs) is written in the Rust dialect that
+  Rattle accepts (`#![dialect(Rust)]`), and the generated mirror in
+  [`rattle-core/rattle/src/`](rattle-core/rattle/src/) is what a Rattle crate would contain.
+  Building Rattle needs x86-64 Linux with AVX2, `gcc`, Bazelisk and a multi-hour AnTT
+  bootstrap; this Windows machine has no working WSL, Docker or Bazel. The `.rs` sources
+  were therefore compiled with `rustc`/`cargo` as a stand-in, and the shipped
+  `rattle-browser-core.exe` is an ordinary Rust executable. See
+  [`rattle-core/README.md`](rattle-core/README.md) for exactly what is and is not verified.
+- **The Electron shell is JavaScript, not Rattle.** Rattle's role here is the pure
+  address-bar decision function (`rattle-core`); the window, tabs, menus, pages, IPC and
+  everything else are Electron/JavaScript. A JS twin of the resolver
+  ([`chrome-clone/src/shared/url.js`](chrome-clone/src/shared/url.js)) is the fallback and
+  the parity oracle.
+- **What this update adds** (each is implemented and covered by tests, with the caveats
+  right below):
+  - **Chrome-compatible identity and Google sign-in** — network `User-Agent`,
+    `sec-ch-ua*` Client Hints, `navigator.userAgentData` and `window.chrome` now present
+    Chrome 159's identity instead of Electron's (injected in the tab preload before page
+    scripts run). Google sign-in no longer stops at "This browser or app may not be secure":
+    Settings → Sign in opens the real Google account page, the signed-in account is detected
+    through Google's ListAccounts endpoint and shown in the profile avatar and Settings, and
+    Sign out clears Google cookies.
+  - **Bookmark and extension sync** — sync is direct with the installed Google Chrome profile;
+    there is no OneDrive, Dropbox or shared-folder sync and no Google proprietary sync backend.
+    A live mirror (`AccountBookmarks` / `Bookmarks` and `Secure Preferences`; built-in
+    component extensions are skipped) checks the local Chrome profile every 2 seconds: Chrome
+    bookmark adds/edits/folder moves/deletions and extension installs, toggles, updates and
+    removals are applied here automatically, while bookmark changes made in Rattle Chrome are
+    written back to Chrome with a valid Chromium bookmark checksum as soon as no Chrome window
+    is open (pending briefly if Chrome is open). Sync runs automatically at startup and is
+    controlled in Settings → You and Google with a toggle and **Sync now** button.
+  - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
+    Bookmarks and New Tab shortcuts; the offline letter circle is now only the fallback.
+  - **In-browser permission chip** — camera/microphone, notifications, location, etc. show a
+    Chrome-style chip inside the browser chrome instead of a native dialog.
+  - **Tab compression** — tabs shrink smoothly from 240 px down to 46 px before the strip
+    scrolls, matching Chrome's behaviour.
+  - **Per-site zoom** — zoom is remembered per origin in the profile and restored on
+    navigation; Incognito keeps it in memory.
+  - **Translate** — a translate button/bubble on web pages translates visible text and can
+    restore the original, using Google's public Translate web endpoint.
+  - **Password Manager** (`chrome://password-manager/`) — add/edit/delete/search credentials;
+    the vault is encrypted with the OS credential store (Windows DPAPI via Electron
+    `safeStorage`) and never stored in `profile.json`.
+  - **Chrome Web Store installs** — `chrome://extensions/` accepts a store link or 32-character
+    ID, downloads the CRX, unpacks it into the profile and loads it with Electron's extension
+    runtime; installed store extensions are restored on startup. Signature verification and
+    full Chrome extension API compatibility are not provided (see
+    [`docs/extensions-store.md`](docs/extensions-store.md)).
+  - **AI Mode** (`chrome://ai-mode/`) — a bring-your-own-key chat page for Google Gemini or
+    any OpenAI-compatible endpoint. The API key is encrypted at rest when OS encryption is
+    available. This is not Google's AI Mode service and has no live web search.
+  - **Safe Browsing and download protection** — a local URL blocklist refreshed from the
+    public OpenPhish feed shows a Chrome-style warning before loading; executable downloads
+    are quarantined and require an explicit Keep/Discard decision.
+  - **Update service** — `chrome://version/` can check a JSON update feed (set
+    `settings.updateFeed` or `RATTLE_UPDATE_FEED`), compare versions and download a
+    SHA-256-verified installer. No update server is hosted by this project.
+  - **Google Lens** — the page context menu on an image offers "Search image with Google
+    Lens", which opens `lens.google.com/uploadbyurl` with the image URL.
+  - **Performance and memory pass** — restored sessions create only the active tab's
+    renderer up front (other restored tabs mount lazily when first activated); a Chrome-style
+    Memory Saver discards idle background tabs after 2 minutes, or sooner when total private
+    memory exceeds a 560 MB soft budget (skipping the active, audible, error and safety-warning
+    tabs), and keeps up to 40 back/forward history entries per sleeping tab; state updates are
+    coalesced (16 ms) and bookmark/favicon collections are only re-sent when they change;
+    session/profile writes are skipped when nothing changed; Chrome profile watching skips
+    unchanged profiles; favicon import reads metadata first and only decodes the icons actually
+    used; Chrome favicons are size-capped while streaming; popup snapshots use JPEG; caches and
+    permission decisions are bounded; and per-keystroke omnibox suggestions use the parity-tested
+    JS resolver instead of spawning the core executable. In local measurements on this machine
+    with the real 8-tab saved session and 9 extensions loaded, the packaged build restored the
+    session with only the active tab renderer live at ~971 MB working set / 436 MB private,
+    compared with ~1.52 GB working set / 548 MB private for the old eager 8-tab build;
+    Memory Saver keeps background tab memory bounded afterwards. Numbers depend on installed
+    extensions and the pages open.
+  - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
+    Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
+    at startup so Chromium's component updater installs/updates Google's Widevine CDM. This
+    fixes the protected-content error (Netflix `M7701-1003`): in a packaged real-profile run
+    on `netflix.com`, `navigator.requestMediaKeySystemAccess('com.widevine.alpha', …)`
+    reported `AVAILABLE` and `createMediaKeys()` succeeded. The first launch needs network
+    access to download the CDM (stored under `<userData>/WidevineCdm`); startup waits up to
+    15 seconds and continues if installation fails, and `RATTLE_DISABLE_WIDEVINE=1` skips
+    it. The ECS runtime zip is vendored at
+    `chrome-clone/vendor/ecs/electron-v45.5.0+wvcus-win32-x64.zip`
+    (SHA-256 `395da63f026e8327dee5dde28f493290ffd8ef6fa7b428dc46fbcd5ab9913dc5`),
+    `scripts/use-ecs-runtime.mjs` installs it into `node_modules/electron/dist` for
+    dev/tests (also as `postinstall`), and `npm.cmd run package` packages with it.
+  - **Netflix playback / production VMP (honest limit):** the prebuilt ECS runtime is
+    VMP-signed only for **development** (Castlabs README: suitable for Widevine UAT or
+    servers that accept development clients). Netflix's production licence server rejects a
+    development-signed host: sign-in and the title page work, but starting playback returns a
+    device/session error (`M7111-1957-…`) and Netflix's own player error handler redirects to
+    `/SignOut?lnkctr=mL` → `/logout`, so the account appears to be signed out immediately
+    after sign-in. That redirect is Netflix server/JS behaviour, not lost cookies. Production
+    Netflix playback requires a **production VMP (EVS) signature** on the packaged folder:
+    sign up for Castlabs' free EVS service (one-time e-mail confirmation), install
+    `castlabs-evs` with Python, then run `npm.cmd run package` followed by `npm.cmd run sign`
+    (`scripts/evs-sign.mjs` runs `python -m castlabs_evs.vmp sign-pkg` on
+    `dist/Rattle Chrome-win32-x64`). The EVS signature is written into the packaged runtime,
+    so re-sign after every repackage. This project cannot create an EVS account for you
+    because signup requires your e-mail confirmation code.
+- **Still not implemented:** Google's proprietary cross-device sync service (bookmarks and
+  extensions sync directly with the installed Google Chrome profile instead; there is no
+  OneDrive/shared-folder sync; sign-in itself opens the real Google account page and detects
+  the account, but there is no Google OAuth sync server), Google Cast device discovery,
+  importing other Chrome profile data (history/passwords) or migrating a full Chrome profile,
+  and Chrome's real `chrome://` WebUI pages. The internal pages here are original pages that
+  imitate Chrome's layout; they are not Chrome's own pages.
+- Rattle Chrome is not affiliated with or endorsed by Google. Chrome is a trademark of
+  Google LLC.
+
+## Screenshots
+
+All captures below were taken from the running Electron app by
+`chrome-clone/test/capture-screenshots.mjs` (1280×860 content-area captures compositing the
+shell and the active tab over CDP) and are stored in
+[`docs/screenshots/`](docs/screenshots/).
+
+| | |
+|---|---|
+| ![New Tab, dark theme](docs/screenshots/01-newtab-dark.png) **New Tab — dark** | ![History, dark theme](docs/screenshots/02-history-dark.png) **chrome://history — dark** |
+| ![Bookmarks, dark theme](docs/screenshots/03-bookmarks-dark.png) **chrome://bookmarks — cached favicons with letter fallback** | ![Downloads, dark theme](docs/screenshots/04-downloads-dark.png) **chrome://downloads — dark** |
+| ![Settings, dark theme](docs/screenshots/05-settings-dark.png) **chrome://settings — dark** | ![Settings, light theme](docs/screenshots/06-settings-light.png) **chrome://settings — light** |
+| ![New Tab, light theme](docs/screenshots/07-newtab-light.png) **New Tab — light** | ![Main menu, light theme](docs/screenshots/08-menu-light.png) **Main menu above a page snapshot — light** |
+| ![Omnibox suggestions, light theme](docs/screenshots/09-omnibox-suggestions-light.png) **Omnibox suggestions above a page snapshot** | ![Find in page, light theme](docs/screenshots/10-find-in-page-light.png) **Find in page overlay** |
+| ![Main menu, dark theme](docs/screenshots/11-menu-dark.png) **Main menu above a page snapshot — dark** | ![Error page, dark theme](docs/screenshots/12-error-page-dark.png) **Failed-navigation error page** |
+| ![Version page with three tabs](docs/screenshots/13-version-dark.png) **chrome://version with multi-tab strip** | ![Password Manager, dark theme](docs/screenshots/14-password-manager-dark.png) **chrome://password-manager — encrypted vault** |
+| ![AI Mode, dark theme](docs/screenshots/15-ai-mode-dark.png) **chrome://ai-mode — bring-your-own-key setup** | ![Safe Browsing warning, dark theme](docs/screenshots/16-safe-browsing-dark.png) **Safe Browsing warning page** |
+| ![Translate bubble, dark theme](docs/screenshots/17-translate-bubble-dark.png) **Translate bubble on a web page** | ![Permission chip, dark theme](docs/screenshots/18-permission-chip-dark.png) **In-browser permission chip** |
+
+Reference captures of the real Chrome 159 that the UI was measured against are in
+`.reference/` (for example `.reference/chrome-light-pw.png`, `.reference/chrome-newtab-pw.png`,
+`.reference/chrome-top-2x.png`). They are comparison material only and are not loaded by the
+app. The end-to-end smoke test also writes screenshots of the running app to
+`chrome-clone/test-output/` every time it is run.
+
+## Features
+
+**Window and tab strip**
+
+- Custom 40 px tab strip under Windows' native caption buttons (Electron
+  `titleBarOverlay`), in Chrome's light (`#d3e3fd`) and dark (`#000000`) tab-strip colors with the Chrome 159 `#353535` dark toolbar.
+- Tabs: create, close, activate, drag to reorder, pin/unpin, mute/unmute, audible indicator,
+  cached real favicons (letter circle fallback), loading spinner, durable per-site zoom, tab
+  compression down to 46 px before horizontal scrolling, duplicate, close other tabs, close
+  tabs to the right, reopen closed tab, tab context menu, and a tab-search popover.
+- Multiple windows, including Incognito windows with their own dark chrome and in-memory
+  session.
+- **Memory Saver**: restored tabs stay lightweight until activated, and idle background tabs are
+  discarded after 2 minutes or when private memory passes the 560 MB soft budget (active,
+  audible, error and safe-browsing tabs are never discarded). Reactivating a sleeping tab
+  reloads it and restores up to 40 back/forward history entries. Tune it with
+  `RATTLE_TAB_DISCARD_MS`, `RATTLE_MEMORY_SWEEP_MS` and `RATTLE_TAB_MEMORY_LIMIT_MB`, or inspect
+  the effect in `chrome://version/` and Task Manager; discarded tabs stay in the tab strip.
+- Light / dark / follow-system theme; Incognito uses Chrome's darker Incognito palette.
+
+**Toolbar and omnibox**
+
+- Back / Forward / Reload-Stop, with Chrome's enabled/disabled states.
+- Omnibox that resolves text to a URL, a Google search, or an internal page — decided by the
+  Rattle-dialect core binary, with the JS twin as fallback.
+- Omnibox dropdown: URL-like input row, Google search suggestions (Google Suggest, when
+  online), matching history and bookmarks; keyboard navigation with arrows/Tab/Enter/Escape.
+- Site-information chip (simplified), bookmark star, per-site zoom chip with reset, and a
+  translate bubble for web pages.
+- "Ask Gemini" titlebar pill (opens the AI Mode page), extensions and media toolbar buttons, and a Chrome-style profile avatar. Sign in opens
+  the real Google account page; the signed-in name/email appears in the pill and Settings,
+  and Sign out clears Google cookies. Settings → You and Google has the sync controls:
+  direct bookmark/extension sync with the installed Google Chrome profile (toggle, profile
+  path and **Sync now**, no OneDrive/shared folder); see [Limitations](#limitations).
+- Chrome-style in-browser prompts for site permissions and dangerous downloads, painted above
+  a snapshot of the page while the native tab view is hidden.
+- Bookmark bar (34 px) with bookmark chips, chip context menu, "All bookmarks" button, and
+  `Ctrl+Shift+B` toggle.
+- Chrome-style three-dot main menu with submenus, a zoom row, a downloads bubble, and
+  toasts.
+
+**Internal pages** (shown as `chrome://…` in the address bar, served from the app's own
+`rattle://` scheme)
+
+| Address | Page |
+|---|---|
+| `chrome://newtab/` | Google-style New Tab page: logo, search box, shortcuts, Add shortcut dialog, Gmail/Images links, Google apps grid, Customize Chrome button. |
+| `chrome://history/` | History grouped by day, search, delete one, clear all. |
+| `chrome://bookmarks/` | Bookmark manager: add, edit, delete, search. |
+| `chrome://downloads/` | Downloads with progress, pause/resume/cancel, open, show in folder, remove, clear. |
+| `chrome://settings/` | Theme, bookmarks bar, search engine (Google only), startup behaviour, clear browsing data, download folder, reset settings, about. |
+| `chrome://extensions/` | Load an unpacked extension, install from a Chrome Web Store link/ID (CRX download + unpack), enable/disable, remove. |
+| `chrome://password-manager/` | Encrypted password vault: add/edit/delete/search, reveal/copy, OS-encryption status. |
+| `chrome://ai-mode/` | Bring-your-own-key AI chat (Gemini or OpenAI-compatible endpoint), encrypted key storage, suggestions, chat bubbles. |
+| `chrome://safe-browsing/` | Safe Browsing warning page with "Back to safety" and "Continue to site (unsafe)". |
+| `chrome://version/` | App/Chromium/Electron/Node/V8 versions, user agent, profile path, core status, update check/download, copy version info. |
+| Unknown `chrome://host` | "This page isn't available" page. |
+
+**Browsing behaviour**
+
+- Real Chromium rendering, navigation and history per tab (`WebContentsView` tabs).
+- Real Chromium downloads through Electron's `will-download`, with records kept in the profile
+  and actions wired to the bubble and `chrome://downloads/`. Executable file types are
+  quarantined and require a Keep/Discard decision; Discard deletes the temp file.
+- Page translation through a translate bubble, with restore-original support.
+- Safe Browsing warning for URLs on the local OpenPhish-derived blocklist, with an explicit
+  continue bypass; `will-navigate` and server redirects are checked too.
+- Find in page (`Ctrl+F`): overlay with match count, next/previous, `Enter`/`Shift+Enter`/`F3`,
+  `Escape` to close.
+- Bookmarks, history, session restore ("Continue where you left off" or open New Tab at
+  startup), closed-tab stack (last 25), and a JSON profile that survives restarts.
+- Print, Save page as, View source, View page source in the context menu, detached DevTools,
+  full screen, zoom (25 %–500 %, persisted per site), page context menu, copy link, "Search
+  Google for …", and "Search image with Google Lens" on images.
+- Single-instance behaviour: launching again with a URL opens it in a tab of the running
+  window. Command-line switches: URLs, `--incognito`, `--no-session-restore`.
+
+## Quick start (Windows, PowerShell)
+
+Requirements: Windows 10/11 x64, Node.js 26 (verified with v26.15.0), npm. Building the core
+additionally needs a Rust toolchain (`cargo`/`rustc`; verified with 1.100.0).
+
+```powershell
+cd chrome-clone
+
+# 1. Install dependencies (use npm.cmd: npm.ps1 may be blocked by execution policy)
+npm.cmd install
+
+# 2. If node_modules\electron\dist\electron.exe is missing after install, run Electron's
+#    own installer. The ambient ELECTRON_RUN_AS_NODE=1 variable on this machine interfered
+#    with the normal download step:
+node node_modules\electron\install.js
+
+# 3. If ELECTRON_RUN_AS_NODE is set in your shell, clear it for this session.
+#    With ELECTRON_RUN_AS_NODE=1, electron.exe runs as plain Node (it printed the Node
+#    version instead of the Electron version when checked), and the app will not start.
+Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+
+# 4. Start the browser
+npm.cmd start
+```
+
+`npm.cmd start` launches the app with Electron's user-data directory. To keep a run fully
+separate from your saved profile you can pass switches through Electron, for example
+`node_modules\electron\dist\electron.exe . --user-data-dir=C:\temp\rattle-profile --no-session-restore`
+from `chrome-clone`.
+
+### Scripts
+
+Run these from `chrome-clone/`.
+
+| Command | What it does |
+|---|---|
+| `npm.cmd start` | Starts Rattle Chrome (`electron .`). |
+| `npm.cmd test` | Node test runner across the unit, parity, CRX store, password vault, translate, safety, update-service, AI-service, Chrome-import and Chrome-sync suites: **100 tests** (all passing), including resolver/URL/store tests, Google account response parsing, JS ↔ core parity, CRX header/ZIP parsing and installs, vault encryption/CRUD, translate parsing, Safe Browsing/download classification, version comparison/download hash verification, AI request/response handling, Google Chrome bookmark/extension import, and live two-way Chrome bookmark/extension mirroring (edits, moves, deletions, pending writes, checksum, toggles/removals). Parity tests skip themselves if `rattle-core/bin/rattle-browser-core.exe` is missing. |
+| `npm.cmd smoke` | End-to-end test. Launches the real Electron app with a throw-away profile (`test/.smoke-profile`) and isolated Chrome-data directory, plus a local HTTP test site (including local mock endpoints for Translate, AI, updates and permissions), drives the shell and tabs over the Chrome DevTools Protocol, asserts on the results (**45 checks**, including all new capabilities), and saves screenshots to `test-output/`. See [`docs/chrome-ui-reverse-engineering.md`](docs/chrome-ui-reverse-engineering.md#7-testing-strategy). |
+| `npm.cmd run sync-rattle` | Regenerates `rattle-core/rattle/src/lib.rt` and `main.rt` from the canonical `rattle-core/src/core.rs` and `main.rs` (regions between the `// <rattle-sync:begin>` / `// <rattle-sync:end>` markers). `node scripts/sync-rattle.mjs --check` fails if the generated files are stale. |
+| `npm.cmd run package` | Packages a Windows x64 build into `chrome-clone/dist/Rattle Chrome-win32-x64/` with `@electron/packager` (a dev dependency installed by `npm.cmd install`): asar archive, `assets/icon.ico`, the Castlabs ECS runtime from `vendor/ecs` (`--electron-version=45.5.0+wvcus --electron-zip-dir=./vendor/ecs`), and the core binary copied to `resources/rattle-browser-core.exe` (`--extra-resource=../rattle-core/bin/rattle-browser-core.exe`); `test/`, `test-output/`, `dist/`, `vendor/` and `scripts/` are excluded from the app. `npm.cmd install` runs `scripts/use-ecs-runtime.mjs` (also `postinstall`) to install the same vendored ECS runtime into `node_modules/electron/dist` for `npm.cmd start`/`npm.cmd smoke`. The automated tests run against the development entry point; the packaged `Rattle Chrome.exe` was also launched manually with the real profile, confirmed its bundled core binary, and verified Widevine EME on `netflix.com`. |
+| `npm.cmd run sign` | Runs the Castlabs EVS client (`scripts/evs-sign.mjs`) on `dist/Rattle Chrome-win32-x64/` to add the production VMP signature Netflix playback requires. Requires the free `castlabs-evs` Python package and a signed-up EVS account (`python -m castlabs_evs.account signup`; e-mail confirmation required). Re-run after every `npm.cmd run package`. |
+
+## Rattle core status
+
+| | |
+|---|---|
+| What it does | `resolve_input(&str) -> Resolution`: trims omnibox text and classifies it as `url`, `search` or `internal`, producing the target URL, the display URL and the search query. |
+| Where it lives | Canonical source: [`rattle-core/src/core.rs`](rattle-core/src/core.rs) and [`rattle-core/src/main.rs`](rattle-core/src/main.rs). Generated Rattle-dialect mirror: [`rattle-core/rattle/src/lib.rt`](rattle-core/rattle/src/lib.rt), [`rattle-core/rattle/src/main.rt`](rattle-core/rattle/src/main.rt). |
+| How it was built | `cargo build --release` with **rustc as a stand-in** for the Rattle compiler. It has **not** been compiled or proof-checked by the real anthropics/rattle toolchain. |
+| How the app uses it | The Electron main process runs `rattle-browser-core.exe resolve "<text>"` for each address-bar resolution (1.5 s timeout) and falls back to the JS twin in [`chrome-clone/src/shared/url.js`](chrome-clone/src/shared/url.js) if the binary is missing, fails, or returns something other than five fields. |
+| How it is verified | 8 Rust unit tests (`cargo test`), the CLI `self-test`, and the parity test that compares the binary with the JS twin on 46 shared inputs, exercises the `batch` protocol, and runs the production TSV parser (`src/shared/core-protocol.js`). At runtime the main process also compares every core resolution with the JS twin and warns on a mismatch. |
+| Real Rattle path | Building the real compiler and a Rattle crate from these sources is documented, step by step and with caveats, in [`rattle-core/README.md`](rattle-core/README.md#building-with-the-real-rattle-toolchain). Nothing in that path has been executed here. |
+
+Rebuilding the core binary from source (from `rattle-core/`):
+
+```powershell
+cargo test
+cargo build --release
+Copy-Item target\release\rattle-browser-core.exe bin\rattle-browser-core.exe -Force
+.\bin\rattle-browser-core.exe self-test   # prints: ok
+```
+
+After editing `core.rs` or `main.rs`, refresh the Rattle-dialect mirror from
+`chrome-clone/` with `npm.cmd run sync-rattle`.
+
+## Architecture overview
+
+- **Main process** ([`chrome-clone/src/main/main.js`](chrome-clone/src/main/main.js)) — one
+  `BrowserWindowController` per window. Owns tabs, navigation, downloads, find, shortcuts,
+  menus, themes, IPC and persistence. Calls the core binary and serves the `rattle://`
+  scheme.
+- **Shell renderer** ([`chrome-clone/src/renderer/index.html`](chrome-clone/src/renderer/index.html),
+  `app.js`, `styles.css`) — the browser chrome only (tab strip, toolbar, omnibox, bookmarks
+  bar, menus, bubbles). Sandboxed, context-isolated; talks to main through the narrow
+  `window.browserAPI` bridge exposed by `shell-preload.js`.
+- **Tabs** — each tab is a `WebContentsView` with `tab-preload.js`, in the persistent
+  partition `persist:rattle-chrome` (or an in-memory `incognito:<window>` partition). The
+  main process positions the active tab's view directly below the chrome (40 + 46 + optional
+  34 px).
+- **Internal pages vs user-facing URLs** — the app's own pages are served from a privileged
+  custom scheme, `rattle://<page>/`, from `chrome-clone/src/pages/`, and rendered inside
+  ordinary tab views. The shell and the omnibox show them as `chrome://<page>/`; conversion
+  happens in `toDisplayUrl` / `toTargetUrl` / `normalizeForLoad`. Exact state/URL
+  assumptions in Chromium itself never see `chrome://`.
+- **Preloads** ([`chrome-clone/src/preload/`](chrome-clone/src/preload/)) —
+  `shell-preload.js` (`window.browserAPI`), `tab-preload.js` (`window.chromeClone`, exposed
+  only on `rattle:` pages), `find-preload.js` (`window.findbar`).
+- **Find overlay** — a separate small `WebContentsView` loading `src/renderer/find.html`,
+  placed over the page below the toolbar; main drives `webContents.findInPage` and forwards
+  `found-in-page` results back to it.
+- **Popups above native tabs** — a native `WebContentsView` always paints above the shell's
+  HTML, so while any shell popup is open (main menu, omnibox dropdown, downloads bubble, tab
+  search, tab context menu) the renderer calls `browserAPI.setOverlay(true)`. Main captures the
+  active page with `capturePage()`, removes the tab view (and find overlay view) from the
+  window, and returns a PNG data URL that the shell displays under the popup. Closing the popup
+  re-attaches the views and re-runs layout.
+- **Store** ([`chrome-clone/src/main/store.js`](chrome-clone/src/main/store.js)) — a JSON
+  file at `<userData>/profile.json` holding settings, bookmarks, history, downloads,
+  extension records, shortcuts, the favicon cache, per-site zoom levels, AI provider config,
+  the signed-in Google account summary (name/email/avatar URL — no tokens or passwords),
+  bookmark/extension sync metadata and tombstones, and the last session. Debounced atomic
+  writes (temp file + rename); a corrupt file falls back to defaults. Separate files:
+  `<userData>/passwords.enc` (OS-encrypted vault), `<userData>/ai-key.enc` (OS-encrypted AI
+  key, when available), `<userData>/threat-list.json` (Safe Browsing feed cache), and
+  `<userData>/extensions/<id>/` (store-installed and synced extensions).
+- **Feature modules** under `chrome-clone/src/main/`: `crx.js` (Chrome Web Store CRX
+  download/parse/extract/install), `password-vault.js` (encrypted vault), `translate.js`
+  (page translation), `safety.js` (blocklist + dangerous download classification),
+  `ai-service.js` (Gemini / OpenAI-compatible chat), `update-service.js` (update feed check
+  and verified download), `google-account.js` (Google ListAccounts response parsing and
+  account sanitising), `extension-files.js` (safe extension-folder copying with size/file
+  limits), `chrome-import.js` (reading bookmarks/extensions from an installed Google Chrome
+  profile), `chrome-sync.js` (live two-way mirror with Chrome: bookmark
+  edits/moves/deletions, pending write-back with valid Chromium bookmark checksum, extension
+  install/toggle/update/removal mirroring). The old shared-folder/OneDrive sync module was
+  removed.
+
+The full data flows (omnibox, tab navigation, state broadcast, internal pages, downloads,
+find, persistence) are described in [`docs/architecture.md`](docs/architecture.md).
+
+## Limitations
+
+### Honest remaining limits
+
+- **Bookmarks and extensions sync directly with your installed Google Chrome profile — there is no OneDrive/shared-folder sync and no Google proprietary sync backend** — sign-in opens the real Google page, detects the account and supports sign-out. Sync reads and mirrors the local Chrome profile every 2 seconds: Chrome bookmark adds/edits/moves/deletions and extension installs/toggles/updates/removals propagate into Rattle Chrome (for example removing an extension in Chrome removes it here too), and Rattle bookmark edits/deletions are written back to Chrome's `AccountBookmarks`/`Bookmarks` with a valid Chromium checksum once no Chrome window is open. Extensions installed only in Rattle Chrome stay in Rattle and are not injected into Chrome's protected extension preferences. Other devices receive Chrome data only through Chrome's own sync; extension files are copied up to 512 MB / 25000 files per extension; profile data other than bookmarks and extensions (history, passwords, settings, open tabs) is not synced.
+- **Cast device discovery/streaming is still not implemented.**
+- **AI Mode is not Google’s AI Mode** — it is bring-your-own-key Gemini/OpenAI-compatible chat with no bundled key or live Google search grounding.
+- **Chrome Web Store installs are limited by Electron’s extension runtime and CRX signatures are not verified.** Live store download was not exercised in automated tests; offline CRX tests and the invalid-ID UI path are covered.
+- **Safe Browsing is a local OpenPhish blocklist**, not Google’s Safe Browsing API, and download protection classifies by executable extension rather than scanning contents.
+- **Update service has no hosted server**; it checks a configured feed and downloads the installer for manual running.
+- **Translate and favicon fetching depend on network access**, and Translate handles visible text nodes rather than shadow DOM/iframes.
+- **`profile.json` remains plaintext**; only the password vault and AI key are encrypted. Whole-profile encryption is not implemented.
+- The Rattle core still uses `rustc` as a stand-in and Chromium is provided through Electron, as documented.
+
+The same list is shown in the app on `chrome://version/` under **Honest remaining limits**.
+
+**Rattle**
+
+- Rattle-dialect sources were not compiled by Rattle; `rustc` built the binary. The `.rt`
+  mirror may need adaptation for Rattle's preview standard library (details in
+  [`rattle-core/README.md`](rattle-core/README.md)).
+- Only omnibox resolution is written in Rattle-dialect code. Everything else is
+  JavaScript/Electron.
+
+**Chrome features that are absent or only approximated**
+
+- **Google account sign-in works; Google's own sync service does not.** Sign in opens the
+  real Google account page from Settings (after fixing the Electron identity leak that made
+  Google reject the browser), detects the signed-in account via Google's ListAccounts cookie
+  endpoint, shows name/email/avatar in the profile avatar, menu and Settings, and signs out by
+  clearing Google cookies. Bookmarks and extensions sync directly with the installed Google
+  Chrome profile (`chrome-sync.js`, polled every 2 seconds); there is no OneDrive/shared-folder
+  sync and no Google proprietary sync protocol. Chrome-side edits/deletions/toggles propagate
+  to Rattle Chrome, Rattle bookmark edits/deletions are written back to Chrome when no Chrome
+  window is open, and extension installs made only in Rattle Chrome are not injected into
+  Chrome. Full profile migration and profile switching are not implemented.
+- **AI Mode is bring-your-own-key, not Google's AI Mode.** It calls the Gemini API or an
+  OpenAI-compatible endpoint configured by the user; it has no live Google search grounding
+  and no bundled key.
+- **Chrome Web Store installs work through Electron's extension runtime, not Chrome's full
+  extension system.** The CRX header is parsed only to locate the ZIP payload — its signature
+  is not verified. Installed extensions are limited to the APIs Electron supports, and some
+  store extensions will not run. See [`docs/extensions-store.md`](docs/extensions-store.md).
+- **Translate** uses the public Google Translate web endpoint (`translate.googleapis.com`);
+  it translates visible text nodes (up to 80 per pass), not shadow DOM/iframes/canvas, and
+  depends on network access. Tests use a local mock endpoint.
+- **Password Manager** encrypts the vault with Electron `safeStorage` (Windows DPAPI) when
+  available; if OS encryption is unavailable it warns and falls back to base64-wrapped JSON.
+  There is no password generation, breach check, autofill or import.
+- **Safe Browsing** uses a local blocklist refreshed from the public OpenPhish feed — not
+  Google's Safe Browsing API and not a full reputation service. Download protection only
+  prompts on executable file extensions; it does not scan file contents. If the blocklist
+  cannot refresh, the last cached list is used.
+- **Update service** has no hosted update server. It checks a JSON feed configured with
+  `settings.updateFeed` or `RATTLE_UPDATE_FEED`, verifies SHA-256 when provided, and downloads
+  the file; installing the update still requires running the downloaded installer.
+- **Google Lens** opens `lens.google.com/uploadbyurl` in a tab for an image URL from the page
+  context menu; there is no in-browser Lens crop/selection UI.
+- **Cast device discovery is not implemented.** No Cast SDK device list or streaming.
+- Autofill/payment methods, Reading list, QR-code sharing, "Create shortcut" and "Tabs from
+  other devices" remain absent; several are disabled menu entries.
+- "Clear browsing data" clears history, cache and site data for the normal profile partition
+  at once; there is no time-range or per-category dialog.
+
+**Fidelity gaps**
+
+- Internal pages (`chrome://history`, `settings`, `downloads`, …) are original imitations of
+  Chrome's layout, not Chrome's WebUI; their content and some interactions differ.
+- Tabs now compress progressively down to 46 px before the strip scrolls, like Chrome, but
+  the exact easing/animation timing is simplified.
+- The tab-search popover, downloads bubble, site-information popover, context menus, main
+  menu, translate bubble and permission chip contain a subset of Chrome's entries/states and
+  are not pixel-matched in every state.
+- Error pages (`rattle://error/`) are simplified and show Chromium's error code and
+  description rather than Chrome's full per-error illustrations and advice.
+- Print uses the system print dialog through Electron (`webContents.print`), not Chrome's
+  in-window print preview. "Save page as…" saves via `webContents.downloadURL` rather than
+  Chrome's save-page format chooser.
+- Zoom is persisted per origin (http/https and `file://`) in `profile.json`; Incognito keeps it
+  in memory only. Chrome's zoom UI and per-origin defaults are otherwise similar.
+- DevTools open detached; Chrome docks them inside the window by default.
+- Window caption buttons come from Windows through Electron's title-bar overlay
+  (Windows-only); window corner rounding and shadow are the system's.
+- The user agent, Client Hints and `navigator.userAgentData` present
+  `Google Chrome/<runtime Chromium version>` (currently `156.0.8078.109`) with no Electron
+  token; all high-entropy hints and preload-time JS values are kept consistent with that
+  version. The UI itself is still measured against Chrome 159.0.8154.108.
+- `file:` and `view-source:` URLs are passed to Chromium; they are not exercised by the
+  automated tests.
+
+## Privacy and safety notes
+
+- **Your real Chrome profile is read only for the bookmark/extension mirror.** Rattle Chrome
+  has its own Electron user-data directory and its own Chromium partition
+  (`persist:rattle-chrome`). For live sync it reads the installed Google Chrome profile's
+  `AccountBookmarks`/`Bookmarks` and `Secure Preferences` plus extension folders; it writes
+  only Chrome's bookmark file (with a backup kept in
+  `<userData>/chrome-sync-backups/`) when Rattle bookmark changes are written back and no
+  Chrome window is open. It never reads Chrome passwords/history/cookies, and it does not
+  modify `%LOCALAPPDATA%\Google\Chrome` during automated tests (`RATTLE_CHROME_DATA_DIR` points
+  at throw-away fixtures). The `.reference/chrome-profile` and
+  `.reference/chrome-light-profile` folders are throw-away profiles created for the reference
+  screenshots.
+- **What is stored locally:** `<userData>/profile.json` in plain JSON — settings, bookmarks,
+  history (up to 5,000 entries), downloads list with file paths, extension records, New Tab
+  shortcuts, the favicon cache (`data:` image URLs keyed by host), per-site zoom levels, AI
+  provider/endpoint/model (no key), and the last session (tabs, active index, up to 25 closed
+  tabs). Cookies, cache and site storage live in Chromium's partition inside the same
+  user-data directory. `profile.json` itself is not encrypted. Passwords live separately in
+  `<userData>/passwords.enc` and the AI API key in `<userData>/ai-key.enc`, both encrypted with
+  Electron `safeStorage` when OS encryption is available (Windows DPAPI here); the vault falls
+  back with a visible warning if encryption is unavailable. The Safe Browsing feed cache is
+  `<userData>/threat-list.json`.
+- **Incognito** windows use an in-memory partition and do not write history, session or
+  download records to the profile. Files downloaded in an Incognito window are still written
+  to disk (to the download folder) and remain there.
+- **Network requests made by the app itself (not by the pages you visit):**
+  - Google Suggest (`https://suggestqueries.google.com/complete/search`) while typing in the
+    omnibox, when the input resolves to a search and the network answers within 1.4 s.
+  - **Favicons** are fetched directly from the site (`<origin>/favicon.ico` or the page's
+    `<link rel="icon">`) and cached as `data:` URLs in `profile.json`; History, bookmarks and
+    New Tab shortcuts fall back to deterministic offline letter circles when no icon is
+    cached. No third-party favicon service is contacted.
+  - **Translate** sends the page's visible text nodes to
+    `https://translate.googleapis.com/translate_a/single` (overridable with
+    `RATTLE_TRANSLATE_ENDPOINT`) only when the user clicks Translate.
+  - **Safe Browsing** refreshes the local blocklist from `https://openphish.com/feed.txt`
+    when the cache is older than 12 hours (disable with `RATTLE_DISABLE_THREAT_FEED=1`). The
+    URLs you visit are checked locally and are not sent to a reputation service.
+  - **AI Mode** sends chat messages only to the provider/endpoint the user configured
+    (Google Gemini by default, or an OpenAI-compatible endpoint).
+  - **Update check** contacts the configured `settings.updateFeed` / `RATTLE_UPDATE_FEED`
+    only when the user clicks "Check for updates".
+  - **Chrome Web Store installs** contact `clients2.google.com/service/update2/crx` only when
+    the user submits a store link/ID on `chrome://extensions/`.
+  - New Tab's Gmail, Images and Google-apps links simply navigate to Google sites.
+- **Downloads** are saved to the configured folder (default: the OS Downloads folder) with
+  automatic name de-duplication. Executable file types (`.exe`, `.msi`, `.bat`, `.ps1`,
+  `.vbs`, `.jar`, `.apk`, etc.) are written to `<userData>/quarantine/` first and require a
+  Keep/Discard decision in the browser chrome; Discard deletes the file, Keep moves it to the
+  final Downloads path. Non-executable files save directly. "Clear browsing data" does not
+  delete files that were downloaded.
+- **Permissions:** only `fullscreen` and `clipboard-sanitized-write` are granted silently.
+  Camera/microphone, notifications, pointer lock, idle detection, speaker selection,
+  geolocation, MIDI, clipboard read, display capture and similar requests show an in-browser
+  Chrome-style permission chip (origin + action, Block/Allow) painted above a snapshot of the
+  page; the answer is remembered for that origin, permission and session only. Requests for
+  other permissions are denied. There is still no persistent per-site permission manager; the
+  site-information popover only links to Settings.
+- **Extension installs:** CRX signatures are not verified; the header is parsed to find the
+  ZIP payload. Only install extensions you trust, from sources you trust.
+- **Navigation limits:** remote web content can open `http(s):` tabs, but `rattle:` and
+  `file:` URLs can only be opened by pages that are themselves local (`rattle:`/`file:`).
+  Renderer-initiated navigations (`will-navigate`) to other schemes are blocked.
+- **Process isolation:** the shell window and every tab run with `contextIsolation: true`,
+  `sandbox: true`, `nodeIntegration: false`; the shell preload exposes only six IPC
+  functions (`ready`, `command`, `suggest`, `setOverlay`, `onState`, `onCommand`), and the tab
+  preload exposes its bridge only to `rattle:` pages. Internal pages ship
+  Content-Security-Policy meta tags. The `rattle://` handler resolves files by base name
+  inside `src/pages` and `assets` only.
+- **Not a hardened browser:** treat this as a prototype. Safe Browsing is a local OpenPhish
+  blocklist (not Google's service), dangerous downloads are classified by file extension
+  rather than scanned, there is no certificate pinning beyond Chromium's defaults, CRX
+  signatures are not checked, and `profile.json` is unencrypted (passwords and the AI key are
+  encrypted separately). Do not use it for sensitive browsing.
+
+## Project layout
+
+```
+.
+├── README.md                      this file
+├── docs/
+│   ├── architecture.md            data flows and IPC
+│   ├── chrome-ui-reverse-engineering.md   how Chrome 159 was measured and how close the clone is
+│   ├── qa-audit.md                independent static QA/security audit and remediation status
+│   ├── extensions-store.md        Chrome Web Store CRX install design, limits and tests
+│   └── screenshots/               18 captures from the running app (01-newtab-dark.png … 18-permission-chip-dark.png)
+├── chrome-clone/                  the Electron browser
+│   ├── package.json               scripts and devDependencies (electron wrapper + vendored ECS 45.5.0+wvcus runtime, @electron/packager)
+│   ├── vendor/ecs/                vendored Castlabs ECS win32-x64 zip (Widevine-capable runtime; excluded from asar)
+│   ├── scripts/use-ecs-runtime.mjs installs the vendored ECS runtime into node_modules/electron/dist
+│   ├── assets/                    Google logo (light/dark) and Web Store icon used by the New Tab page
+│   ├── scripts/sync-rattle.mjs    regenerates the Rattle-dialect mirror from the Rust sources
+│   ├── src/
+│   │   ├── main/main.js           main process: windows, tabs, IPC, protocol, downloads, find, shortcuts
+│   │   ├── main/store.js          JSON profile store
+│   │   ├── main/crx.js            Chrome Web Store CRX download/parse/extract/install
+│   │   ├── main/password-vault.js OS-encrypted password vault
+│   │   ├── main/translate.js      page translation client/parser
+│   │   ├── main/safety.js         Safe Browsing blocklist + dangerous download checks
+│   │   ├── main/ai-service.js     Gemini / OpenAI-compatible AI Mode client
+│   │   ├── main/update-service.js update feed check + verified download
+│   │   ├── main/google-account.js Google ListAccounts response parser + account sanitizer
+│   │   ├── main/extension-files.js safe extension-folder copy helpers (512 MB / 25000 files)
+│   │   ├── main/chrome-import.js  reads bookmarks + user extensions from installed Google Chrome
+│   │   ├── main/chrome-sync.js    live two-way Chrome bookmark/extension mirror + checksum write-back
+│   │   ├── shared/url.js          JS twin of the core resolver + chrome:// URL helpers
+│   │   ├── shared/core-protocol.js  TSV parser/decoder for the Rattle-dialect core
+│   │   ├── shared/protocol.js     IPC channel names
+│   │   ├── preload/               shell-preload.js, tab-preload.js, find-preload.js
+│   │   ├── renderer/              shell UI: index.html, app.js, styles.css, find.html/js/css
+│   │   └── pages/                 internal pages: newtab, history, bookmarks, downloads, settings,
+│   │                              extensions, passwords, ai-mode, safe-browsing, version, error,
+│   │                              unknown (+ shared pages.css / pages-common.js)
+│   ├── test/
+│   │   ├── unit.test.js           resolver, core protocol, URL helpers and Store unit tests
+│   │   ├── rattle-parity.test.js  JS ↔ core binary parity and batch protocol
+│   │   ├── crx.test.js            CRX parsing/extraction/install tests (25)
+│   │   ├── password-vault.test.js encrypted vault tests (24)
+│   │   ├── translate.test.js      translate URL/response/restore tests
+│   │   ├── safety.test.js         blocklist + dangerous filename tests
+│   │   ├── update-service.test.js update feed + SHA-256 download tests
+│   │   ├── ai-service.test.js     Gemini/OpenAI request + response tests
+│   │   ├── chrome-import.test.js  Chrome bookmark/extension import parsing and copy/load tests
+│   │   ├── chrome-sync.test.js    live Chrome mirror, pending write-back and extension toggle/removal tests
+│   │   ├── smoke.mjs              end-to-end CDP test of the real app (45 checks)
+│   │   ├── capture-screenshots.mjs / capture-window.ps1   regenerates docs/screenshots/
+│   │   └── cdp-client.mjs         minimal Chrome DevTools Protocol client
+│   ├── test-output/               screenshots and logs written by the smoke test (generated)
+│   └── dist/                      packaged Windows build from `npm.cmd run package` (generated)
+├── rattle-core/                   the Rattle-dialect omnibox core (see its README)
+│   ├── README.md                  core details, CLI protocol, Cargo build, real-Rattle path
+│   ├── Cargo.toml, Cargo.lock     cargo package "rattle-browser-core"
+│   ├── src/core.rs, src/main.rs   canonical Rust source and CLI
+│   ├── rattle/src/lib.rt, main.rt generated Rattle-dialect mirror (not compiled by Rattle)
+│   └── bin/rattle-browser-core.exe  built binary used by the app (rustc stand-in build)
+├── .reference/                    reference Chrome 159 captures and throw-away Chrome profiles (not used at runtime)
+└── .gitignore                     ignores node_modules, dist, test-output, test profiles and Cargo target
+```
+
+## Documentation
+
+- [`docs/chrome-ui-reverse-engineering.md`](docs/chrome-ui-reverse-engineering.md) — methodology,
+  measured Chrome 159 values vs. the clone, UI feature matrix, keyboard shortcuts, security
+  model, testing strategy, gaps.
+- [`docs/architecture.md`](docs/architecture.md) — process/view model, IPC channels, and data
+  flows for omnibox resolution, tabs, internal pages, downloads, find and persistence.
+- [`docs/qa-audit.md`](docs/qa-audit.md) — independent static QA and security audit, plus the
+  remediation status of each finding and the new-feature hardening notes.
+- [`docs/extensions-store.md`](docs/extensions-store.md) — Chrome Web Store CRX install flow,
+  supported limits and test coverage.
+- [`rattle-core/README.md`](rattle-core/README.md) — the core resolver, its CLI protocol, how
+  the app calls it, the Cargo stand-in build, and what a real Rattle build would require.

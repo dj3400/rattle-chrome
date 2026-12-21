@@ -1,0 +1,564 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const SHIM_FILES = {
+  'rattle-sw-shim.js': `/* Rattle extension compatibility shim */
+(function () {
+  const chromeApi = (typeof chrome !== 'undefined') ? chrome : (globalThis.chrome = {});
+  const makeEvent = () => {
+    const listeners = new Set();
+    const api = {
+      addListener (fn) { if (typeof fn === 'function') listeners.add(fn); },
+      removeListener (fn) { listeners.delete(fn); },
+      hasListener (fn) { return listeners.has(fn); },
+      _emit (...args) { for (const fn of [...listeners]) { try { fn(...args); } catch (error) { console.error('[rattle-compat]', error); } } },
+      _listeners: listeners,
+    };
+    return api;
+  };
+
+  // webNavigation (missing in Electron for extensions)
+  if (!chromeApi.webNavigation) {
+    chromeApi.webNavigation = {
+      onCommitted: makeEvent(),
+      onCompleted: makeEvent(),
+      onDOMContentLoaded: makeEvent(),
+      onBeforeNavigate: makeEvent(),
+      onHistoryStateUpdated: makeEvent(),
+      onErrorOccurred: makeEvent(),
+      onReferenceFragmentUpdated: makeEvent(),
+      onCreatedNavigationTarget: makeEvent(),
+      getFrame () { return Promise.resolve(null); },
+      getAllFrames () { return Promise.resolve([]); },
+    };
+  } else if (!chromeApi.webNavigation.onCreatedNavigationTarget) {
+    chromeApi.webNavigation.onCreatedNavigationTarget = makeEvent();
+  }
+
+  // contextMenus (missing in Electron for extensions)
+  if (!chromeApi.contextMenus) {
+    const menus = new Map();
+    const onClicked = makeEvent();
+    chromeApi.contextMenus = {
+      create (options, callback) { menus.set(options && (options.id || String(menus.size + 1)), options); if (typeof callback === 'function') setTimeout(callback, 0); return options && options.id; },
+      update (id, options, callback) { menus.set(id, { ...(menus.get(id) || {}), ...(options || {}) }); if (typeof callback === 'function') setTimeout(callback, 0); },
+      remove (id, callback) { menus.delete(id); if (typeof callback === 'function') setTimeout(callback, 0); },
+      removeAll (callback) { menus.clear(); if (typeof callback === 'function') setTimeout(callback, 0); },
+      onClicked,
+    };
+  }
+
+  // tabs stubs missing in Electron
+  if (chromeApi.tabs) {
+    if (typeof chromeApi.tabs.create !== 'function') {
+      chromeApi.tabs.create = function (properties, callback) {
+        const tab = { id: -1, index: 0, windowId: 1, active: true, pinned: false, url: properties && properties.url, title: properties && properties.url, status: 'loading' };
+        if (typeof callback === 'function') setTimeout(() => callback(tab), 0);
+        return Promise.resolve(tab);
+      };
+    }
+    if (typeof chromeApi.tabs.remove !== 'function') {
+      chromeApi.tabs.remove = function (tabIds, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    }
+    if (typeof chromeApi.tabs.duplicate !== 'function') {
+      chromeApi.tabs.duplicate = function (tabId, callback) { if (typeof callback === 'function') setTimeout(() => callback({ id: tabId }), 0); };
+    }
+    if (typeof chromeApi.tabs.executeScript !== 'function') {
+      chromeApi.tabs.executeScript = function (tabId, details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    }
+    if (typeof chromeApi.tabs.insertCSS !== 'function') {
+      chromeApi.tabs.insertCSS = function (tabId, details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    }
+    if (typeof chromeApi.tabs.captureVisibleTab !== 'function') {
+      chromeApi.tabs.captureVisibleTab = function (windowId, options, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    }
+  }
+
+  // windows stubs
+  if (!chromeApi.windows) {
+    chromeApi.windows = {
+      create (createData, callback) { const win = { id: 1, tabs: [{ id: -1, url: createData && createData.url }], focused: true }; if (typeof callback === 'function') setTimeout(() => callback(win), 0); return Promise.resolve(win); },
+      get (windowId, query, callback) { const win = { id: windowId || 1, focused: true }; if (typeof callback === 'function') setTimeout(() => callback(win), 0); return Promise.resolve(win); },
+      getAll (query, callback) { const wins = [{ id: 1, focused: true }]; if (typeof callback === 'function') setTimeout(() => callback(wins), 0); return Promise.resolve(wins); },
+      getLastFocused (query, callback) { const win = { id: 1, focused: true }; if (typeof callback === 'function') setTimeout(() => callback(win), 0); return Promise.resolve(win); },
+      update (windowId, updateInfo, callback) { if (typeof callback === 'function') setTimeout(callback, 0); },
+      remove (windowId, callback) { if (typeof callback === 'function') setTimeout(callback, 0); },
+      onCreated: makeEvent(),
+      onFocusChanged: makeEvent(),
+      onRemoved: makeEvent(),
+    };
+  }
+
+  if (!chromeApi.cookies) {
+    chromeApi.cookies = {
+      get (details, callback) { if (typeof callback === 'function') setTimeout(() => callback(null), 0); return Promise.resolve(null); },
+      getAll (details, callback) { if (typeof callback === 'function') setTimeout(() => callback([]), 0); return Promise.resolve([]); },
+      set (details, callback) { if (typeof callback === 'function') setTimeout(() => callback(details || null), 0); return Promise.resolve(details || null); },
+      remove (details, callback) { if (typeof callback === 'function') setTimeout(() => callback(details || null), 0); return Promise.resolve(details || null); },
+      onChanged: makeEvent(),
+    };
+  }
+
+  if (!chromeApi.notifications) {
+    chromeApi.notifications = {
+      create (idOrOptions, options, callback) {
+        const id = typeof idOrOptions === 'string' ? idOrOptions : String(Date.now());
+        if (typeof callback === 'function') setTimeout(() => callback(id), 0);
+        return id;
+      },
+      update (id, options, callback) { if (typeof callback === 'function') setTimeout(() => callback(true), 0); },
+      clear (id, callback) { if (typeof callback === 'function') setTimeout(() => callback(true), 0); },
+      getAll (callback) { if (typeof callback === 'function') setTimeout(() => callback({}), 0); return Promise.resolve({}); },
+      onClicked: makeEvent(),
+      onClosed: makeEvent(),
+      onButtonClicked: makeEvent(),
+    };
+  }
+
+  if (!chromeApi.sidePanel) {
+    chromeApi.sidePanel = {
+      open (options, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      setOptions (options, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      setPanelBehavior (behavior, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      getOptions (options, callback) { if (typeof callback === 'function') setTimeout(() => callback({}), 0); return Promise.resolve({}); },
+    };
+  }
+
+  // permissions: Electron rejects optional permissions it does not know (for
+  // example "privacy"), which breaks extensions like AdGuard. Wrap the calls so
+  // unknown permissions resolve to a safe fallback instead of throwing.
+  if (chromeApi.permissions) {
+    const fallbackFor = (method, perms) => {
+      const list = (perms && Array.isArray(perms.permissions)) ? perms.permissions : [];
+      if (method === 'contains') return list.length === 0;
+      if (method === 'getAll') return { permissions: [], origins: [] };
+      return false;
+    };
+    for (const method of ['contains', 'request', 'remove']) {
+      const original = chromeApi.permissions[method];
+      if (typeof original !== 'function') continue;
+      chromeApi.permissions[method] = function (perms, callback) {
+        const fallback = fallbackFor(method, perms);
+        const finish = (value) => {
+          if (typeof callback === 'function') { setTimeout(() => callback(value), 0); return undefined; }
+          return Promise.resolve(value);
+        };
+        try {
+          const result = original.call(chromeApi.permissions, perms);
+          if (result && typeof result.then === 'function') {
+            const safe = result.catch(() => fallback);
+            return typeof callback === 'function' ? safe.then((value) => callback(value)) : safe;
+          }
+          return finish(result === undefined ? fallback : result);
+        } catch (error) {
+          return finish(fallback);
+        }
+      };
+    }
+    const originalGetAll = chromeApi.permissions.getAll;
+    if (typeof originalGetAll === 'function') {
+      chromeApi.permissions.getAll = function (callback) {
+        const fallback = { permissions: [], origins: [] };
+        const finish = (value) => {
+          if (typeof callback === 'function') { setTimeout(() => callback(value), 0); return undefined; }
+          return Promise.resolve(value);
+        };
+        try {
+          const result = originalGetAll.call(chromeApi.permissions);
+          if (result && typeof result.then === 'function') {
+            const safe = result.catch(() => fallback);
+            return typeof callback === 'function' ? safe.then((value) => callback(value)) : safe;
+          }
+          return finish(result === undefined ? fallback : result);
+        } catch (error) {
+          return finish(fallback);
+        }
+      };
+    }
+  }
+
+  // action: keep object (if present) but neutralize unsupported Electron calls.
+  // Always replace onClicked with our own event so Rattle can dispatch clicks.
+  if (chromeApi.action) {
+    for (const name of ['setIcon', 'setTitle', 'setBadgeText', 'setBadgeBackgroundColor', 'setBadgeTextColor', 'enable', 'disable', 'setPopup']) {
+      if (typeof chromeApi.action[name] !== 'function') {
+        chromeApi.action[name] = function (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); };
+      }
+    }
+    chromeApi.action.onClicked = makeEvent();
+  } else {
+    chromeApi.action = {
+      setIcon (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      setTitle (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      setBadgeText (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      setBadgeBackgroundColor (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      setPopup (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      onClicked: makeEvent(),
+    };
+  }
+
+  // Relay navigation events from content scripts to the service worker.
+  if (chromeApi.runtime && chromeApi.runtime.onMessage) {
+    chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      try {
+        if (!message || message.__rattleCompat !== 'nav') return undefined;
+        const nav = (chromeApi.webNavigation && chromeApi.webNavigation.onCommitted) ? chromeApi.webNavigation.onCommitted : null;
+        if (nav && nav._emit) {
+          const details = {
+            tabId: sender && sender.tab ? sender.tab.id : 0,
+            frameId: (sender && typeof sender.frameId === 'number') ? sender.frameId : 0,
+            url: message.url || (sender && sender.url) || '',
+            transitionType: 'auto_subframe',
+            transitionQualifiers: [],
+            timeStamp: Date.now(),
+            documentId: '',
+            parentFrameId: -1,
+          };
+          nav._emit(details);
+          setTimeout(() => {
+            if (chromeApi.webNavigation.onDOMContentLoaded && chromeApi.webNavigation.onDOMContentLoaded._emit) {
+              chromeApi.webNavigation.onDOMContentLoaded._emit({ ...details });
+            }
+          }, 0);
+          setTimeout(() => {
+            if (chromeApi.webNavigation.onCompleted && chromeApi.webNavigation.onCompleted._emit) {
+              chromeApi.webNavigation.onCompleted._emit({ ...details });
+            }
+          }, 50);
+        }
+        if (message.kind === 'history' && chromeApi.webNavigation && chromeApi.webNavigation.onHistoryStateUpdated && chromeApi.webNavigation.onHistoryStateUpdated._emit) {
+          chromeApi.webNavigation.onHistoryStateUpdated._emit({
+            tabId: sender && sender.tab ? sender.tab.id : 0,
+            frameId: (sender && typeof sender.frameId === 'number') ? sender.frameId : 0,
+            url: message.url || (sender && sender.url) || '',
+            transitionType: 'link',
+            transitionQualifiers: [],
+            timeStamp: Date.now(),
+            documentId: '',
+            parentFrameId: -1,
+          });
+        }
+      } catch (error) {
+        console.error('[rattle-compat]', error);
+      }
+      return undefined;
+    });
+  }
+
+  // Electron exposes a partial global browser alias in some extension contexts.
+  // Prefer removing it so webextension-polyfill wraps chrome normally; when it
+  // cannot be removed, copy our missing APIs onto it.
+  // Simulate runtime.onInstalled once so extensions initialize their default
+  // storage values (Electron does not fire onInstalled for loadExtension).
+  if (chromeApi.runtime) {
+    try {
+      const installedEvent = makeEvent();
+      chromeApi.runtime.onInstalled = installedEvent;
+      setTimeout(() => {
+        try {
+          chromeApi.storage.local.get(['__rattle_oninstalled__'], (result) => {
+            if (result && result.__rattle_oninstalled__) return;
+            try { chromeApi.storage.local.set({ __rattle_oninstalled__: true }); } catch {}
+            try { installedEvent._emit({ reason: 'install', previousVersion: undefined }); } catch (error) { console.error('[rattle-compat]', error); }
+            // Make the Dark Mode extension usable out of the box: its fresh-install
+            // defaults leave every theme and the master switch off, so nothing happens
+            // until a theme is picked in its options page. Choose its built-in native
+            // dark theme once; the user can still toggle it off normally afterward.
+            try {
+              const manifest = chromeApi.runtime.getManifest();
+              if (manifest && manifest.name === 'Dark Mode') {
+                setTimeout(() => {
+                  try {
+                    chromeApi.storage.local.get(['__rattle_dark_default__', 'state', 'dark_41'], (current) => {
+                      if (current && current.__rattle_dark_default__) return;
+                      const patch = { __rattle_dark_default__: true };
+                      if (!current || current.state !== 'dark') {
+                        patch.state = 'dark';
+                        patch.dark_41 = true;
+                      }
+                      chromeApi.storage.local.set(patch);
+                    });
+                  } catch {}
+                }, 500);
+              }
+            } catch {}
+          });
+        } catch {}
+      }, 120);
+    } catch {}
+  }
+
+  try {
+    const browserApi = globalThis.browser;
+    if (browserApi && browserApi !== chromeApi) {
+      let removed = false;
+      try {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, 'browser');
+        if (!desc || desc.configurable) {
+          delete globalThis.browser;
+          removed = typeof globalThis.browser === 'undefined';
+        }
+      } catch {}
+      if (!removed) {
+        const merged = {};
+        const keys = new Set([...Object.keys(browserApi), ...Object.keys(chromeApi)]);
+        for (const key of keys) {
+          const value = browserApi[key] !== undefined ? browserApi[key] : chromeApi[key];
+          if (value !== undefined) merged[key] = value;
+        }
+        for (const key of ['webNavigation', 'contextMenus', 'windows', 'cookies', 'notifications', 'sidePanel', 'permissions', 'action']) {
+          if (chromeApi[key] !== undefined) merged[key] = chromeApi[key];
+        }
+        const mergedTabs = Object.assign({}, browserApi.tabs || {}, chromeApi.tabs || {});
+        merged.tabs = mergedTabs;
+        try {
+          Object.defineProperty(globalThis, 'browser', { value: merged, configurable: true, writable: true });
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // Action click relay support.
+  if (chromeApi.action && chromeApi.action.onClicked && chromeApi.action.onClicked._emit) {
+    chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      try {
+        if (!message || message.__rattleCompat !== 'action-click') return undefined;
+        const tab = sender && sender.tab ? sender.tab : { id: sender && sender.tab ? sender.tab.id : 0, url: message.url || '' };
+        chromeApi.action.onClicked._emit(tab);
+      } catch (error) {
+        console.error('[rattle-compat]', error);
+      }
+      return undefined;
+    });
+  }
+})();`,
+  'rattle-compat-page.html': `<!doctype html><html><head><meta charset="utf-8"><title>Rattle Extension Bridge</title></head><body></body></html>\n`,
+  'rattle-content-shim.js': `/* Rattle extension content-script compatibility shim */
+(function () {
+  const chromeApi = (typeof chrome !== 'undefined') ? chrome : (globalThis.chrome = {});
+  const makeEvent = () => {
+    const listeners = new Set();
+    return {
+      addListener (fn) { if (typeof fn === 'function') listeners.add(fn); },
+      removeListener (fn) { listeners.delete(fn); },
+      hasListener (fn) { return listeners.has(fn); },
+      _emit (...args) { for (const fn of [...listeners]) { try { fn(...args); } catch (e) { console.error('[rattle-compat]', e); } } },
+      _listeners: listeners,
+    };
+  };
+
+  if (!chromeApi.webNavigation) {
+    chromeApi.webNavigation = {
+      onCommitted: makeEvent(),
+      onCompleted: makeEvent(),
+      onDOMContentLoaded: makeEvent(),
+      onBeforeNavigate: makeEvent(),
+      onHistoryStateUpdated: makeEvent(),
+      onErrorOccurred: makeEvent(),
+      onReferenceFragmentUpdated: makeEvent(),
+      getFrame () { return Promise.resolve(null); },
+      getAllFrames () { return Promise.resolve([]); },
+    };
+  }
+
+  const report = (kind) => {
+    try {
+      if (chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
+        chromeApi.runtime.sendMessage({ __rattleCompat: 'nav', kind, url: location.href }, () => { void chromeApi.runtime.lastError; });
+      }
+    } catch (e) {}
+  };
+
+  const details = { url: location.href };
+  const emitLocal = (kind) => {
+    try {
+      const ev = kind === 'history' ? chromeApi.webNavigation.onHistoryStateUpdated : chromeApi.webNavigation.onCommitted;
+      if (ev && ev._emit) ev._emit({ tabId: 0, frameId: 0, url: location.href, transitionType: 'auto_subframe', transitionQualifiers: [], timeStamp: Date.now(), documentId: '', parentFrameId: -1 });
+    } catch (e) {}
+  };
+
+  report('committed');
+  emitLocal('committed');
+  const onReady = () => {
+    report('completed');
+    emitLocal('completed');
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
+  } else {
+    setTimeout(onReady, 0);
+  }
+  window.addEventListener('load', () => {
+    report('completed');
+    emitLocal('completed');
+  }, { once: true });
+  window.addEventListener('popstate', () => {
+    report('history');
+    emitLocal('history');
+  });
+  const origPushState = history.pushState;
+  const origReplaceState = history.replaceState;
+  history.pushState = function (...args) {
+    const result = origPushState.apply(this, args);
+    report('history');
+    emitLocal('history');
+    return result;
+  };
+  history.replaceState = function (...args) {
+    const result = origReplaceState.apply(this, args);
+    report('history');
+    emitLocal('history');
+    return result;
+  };
+
+  // Action click relay from page (optional)
+  window.addEventListener('message', (event) => {
+    try {
+      if (!event || event.source !== window || !event.data || event.data.__rattleCompat !== 'action-click') return;
+      if (chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
+        chromeApi.runtime.sendMessage({ __rattleCompat: 'action-click', url: location.href }, () => { void chromeApi.runtime.lastError; });
+      }
+    } catch (e) {}
+  });
+})();
+`,
+};
+
+function writeShimFiles (dir) {
+  for (const [name, source] of Object.entries(SHIM_FILES)) {
+    try { fs.writeFileSync(path.join(dir, name), source, 'utf8'); } catch {}
+  }
+}
+
+function readManifest (dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')); } catch { return null; }
+}
+
+function writeManifest (dir, manifest) {
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+}
+
+function saveMetadata (dir, metadata) {
+  try { fs.writeFileSync(path.join(dir, '.rattle-compat.json'), JSON.stringify(metadata, null, 2) + '\n', 'utf8'); } catch {}
+}
+
+function readMetadata (dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, '.rattle-compat.json'), 'utf8')); } catch { return {}; }
+}
+
+function originalPathFromWrapper (wrapperSource) {
+  const moduleMatch = wrapperSource.match(/import ['"]\.\/([^'"]+)['"];\s*$/m);
+  if (moduleMatch) return moduleMatch[1];
+  const classicMatch = wrapperSource.match(/importScripts\(['"]([^'"]+)['"]\);\s*$/m);
+  if (classicMatch) return classicMatch[1];
+  return null;
+}
+
+function prepareExtension (dir) {
+  if (!dir || !fs.existsSync(dir)) return false;
+  const manifest = readManifest(dir);
+  if (!manifest || !manifest.manifest_version) return false;
+  writeShimFiles(dir);
+  let changed = false;
+  const metadata = readMetadata(dir);
+
+  // Background service worker. The wrapper is written next to the original
+  // worker so relative importScripts() calls inside the extension keep resolving
+  // against the same directory.
+  if (manifest.background && typeof manifest.background.service_worker === 'string') {
+    const original = metadata.originalServiceWorker || manifest.background.service_worker;
+    const type = manifest.background.type === 'module' ? 'module' : 'classic';
+    const originalDir = path.posix.dirname(original.replace(/\\/g, '/'));
+    const wrapperRel = originalDir === '.' ? 'rattle-sw.js' : `${originalDir}/rattle-sw.js`;
+    if (manifest.background.service_worker !== wrapperRel) {
+      metadata.originalServiceWorker = original.replace(/^\.\//, '');
+      metadata.backgroundType = type;
+      metadata.wrapperPath = wrapperRel;
+      saveMetadata(dir, metadata);
+      const wrapperDir = originalDir === '.' ? '' : originalDir;
+      const shimRel = path.posix.relative(wrapperDir || '.', 'rattle-sw-shim.js');
+      const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
+      const originalSpec = `./${path.posix.basename(original)}`;
+      const wrapper = type === 'module'
+        ? `import '${shimSpec}';\nimport '${originalSpec}';\n`
+        : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`;
+      const wrapperAbs = path.join(dir, ...wrapperRel.split('/'));
+      fs.mkdirSync(path.dirname(wrapperAbs), { recursive: true });
+      fs.writeFileSync(wrapperAbs, wrapper, 'utf8');
+      manifest.background = { ...manifest.background, service_worker: wrapperRel };
+      if (type === 'classic') delete manifest.background.type;
+      changed = true;
+    } else if (metadata.originalServiceWorker) {
+      const wrapperRelSaved = metadata.wrapperPath || wrapperRel;
+      const wrapperDir = path.posix.dirname(wrapperRelSaved) === '.' ? '' : path.posix.dirname(wrapperRelSaved);
+      const shimRel = path.posix.relative(wrapperDir || '.', 'rattle-sw-shim.js');
+      const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
+      const originalSpec = `./${path.posix.basename(metadata.originalServiceWorker)}`;
+      const wrapper = metadata.backgroundType === 'module'
+        ? `import '${shimSpec}';\nimport '${originalSpec}';\n`
+        : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`;
+      try { fs.writeFileSync(path.join(dir, ...wrapperRelSaved.split('/')), wrapper, 'utf8'); } catch {}
+    }
+  }
+
+  // Background scripts (MV2-style)
+  if (manifest.background && Array.isArray(manifest.background.scripts)) {
+    if (manifest.background.scripts[0] !== 'rattle-sw-shim.js') {
+      manifest.background.scripts = ['rattle-sw-shim.js', ...manifest.background.scripts];
+      changed = true;
+    }
+  }
+
+  // Background page (best-effort injection)
+  if (manifest.background && typeof manifest.background.page === 'string') {
+    const pagePath = path.join(dir, manifest.background.page);
+    if (fs.existsSync(pagePath)) {
+      let html = fs.readFileSync(pagePath, 'utf8');
+      if (!html.includes('rattle-sw-shim.js')) {
+        html = html.replace(/<head([^>]*)>/i, `<head$1><script src="/rattle-sw-shim.js"></script>`);
+        if (!html.includes('rattle-sw-shim.js')) html = `<script src="/rattle-sw-shim.js"></script>` + html;
+        fs.writeFileSync(pagePath, html, 'utf8');
+        changed = true;
+      }
+    }
+  }
+
+  // Content scripts
+  if (Array.isArray(manifest.content_scripts)) {
+    for (const entry of manifest.content_scripts) {
+      if (!entry || !Array.isArray(entry.js)) continue;
+      if (entry.js[0] !== 'rattle-content-shim.js') {
+        entry.js = ['rattle-content-shim.js', ...entry.js];
+        changed = true;
+      }
+    }
+  }
+
+  // Add a synthetic content script for navigation relay if a service worker needs
+  // webNavigation and no broad content script is declared.
+  if (manifest.background && manifest.background.service_worker && Array.isArray(manifest.host_permissions)) {
+    const hostPerms = manifest.host_permissions.join(' ');
+    const broad = /<all_urls>|\*:\/\/\*\/\*|http:\/\/\*\/\*|https:\/\/\*\/\*/.test(hostPerms);
+    const hasAllUrlsContent = Array.isArray(manifest.content_scripts) && manifest.content_scripts.some((entry) => Array.isArray(entry.matches) && entry.matches.includes('<all_urls>'));
+    if (broad && !hasAllUrlsContent) {
+      if (!Array.isArray(manifest.content_scripts)) manifest.content_scripts = [];
+      manifest.content_scripts.push({ matches: ['<all_urls>'], js: ['rattle-content-shim.js'], run_at: 'document_start', all_frames: true });
+      changed = true;
+    }
+  }
+
+  if (changed) writeManifest(dir, manifest);
+  return true;
+}
+
+function extensionManifest (dir) {
+  return readManifest(dir);
+}
+
+module.exports = {
+  prepareExtension,
+  readManifest: extensionManifest,
+  SHIM_FILES,
+};

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http: rattle:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rattle Chrome</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Icon sprite (Material-style 24px geometry redrawn for this project) -->
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <symbol id="i-chevron-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-reload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.49-6.01"/><path d="M20.5 4.5V10h-5.5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 11 8.5-7 8.5 7"/><path d="M5.5 9.5V20h13V9.5"/><path d="M10 20v-5.5h4V20"/></symbol>
+    <symbol id="i-tune" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8h9m4 0h3M4 16h3m4 0h9"/><circle cx="15" cy="8" r="2.2"/><circle cx="9" cy="16" r="2.2"/></symbol>
+    <symbol id="i-chrome-logo" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#ffffff"/><path fill="#ea4335" d="M12 2a10 10 0 0 1 8.66 5H12a5 5 0 0 0-4.33 2.5L4.2 5.1A9.98 9.98 0 0 1 12 2Z"/><path fill="#fbbc05" d="M20.66 7A10 10 0 0 1 12 22l4.33-7.5a5 5 0 0 0-1.5-6.5h5.83Z"/><path fill="#34a853" d="M12 22A10 10 0 0 1 4.2 5.1l4.33 7.5A5 5 0 0 0 12 17c.6 0 1.2-.1 1.7-.3L12 22Z"/><circle cx="12" cy="12" r="4.6" fill="#ffffff"/><circle cx="12" cy="12" r="3.6" fill="#4285f4"/></symbol>
+    <symbol id="i-google-g" viewBox="0 0 48 48"><path fill="#ea4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5Z"/><path fill="#4285f4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65Z"/><path fill="#fbbc05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19Z"/><path fill="#34a853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48Z"/></symbol>
+    <symbol id="i-ai-mode" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="11" r="6.2"/><path d="m14.7 15.7 5.6 5.6"/><path d="M17.4 2.3c.16 1.9.95 2.7 2.8 2.85-1.85.16-2.64.95-2.8 2.85-.16-1.9-.95-2.7-2.8-2.85 1.85-.16 2.64-.95 2.8-2.85Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-warning" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 2.8 19.2a.9.9 0 0 0 .8 1.3h16.8a.9.9 0 0 0 .8-1.3L12 3.5Z"/><path d="M12 9.5v4.8"/><circle cx="12" cy="17.3" r=".7" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.6" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24" fill="currentColor"><path d="M10.2 3.6c.2-.7 1.2-.7 1.4 0l1.5 4.6a3 3 0 0 0 1.9 1.9l4.5 1.5c.7.2.7 1.2 0 1.4l-4.5 1.5a3 3 0 0 0-1.9 1.9l-1.5 4.5c-.2.7-1.2.7-1.4 0l-1.5-4.5a3 3 0 0 0-1.9-1.9l-4.5-1.5c-.7-.2-.7-1.2 0-1.4l4.5-1.5a3 3 0 0 0 1.9-1.9l1.5-4.5Z"/><path d="M18.6 15.6c.1-.35.6-.35.7 0l.55 1.65c.1.3.3.5.6.6l1.6.55c.35.1.35.6 0 .7l-1.6.55c-.3.1-.5.3-.6.6l-.55 1.6c-.1.35-.6.35-.7 0l-.55-1.6c-.1-.3-.3-.5-.6-.6l-1.6-.55c-.35-.1-.35-.6 0-.7l1.6-.55c.3-.1.5-.3.6-.6l.55-1.65Z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m12 3.6 2.6 5.3 5.8.85-4.2 4.1 1 5.8L12 16.9l-5.2 2.75 1-5.8-4.2-4.1 5.8-.85L12 3.6Z"/></symbol>
+    <symbol id="i-star-filled" viewBox="0 0 24 24" fill="currentColor"><path d="m12 3.2 2.75 5.55 6.1.9-4.42 4.3 1.05 6.08L12 17.15l-5.48 2.88 1.05-6.08-4.42-4.3 6.1-.9L12 3.2Z"/></symbol>
+    <symbol id="i-profile" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9.5" r="3.1"/><path d="M5.7 18.6a7.6 7.6 0 0 1 12.6 0" stroke-linecap="round"/></symbol>
+    <symbol id="i-kebab" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="12" cy="19" r="1.9"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11m-4.2-4.2L12 14.5l4.2-4.2M4.5 19.5h15"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.2h8a1.5 1.5 0 0 1 1.5 1.5v8.8a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5V6.5Z"/></symbol>
+    <symbol id="i-folder-filled" viewBox="0 0 24 24" fill="currentColor"><path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4.2l2 2.2H19a1.5 1.5 0 0 1 1.5 1.5v8.8a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5V6.5Z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.9 5.6 3.9 9s-1.3 6.4-3.9 9c-2.6-2.6-3.9-5.6-3.9-9S9.4 5.6 12 3Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.2"/><path d="M3.5 4.2v4h4M12 7.5V12l3 1.8"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M6 4.5A1.5 1.5 0 0 1 7.5 3h9A1.5 1.5 0 0 1 18 4.5v16l-6-3.7-6 3.7v-16Z"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="1.6"/><path d="M3.5 8.5h17"/></symbol>
+    <symbol id="i-incognito" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 11.5 7 6.8A1.6 1.6 0 0 1 8.5 5.7h7A1.6 1.6 0 0 1 17 6.8l1.8 4.7"/><path d="M3 11.5h18"/><circle cx="7.2" cy="16" r="2.9"/><circle cx="16.8" cy="16" r="2.9"/><path d="M10.1 15.5c1.2-.8 2.6-.8 3.8 0"/></symbol>
+    <symbol id="i-puzzle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M9.5 4.5a2 2 0 1 1 4 0V6H18a1 1 0 0 1 1 1v4.2h-1.4a2 2 0 1 0 0 4H19V19a1 1 0 0 1-1 1h-4.2v-1.4a2 2 0 1 0-4 0V20H5.6a1 1 0 0 1-1-1v-4.2H6a2 2 0 1 0 0-4H4.6V7a1 1 0 0 1 1-1h3.9V4.5Z"/></symbol>
+    <symbol id="i-fullscreen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+    <symbol id="i-print" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M7 8V4h10v4M7 17H5a1.5 1.5 0 0 1-1.5-1.5v-5A1.5 1.5 0 0 1 5 9h14a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 19 17h-2"/><rect x="7" y="14" width="10" height="6.5" rx=".6"/></symbol>
+    <symbol id="i-cut" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="6.2" cy="7" r="2.8"/><circle cx="6.2" cy="17" r="2.8"/><path d="M8.5 9 20 19M8.5 15 20 5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="1.6"/><path d="M5.5 15.5h-1v-11h11v1"/></symbol>
+    <symbol id="i-paste" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9 4.5H6.5a1.5 1.5 0 0 0-1.5 1.5v12.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H15"/><rect x="9" y="3" width="6" height="3.2" rx="1"/><path d="M8.5 11h7M8.5 15h5"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.3a2.6 2.6 0 1 1 3.9 2.3c-.9.5-1.4 1-1.4 2"/><circle cx="12" cy="16.7" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M19.2 13.5a7.8 7.8 0 0 0 0-3l2-1.5-2-3.4-2.4 1a8 8 0 0 0-2.6-1.5L13.9 2h-3.8l-.3 2.6A8 8 0 0 0 7.2 6.1l-2.4-1-2 3.4 2 1.5a7.8 7.8 0 0 0 0 3l-2 1.5 2 3.4 2.4-1a8 8 0 0 0 2.6 1.5l.3 2.6h3.8l.3-2.6a8 8 0 0 0 2.6-1.5l2.4 1 2-3.4-2-1.5Z"/></symbol>
+    <symbol id="i-exit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20H10M9.5 12H21m-4-4 4 4-4 4"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m8.5 7-5 5 5 5M15.5 7l5 5-5 5M13.5 4.5l-3 15"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5h15M9 6.5V4.2h6v2.3M6.5 6.5l.9 13.3h9.2l.9-13.3M10 10.5v5.5M14 10.5v5.5"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3.5m-4 4 4-4 4 4M5 12.5v6A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-6"/></symbol>
+    <symbol id="i-tools" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6.5a4 4 0 0 0-5 5L4 17l3 3 5.5-5.5a4 4 0 0 0 5-5l-2.5 2.5-2.5-.5-.5-2.5 2.5-2.5Z"/></symbol>
+    <symbol id="i-tab-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5M8 10.8h5.6"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24" fill="currentColor"><path d="M4 9.5h3.2L12 5.6v12.8l-4.8-3.9H4a.8.8 0 0 1-.8-.8v-4.2a.8.8 0 0 1 .8-.8Z"/><path d="M15 9.2a4 4 0 0 1 0 5.6l-1.3-1.3a2.2 2.2 0 0 0 0-3l1.3-1.3Z"/><path d="M17.6 6.6a7.7 7.7 0 0 1 0 10.8l-1.3-1.3a5.9 5.9 0 0 0 0-8.2l1.3-1.3Z"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 6-6 6 6 6"/></symbol>
+    <symbol id="i-chevrons-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m7 6 6 6-6 6M13.5 6l6 6-6 6"/></symbol>
+    <symbol id="i-apps-grid" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="5" r="1.75"/><circle cx="12" cy="5" r="1.75"/><circle cx="19" cy="5" r="1.75"/><circle cx="5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19" cy="12" r="1.75"/><circle cx="5" cy="19" r="1.75"/><circle cx="12" cy="19" r="1.75"/><circle cx="19" cy="19" r="1.75"/></symbol>
+    <symbol id="i-install" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M12 8.5v5m-2-2 2 2 2-2M9 17h6"/></symbol>
+    <symbol id="i-media" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="6" width="9" height="2" rx="1"/><rect x="4" y="11" width="9" height="2" rx="1"/><rect x="4" y="16" width="6" height="2" rx="1"/><path d="M16 5.5h4v11.2a2.3 2.3 0 1 1-2-2.28V8h-2V5.5Z"/></symbol>
+    <symbol id="i-translate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M8.5 4v2M6 6c.4 3.2 2.2 5.8 5 7.5M11 6c-.5 3.3-2.4 6.2-5.5 8.5"/><path d="m12.5 20 3.7-9 3.8 9M13.8 17h5"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4.2"/><path d="m11.2 11.8 8.3-8.3M16 7l2.8 2.8M13.3 9.7l2 2"/></symbol>
+  </svg>
+
+  <div id="app" class="app">
+    <header id="chrome" class="chrome">
+      <div id="titlebar" class="titlebar">
+        <button id="tabSearchBtn" class="tab-strip-button" type="button" title="Tab search" aria-label="Tab search">
+          <svg class="icon icon-16"><use href="#i-chevron-down"/></svg>
+        </button>
+        <div id="tabstrip" class="tabstrip" role="tablist" aria-label="Tabs"></div>
+        <button id="newTabBtn" class="new-tab-btn" type="button" title="New tab (Ctrl+T)" aria-label="New tab">
+          <svg class="icon icon-18"><use href="#i-plus"/></svg>
+        </button>
+        <div class="titlebar-drag"></div>
+        <button id="askGeminiBtn" class="ask-gemini" type="button" title="Ask Gemini">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <defs>
+              <linearGradient id="askGeminiGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#4285f4"/><stop offset="0.45" stop-color="#9b72cb"/><stop offset="0.75" stop-color="#d96570"/><stop offset="1" stop-color="#f2a600"/>
+              </linearGradient>
+            </defs>
+            <path fill="url(#askGeminiGrad)" d="M12 2.2c.45 5.1 2.7 7.35 7.8 7.8-5.1.45-7.35 2.7-7.8 7.8-.45-5.1-2.7-7.35-7.8-7.8 5.1-.45 7.35-2.7 7.8-7.8Z"/>
+          </svg>
+          <span>Ask Gemini</span>
+        </button>
+        <span class="ask-gemini-divider" aria-hidden="true"></span>
+        <div class="titlebar-reserve" aria-hidden="true"></div>
+      </div>
+
+      <div id="toolbar" class="toolbar">
+        <div class="nav-controls">
+          <button id="backBtn" class="icon-btn nav-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
+            <svg class="icon"><use href="#i-back"/></svg>
+          </button>
+          <button id="forwardBtn" class="icon-btn nav-btn" type="button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+            <svg class="icon"><use href="#i-forward"/></svg>
+          </button>
+          <button id="reloadBtn" class="icon-btn nav-btn" type="button" title="Reload (Ctrl+R)" aria-label="Reload">
+            <svg class="icon" id="reloadIcon"><use href="#i-reload"/></svg>
+            <svg class="icon" id="stopIcon" hidden><use href="#i-stop"/></svg>
+          </button>
+          <button id="homeBtn" class="icon-btn nav-btn" type="button" title="Home" aria-label="Home" hidden>
+            <svg class="icon"><use href="#i-home"/></svg>
+          </button>
+        </div>
+
+        <div id="omniboxWrap" class="omnibox-wrap">
+          <div id="omnibox" class="omnibox">
+            <button id="siteControlsBtn" class="omni-leading" type="button" title="View site information" aria-label="View site information">
+              <svg class="icon icon-18" id="securityIcon"><use href="#i-tune"/></svg>
+            </button>
+            <input id="omniboxInput" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Search Google or type a URL" aria-label="Address and search bar">
+            <div class="omni-actions">
+              <button id="installPageBtn" class="omni-icon-btn" type="button" title="Install page as app" aria-label="Install page as app" hidden>
+                <svg class="icon icon-18"><use href="#i-install"/></svg>
+              </button>
+              <button id="translateBtn" class="omni-icon-btn" type="button" title="Translate this page" aria-label="Translate this page" hidden>
+                <svg class="icon icon-18"><use href="#i-translate"/></svg>
+              </button>
+              <button id="zoomChip" class="zoom-chip" type="button" title="Reset zoom" hidden>100%</button>
+              <button id="bookmarkStar" class="omni-icon-btn" type="button" title="Bookmark this tab (Ctrl+D)" aria-label="Bookmark this tab" hidden>
+                <svg class="icon icon-18"><use id="bookmarkStarIcon" href="#i-star"/></svg>
+              </button>
+              <button id="omniAiModeBtn" class="ai-pill omni-ai-pill" type="button" title="AI Mode" aria-label="AI Mode" hidden>
+                <svg class="icon icon-18" aria-hidden="true"><use href="#i-ai-mode"/></svg>
+                <span>AI Mode</span>
+              </button>
+            </div>
+          </div>
+          <div id="omniboxDropdown" class="omnibox-dropdown" role="listbox" hidden></div>
+        </div>
+
+        <div class="toolbar-right">
+          <button id="downloadsBtn" class="icon-btn downloads-btn" type="button" title="Downloads" aria-label="Downloads" hidden>
+            <svg class="icon"><use href="#i-download"/></svg>
+            <span id="downloadsBadge" class="badge" hidden></span>
+          </button>
+          <div id="extensionActions" class="extension-actions" aria-label="Extension shortcuts"></div>
+          <button id="extensionsBtn" class="icon-btn" type="button" title="Extensions" aria-label="Extensions">
+            <svg class="icon"><use href="#i-puzzle"/></svg>
+          </button>
+          <span class="toolbar-divider" aria-hidden="true"></span>
+          <button id="mediaBtn" class="icon-btn media-btn" type="button" title="Media controls" aria-label="Media controls">
+            <svg class="icon"><use href="#i-media"/></svg>
+          </button>
+          <button id="profileBtn" class="profile-btn signed-out" type="button" title="Sign in to Chrome" aria-label="Sign in to Chrome">
+            <span id="profileAvatar" class="profile-avatar"><svg class="icon icon-18"><use href="#i-profile"/></svg></span>
+            <span id="profileLabel" class="profile-label">Sign in to Chrome?</span>
+          </button>
+          <button id="menuBtn" class="icon-btn menu-btn" type="button" title="Customize and control Rattle Chrome" aria-label="Customize and control Rattle Chrome">
+            <svg class="icon"><use href="#i-kebab"/></svg>
+          </button>
+        </div>
+
+        <div id="menu" class="menu-panel" role="menu" hidden></div>
+        <div id="downloadsBubble" class="downloads-bubble" hidden></div>
+        <div id="translateBubble" class="translate-bubble" role="dialog" aria-label="Translate this page" hidden>
+          <div class="translate-title">Translate this page</div>
+          <label class="translate-label" for="translateLang">Translate to</label>
+          <select id="translateLang" class="translate-select">
+            <option value="en">English</option>
+            <option value="es">Spanish</option>
+            <option value="fr">French</option>
+            <option value="de">German</option>
+            <option value="it">Italian</option>
+            <option value="pt">Portuguese</option>
+            <option value="ru">Russian</option>
+            <option value="ja">Japanese</option>
+            <option value="ko">Korean</option>
+            <option value="zh-CN">Chinese (Simplified)</option>
+            <option value="ar">Arabic</option>
+            <option value="hi">Hindi</option>
+          </select>
+          <div id="translateStatus" class="translate-status" role="status" aria-live="polite"></div>
+          <div class="translate-actions">
+            <button id="translateRestore" class="translate-btn" type="button" hidden>Show original</button>
+            <button id="translateGo" class="translate-btn primary" type="button">Translate</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="bookmarksBar" class="bookmarks-bar" hidden>
+        <button id="bookmarksAppsBtn" class="bookmarks-apps" type="button" title="Apps" aria-label="Apps">
+          <svg class="icon icon-18"><use href="#i-apps-grid"/></svg>
+        </button>
+        <span class="bookmarks-divider" aria-hidden="true"></span>
+        <div id="bookmarksItems" class="bookmarks-items"></div>
+        <button id="bookmarksOverflowBtn" class="bookmarks-overflow" type="button" title="More bookmarks" aria-label="More bookmarks" hidden>
+          <svg class="icon icon-16"><use href="#i-chevrons-right"/></svg>
+        </button>
+        <div class="bookmarks-spacer"></div>
+        <span class="bookmarks-divider" aria-hidden="true"></span>
+        <button id="allBookmarksBtn" class="bookmarks-all" type="button" title="All bookmarks" aria-label="All bookmarks">
+          <svg class="icon icon-18"><use href="#i-folder"/></svg>
+          <span>All Bookmarks</span>
+        </button>
+      </div>
+      <div id="bookmarkOverflowMenu" class="bookmark-overflow-menu" role="menu" aria-label="More bookmarks" hidden></div>
+    </header>
+
+    <main id="content" class="content" aria-hidden="true">
+      <div id="mockPage" class="mock-page" hidden>
+        <div class="mock-search"><span>Search Google or type a URL</span></div>
+      </div>
+    </main>
+
+    <img id="contentSnapshot" class="content-snapshot" alt="" draggable="false" hidden>
+
+    <div id="permissionPrompt" class="permission-prompt" role="dialog" aria-modal="false" aria-labelledby="permissionTitle" hidden>
+      <svg class="icon icon-18 permission-prompt-icon" aria-hidden="true"><use href="#i-globe"/></svg>
+      <div class="permission-prompt-text">
+        <div id="permissionTitle" class="permission-prompt-title"></div>
+        <div id="permissionDetail" class="permission-prompt-detail">You can change this permission in Site settings.</div>
+      </div>
+      <div class="permission-prompt-actions">
+        <button id="permissionBlock" class="permission-btn" type="button">Block</button>
+        <button id="permissionAllow" class="permission-btn primary" type="button">Allow</button>
+      </div>
+    </div>
+
+    <div id="dangerPrompt" class="permission-prompt danger-prompt" role="alertdialog" aria-modal="false" aria-labelledby="dangerTitle" hidden>
+      <svg class="icon icon-18 permission-prompt-icon danger-icon" aria-hidden="true"><use href="#i-warning"/></svg>
+      <div class="permission-prompt-text">
+        <div id="dangerTitle" class="permission-prompt-title">Keep dangerous file?</div>
+        <div id="dangerDetail" class="permission-prompt-detail"></div>
+      </div>
+      <div class="permission-prompt-actions">
+        <button id="dangerDiscard" class="permission-btn" type="button">Discard</button>
+        <button id="dangerKeep" class="permission-btn primary danger-keep" type="button">Keep</button>
+      </div>
+    </div>
+
+    <div id="tabSearchPanel" class="tab-search-panel" hidden>
+      <div class="tab-search-header">
+        <svg class="icon icon-18"><use href="#i-search"/></svg>
+        <input id="tabSearchInput" type="text" placeholder="Search tabs" spellcheck="false" autocomplete="off">
+      </div>
+      <div id="tabSearchList" class="tab-search-list"></div>
+    </div>
+    <div id="tabContextMenu" class="context-menu" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

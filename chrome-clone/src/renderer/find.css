@@ -1,0 +1,108 @@
+:root {
+  --card: #ffffff;
+  --text: #1f1f1f;
+  --secondary: #5f6368;
+  --hover: rgba(31, 31, 31, 0.08);
+  --focus: #0b57d0;
+  --border: rgba(0, 0, 0, 0.1);
+  --no-results: #b3261e;
+}
+
+html[data-theme="dark"] {
+  --card: #2b2b2b;
+  --text: #e3e3e3;
+  --secondary: #9aa0a6;
+  --hover: rgba(232, 232, 232, 0.1);
+  --focus: #a8c7fa;
+  --border: rgba(255, 255, 255, 0.1);
+  --no-results: #f2b8b5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+.find-card {
+  height: 46px;
+  margin: 5px 6px 5px 4px;
+  padding: 0 5px 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 5px 18px rgba(0, 0, 0, 0.3), 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+#findInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  caret-color: var(--focus);
+}
+
+#findInput::placeholder {
+  color: var(--secondary);
+  opacity: 1;
+}
+
+.find-count {
+  flex: none;
+  min-width: 34px;
+  padding: 0 6px 0 8px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.find-count.no-results {
+  color: var(--no-results);
+}
+
+.find-btn {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: default;
+}
+
+.find-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.find-btn:focus-visible,
+#findInput:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
