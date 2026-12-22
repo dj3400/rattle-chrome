@@ -4530,6 +4530,23 @@ function createBrowserWindow(options = {}) {
   return controller;
 }
 
+function createBrowserWindowWithUrls(urls, options = {}) {
+  const controller = createBrowserWindow({ ...options, restore: false });
+  const list = (urls || []).filter(Boolean);
+  if (list.length) {
+    const originalBootstrap = controller.bootstrapTabs.bind(controller);
+    controller.bootstrapTabs = (opts) => {
+      if (controller.tabs.size > 0) return;
+      for (const raw of list) {
+        const resolution = resolveInput(raw);
+        controller.createTab({ url: resolution.url, activate: true, focusOmnibox: false });
+      }
+    };
+    controller._originalBootstrap = originalBootstrap;
+  }
+  return controller;
+}
+
 function broadcastState() {
   for (const controller of controllers) controller.notifyState();
 }
@@ -4707,20 +4724,37 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv) => {
-    // Open URLs passed to the second instance in a new tab of the focused window.
+    // Match desktop Chrome: relaunching the app opens another window, while
+    // passing a URL opens that URL in a tab of the focused window. The taskbar
+    // jump-list tasks pass --new-window / --incognito / --new-tab explicitly.
+    const args = argv.map((arg) => String(arg).toLowerCase());
     const urls = argv.filter((arg) => /^(https?:|chrome:\/\/|www\.)/i.test(arg));
+    const wantsNewWindow = args.includes('--new-window') || args.includes('--incognito');
+    const wantsNewTab = args.includes('--new-tab');
     const target = [...controllers].find((controller) => controller.win.isFocused()) || [...controllers][0];
-    if (target && urls.length) {
-      for (const raw of urls) {
-        const resolution = resolveInput(raw);
-        target.createTab({ url: resolution.url, activate: true });
+    if (wantsNewWindow) {
+      createBrowserWindowWithUrls(urls, {
+        incognito: args.includes('--incognito'),
+        restore: false,
+      });
+      return;
+    }
+    if (target && (urls.length || wantsNewTab)) {
+      if (urls.length) {
+        for (const raw of urls) {
+          const resolution = resolveInput(raw);
+          target.createTab({ url: resolution.url, activate: true });
+        }
+      } else {
+        target.createTab({ url: 'rattle://newtab/', activate: true, focusOmnibox: true });
       }
       if (target.win.isMinimized()) target.win.restore();
       target.win.focus();
-    } else if (target) {
-      if (target.win.isMinimized()) target.win.restore();
-      target.win.focus();
+      return;
     }
+    // No URL or explicit tab flag: behave like launching Chrome again and
+    // open a fresh window instead of just focusing the existing one.
+    createBrowserWindowWithUrls([], { incognito: false, restore: false });
   });
 
   // Castlabs' Electron for Content Security (ECS) ships the components API
@@ -4773,6 +4807,36 @@ if (!gotLock) {
     try { fs.rmSync(path.join(app.getPath('userData'), 'quarantine'), { recursive: true, force: true }); } catch { /* ignore */ }
     coreExecutable = getCoreExecutable();
     registerIpc();
+    // Windows taskbar right-click tasks, matching Chrome's New window /
+    // New Incognito window entries.
+    try {
+      app.setUserTasks([
+        {
+          program: process.execPath,
+          arguments: '--new-window',
+          iconPath: process.execPath,
+          iconIndex: 0,
+          title: 'New window',
+          description: 'Open a new browser window',
+        },
+        {
+          program: process.execPath,
+          arguments: '--incognito',
+          iconPath: process.execPath,
+          iconIndex: 0,
+          title: 'New Incognito window',
+          description: 'Open a new Incognito window',
+        },
+        {
+          program: process.execPath,
+          arguments: '--new-tab',
+          iconPath: process.execPath,
+          iconIndex: 0,
+          title: 'New tab',
+          description: 'Open a new tab in the current window',
+        },
+      ]);
+    } catch { /* taskbar tasks unavailable */ }
     ensureSession(PERSIST_PARTITION);
     ensureSession('persist:rattle-find');
     // Reload enabled extensions (including Chrome Web Store installs) from the
@@ -4817,21 +4881,12 @@ if (!gotLock) {
     } else {
       await protectedContentPromise;
     }
-    const restore = !process.argv.includes('--no-session-restore');
-    const forceIncognito = process.argv.includes('--incognito');
+    const launchArgs = process.argv.map((arg) => String(arg).toLowerCase());
+    const restore = !launchArgs.includes('--no-session-restore') && !launchArgs.includes('--new-window');
+    const forceIncognito = launchArgs.includes('--incognito');
     const initialUrls = process.argv.slice(1).filter((arg) => /^(https?:|chrome:\/\/|www\.)/i.test(arg));
     if (initialUrls.length > 0) {
-      const controller = createBrowserWindow({ incognito: forceIncognito, restore: false });
-      // Replace the default new tab with the requested URL(s) once the shell is ready.
-      const original = controller.bootstrapTabs.bind(controller);
-      controller.bootstrapTabs = (opts) => {
-        if (controller.tabs.size > 0) return;
-        for (const raw of initialUrls) {
-          const resolution = resolveInput(raw);
-          controller.createTab({ url: resolution.url, activate: true, focusOmnibox: false });
-        }
-      };
-      void original;
+      createBrowserWindowWithUrls(initialUrls, { incognito: forceIncognito, restore: false });
     } else {
       createBrowserWindow({ incognito: forceIncognito, restore });
     }
