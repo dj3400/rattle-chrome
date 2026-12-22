@@ -1465,18 +1465,18 @@
       const rect = extensionsBtn.getBoundingClientRect();
       extensionsMenu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
     } catch { /* ignore */ }
-    const exts = state && Array.isArray(state.extensions) ? state.extensions : [];
-    const enabled = exts.filter((ext) => ext && ext.enabled);
-    if (enabled.length === 0) {
+    const exts = (state && Array.isArray(state.extensions) ? state.extensions : []).filter(Boolean);
+    if (exts.length === 0) {
       const empty = el('div', 'extensions-menu-empty');
       empty.appendChild(svgIcon('i-puzzle', 'icon icon-18'));
-      empty.appendChild(el('span', '', 'No extensions enabled'));
+      empty.appendChild(el('span', '', 'No extensions installed'));
       extensionsMenu.appendChild(empty);
     } else {
-      for (const ext of enabled) {
+      for (const ext of exts) {
         const row = el('div', 'extensions-menu-row');
+        if (!ext.enabled) row.classList.add('disabled');
         row.setAttribute('role', 'menuitem');
-        row.title = ext.actionTitle || ext.name || 'Extension';
+        row.title = ext.enabled ? (ext.actionTitle || ext.name || 'Extension') : `Enable ${ext.name || 'extension'}`;
         const icon = el('span', 'extensions-menu-icon');
         if (ext.actionIcon) {
           const img = document.createElement('img');
@@ -1492,7 +1492,7 @@
         const nameWrap = el('span', 'extensions-menu-name-wrap');
         nameWrap.appendChild(el('span', 'extensions-menu-name', ext.name || ext.actionTitle || 'Extension'));
         row.appendChild(nameWrap);
-        if (ext.optionsPage) {
+        if (ext.enabled && ext.optionsPage) {
           const options = document.createElement('button');
           options.type = 'button';
           options.className = 'extensions-menu-option-btn';
@@ -1506,7 +1506,21 @@
           });
           row.appendChild(options);
         }
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'extensions-menu-toggle';
+        toggle.setAttribute('role', 'switch');
+        toggle.setAttribute('aria-checked', ext.enabled ? 'true' : 'false');
+        toggle.setAttribute('aria-label', `${ext.enabled ? 'Disable' : 'Enable'} ${ext.name || 'extension'}`);
+        toggle.title = ext.enabled ? 'Turn off' : 'Turn on';
+        toggle.addEventListener('click', (event) => {
+          event.stopPropagation();
+          toggle.disabled = true;
+          api.command({ type: 'internal:action', action: 'extensions.toggle', payload: { id: ext.id } });
+        });
+        row.appendChild(toggle);
         row.addEventListener('click', () => {
+          if (!ext.enabled) return;
           closePopups();
           if (ext.hasAction) {
             api.command({ type: 'internal:action', action: 'extensions.action', payload: { id: ext.id } });
