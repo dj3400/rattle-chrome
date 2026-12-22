@@ -197,6 +197,9 @@ const configuredSessions = new WeakSet();
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)
 const permissionDecisions = new Map(); // `${partition}|${origin}|${permission}` -> 'allow' | 'deny'
+// Hosts the user explicitly continued past a certificate warning this session
+// (Chrome's "Proceed to site (unsafe)" behavior). Kept in memory only.
+const certificateBypassHosts = new Set();
 const MAX_PERMISSION_DECISIONS = 512;
 const pendingPermissionRequests = new Map(); // request id -> { id, key, callbacks, controller, wcId, ... }
 const pendingPermissionRequestsByKey = new Map(); // dedupe key -> request id
@@ -1142,10 +1145,28 @@ async function refreshGoogleAccount() {
           return saved;
         }
       } else if (previous) {
-        store.setAccount(null);
-        broadcastState();
-        broadcastInternalData();
-        return null;
+        // ListAccounts can transiently return no account during network or
+        // consent hiccups. Only clear the profile account when the Google
+        // sign-in cookies are actually gone, so users are not signed out by a
+        // temporary request failure.
+        let hasGoogleLoginCookies = false;
+        try {
+          const cookies = await ses.cookies.get({});
+          hasGoogleLoginCookies = cookies.some((cookie) => {
+            const domain = String(cookie.domain || '').toLowerCase();
+            const isGoogle = /(^|\.)google\.com$/.test(domain);
+            const isLoginCookie = ['SID', 'HSID', 'SSID', 'LSID', 'APISID', 'SAPISID', '__Host-1PLSID', '__Host-3PLSID'].includes(cookie.name);
+            return isGoogle && isLoginCookie && Boolean(cookie.value);
+          });
+        } catch {
+          hasGoogleLoginCookies = true;
+        }
+        if (!hasGoogleLoginCookies) {
+          store.setAccount(null);
+          broadcastState();
+          broadcastInternalData();
+          return null;
+        }
       }
       return previous;
     } catch {
@@ -3821,6 +3842,18 @@ class BrowserWindowController {
         }
         break;
       }
+      case 'certificate.proceed': {
+        const tab = senderTab || this.activeTab();
+        const target = normalizeForLoad(payload.url || '');
+        if (tab && /^https?:\/\//i.test(target)) {
+          try {
+            const parsed = new URL(target);
+            if (/^https?:$/i.test(parsed.protocol)) certificateBypassHosts.add(parsed.hostname.toLowerCase());
+          } catch { /* ignore */ }
+          this.navigateTab(tab, target, target);
+        }
+        break;
+      }
       case 'safety.continue': {
         const tab = senderTab || this.activeTab();
         const target = normalizeForLoad(payload.url || '');
@@ -4805,6 +4838,17 @@ if (!gotLock) {
     app.quit();
   });
 
+  app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
+    let host = '';
+    try { host = new URL(url).hostname.toLowerCase(); } catch { /* ignore */ }
+    if (host && certificateBypassHosts.has(host)) {
+      event.preventDefault();
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
   app.on('before-quit', () => {
     if (chromeWatcherTimer) {
       clearInterval(chromeWatcherTimer);
@@ -4812,6 +4856,11 @@ if (!gotLock) {
     }
     for (const controller of controllers) controller.persistSessionNow();
     if (store) store.saveNow();
+    // Flush cookies/cache to disk so closing or signing/relaunching the app
+    // does not drop login sessions.
+    try {
+      session.fromPartition(PERSIST_PARTITION).cookies.flushStore().catch(() => {});
+    } catch { /* ignore */ }
   });
 }
 

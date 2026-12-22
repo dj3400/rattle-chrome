@@ -133,3 +133,48 @@ html[data-theme="dark"] .error-page .btn.primary {
 html[data-theme="dark"] .error-page .btn.primary:hover {
   background: #aecbfa;
 }
+
+.error-advanced {
+  margin-top: 22px;
+  font-size: 13px;
+  color: #5f6368;
+}
+html[data-theme="dark"] .error-advanced {
+  color: #bdc1c6;
+}
+.error-advanced-toggle,
+.error-proceed {
+  border: 0;
+  background: transparent;
+  color: #1a73e8;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+html[data-theme="dark"] .error-advanced-toggle,
+html[data-theme="dark"] .error-proceed {
+  color: #8ab4f8;
+}
+.error-advanced-toggle:hover,
+.error-proceed:hover {
+  text-decoration: underline;
+}
+.error-advanced-toggle:disabled,
+.error-proceed:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.error-advanced-details {
+  margin-top: 12px;
+}
+.error-advanced-note {
+  margin: 0 0 10px;
+  color: #5f6368;
+}
+html[data-theme="dark"] .error-advanced-note {
+  color: #bdc1c6;
+}
+.error-proceed {
+  display: inline-block;
+  font-weight: 500;
+}

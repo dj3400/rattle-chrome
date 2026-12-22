@@ -15,6 +15,12 @@
   const tipList = document.getElementById('errorTipList');
   const reloadBtn = document.getElementById('errorReload');
   const newTabBtn = document.getElementById('errorNewTab');
+  const officialBtn = document.getElementById('errorOfficialSite');
+  const advancedEl = document.getElementById('errorAdvanced');
+  const advancedToggle = document.getElementById('errorAdvancedToggle');
+  const advancedDetails = document.getElementById('errorAdvancedDetails');
+  const advancedNote = document.getElementById('errorAdvancedNote');
+  const proceedBtn = document.getElementById('errorProceed');
 
   let host = failedUrl;
   try { host = new URL(failedUrl).hostname || failedUrl; } catch { host = failedUrl || 'This page'; }
@@ -130,6 +136,39 @@
     else bridge.openUrl('rattle://newtab/');
   });
   newTabBtn.addEventListener('click', () => bridge.openUrl('rattle://newtab/'));
+
+  const isCertificateError = /ERR_CERT|ERR_SSL/i.test(String(description));
+  if (isCertificateError) {
+    // Chrome-style certificate interstitial: hide the bypass behind "Advanced"
+    // and let the user proceed explicitly for this host.
+    advancedEl.hidden = false;
+    proceedBtn.textContent = `Proceed to ${host} (unsafe)`;
+    const lowerHost = String(host).toLowerCase();
+    const isMeltyTypo = lowerHost === 'melty.gg.chat' || lowerHost === 'www.melty.gg.chat';
+    if (isMeltyTypo) {
+      officialBtn.hidden = false;
+      officialBtn.addEventListener('click', () => bridge.openUrl('https://melty.gg/chat'));
+      advancedNote.hidden = false;
+      advancedNote.textContent = 'melty.gg.chat is a different, parked domain. The official Melty site is melty.gg.';
+    }
+    advancedToggle.addEventListener('click', () => {
+      const opening = advancedDetails.hidden;
+      advancedDetails.hidden = !opening;
+      advancedToggle.setAttribute('aria-expanded', String(opening));
+      advancedToggle.textContent = opening ? 'Hide advanced' : 'Advanced';
+    });
+    proceedBtn.addEventListener('click', async () => {
+      if (!failedUrl) return;
+      proceedBtn.disabled = true;
+      try {
+        await bridge.action('certificate.proceed', { url: failedUrl });
+      } catch {
+        bridge.openUrl(failedUrl);
+      } finally {
+        proceedBtn.disabled = false;
+      }
+    });
+  }
 
   (async () => {
     try {

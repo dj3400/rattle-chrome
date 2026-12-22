@@ -176,6 +176,10 @@ def main():
         return 1
 
     print('Signature verified! Restarting Rattle Chrome...')
+    # Ask the app to close first so it can flush cookies/session data, then
+    # clean up any leftover processes.
+    subprocess.run(['taskkill', '/IM', 'Rattle Chrome.exe'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
     subprocess.run(['taskkill', '/IM', 'Rattle Chrome.exe', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.6)
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
