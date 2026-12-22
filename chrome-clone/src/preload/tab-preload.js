@@ -4,6 +4,59 @@
 // to the browser's own rattle:// pages, never to ordinary web content.
 const { contextBridge, ipcRenderer } = require('electron');
 
+// New and restored web tabs start with media locked until the user clicks or
+// presses a key on the page. Main tells the preload whether this document
+// should be locked; installing the guard in the page's main world at document
+// start stops sites such as YouTube from autoplaying or resuming in the
+// background even when Chromium's own autoplay policy would allow it.
+if (/^https?:$/.test(window.location.protocol)) {
+  let mediaLocked = false;
+  try {
+    if (typeof ipcRenderer.sendSync === 'function') mediaLocked = Boolean(ipcRenderer.sendSync('tab:media-locked'));
+  } catch { /* fall back to the normal autoplay policy */ }
+  if (mediaLocked) {
+    try {
+      contextBridge.executeInMainWorld({
+        func: () => {
+          let unlocked = false;
+          const unlock = () => {
+            unlocked = true;
+            for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+              window.removeEventListener(type, unlock, true);
+            }
+          };
+          for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+            window.addEventListener(type, unlock, { capture: true, passive: true });
+          }
+          try {
+            const nativePlay = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function patchedPlay(...args) {
+              if (!unlocked) {
+                try { this.pause(); } catch { /* ignore */ }
+                return Promise.reject(new DOMException('play() blocked until the user interacts with the page', 'NotAllowedError'));
+              }
+              return nativePlay.apply(this, args);
+            };
+          } catch { /* prototype frozen */ }
+          const stopMedia = (event) => {
+            const media = event.target;
+            if (unlocked || !media || typeof media.pause !== 'function') return;
+            try { media.pause(); } catch { /* ignore */ }
+          };
+          document.addEventListener('play', stopMedia, true);
+          document.addEventListener('playing', stopMedia, true);
+          document.addEventListener('DOMContentLoaded', () => {
+            if (unlocked) return;
+            for (const media of document.querySelectorAll('video,audio')) {
+              try { media.pause(); } catch { /* ignore */ }
+            }
+          }, true);
+        },
+      });
+    } catch { /* executeInMainWorld unavailable */ }
+  }
+}
+
 // Present a normal desktop Chrome identity to web pages before any of their
 // scripts run. Google sign-in rejects embedded browsers that expose Chromium/
 // Electron Client Hints (navigator.userAgentData) or lack the small

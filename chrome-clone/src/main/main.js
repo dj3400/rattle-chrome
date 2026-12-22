@@ -2029,6 +2029,10 @@ class BrowserWindowController {
       error: null,
       showingError: false,
       discarded: Boolean(fromSession),
+      // New and restored web tabs stay paused and silent until the user
+      // actually interacts with the page, so opening a new tab or restoring a
+      // session never starts video/audio by itself.
+      mediaLocked: Boolean(fromSession) || /^(https?:|file:)/i.test(target),
       lastActiveAt: Date.now(),
     };
 
@@ -2116,7 +2120,7 @@ class BrowserWindowController {
     tab.lastActiveAt = Date.now();
     tabRegistry.set(wc.id, { controller: this, tab });
     this.wireTab(tab);
-    if (tab.muted) {
+    if (tab.muted || tab.mediaLocked) {
       try { wc.setAudioMuted(true); } catch { /* ignore */ }
     }
     if (options.initialLoad === false) return tab;
@@ -2992,6 +2996,19 @@ class BrowserWindowController {
     });
 
     wc.on('media-started-playing', () => {
+      if (tab.mediaLocked) {
+        // A restored tab tried to start media before the user touched it.
+        // Pause it immediately and keep it silent until the first page input.
+        tab.isAudible = false;
+        try {
+          wc.executeJavaScript(
+            `(() => { for (const media of document.querySelectorAll('video,audio')) { try { media.pause(); } catch {} } return true; })()`,
+            true,
+          ).catch(() => {});
+        } catch { /* page is navigating */ }
+        this.notifyState();
+        return;
+      }
       tab.isAudible = true;
       this.notifyState();
     });
@@ -4277,7 +4294,7 @@ class BrowserWindowController {
         const target = payload.id ? this.tabs.get(payload.id) : active;
         if (target) {
           target.muted = !target.muted;
-          if (target.wc) target.wc.setAudioMuted(target.muted);
+          if (target.wc) target.wc.setAudioMuted(Boolean(target.muted || target.mediaLocked));
           this.notifyState();
         }
         break;
@@ -4546,11 +4563,24 @@ function registerIpc() {
     entry.controller.navigateTab(entry.tab, targetUrl);
   });
 
+  ipcMain.on('tab:media-locked', (event) => {
+    const entry = tabRegistry.get(event.sender.id);
+    event.returnValue = Boolean(entry && entry.tab && entry.tab.mediaLocked);
+  });
+
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {
     // The tab preload reports real pointer/key input so a pending Ctrl+T focus
     // reclaim stops once the user starts interacting with the page.
     const entry = tabRegistry.get(event.sender.id);
     if (entry) {
+      const { tab, controller } = entry;
+      if (tab.mediaLocked) {
+        tab.mediaLocked = false;
+        if (tab.wc && !tab.wc.isDestroyed()) {
+          try { tab.wc.setAudioMuted(Boolean(tab.muted)); } catch { /* ignore */ }
+        }
+        controller.notifyState();
+      }
       const hadReclaim = entry.controller.cancelOmniboxFocusReclaim();
       // The user chose the page over the omnibox: release any guarded focus
       // state in the shell now that the reclaim loop has stopped.
@@ -4590,6 +4620,11 @@ app.commandLine.appendSwitch('disable-features', [
   'SpareRendererForSitePerProcess',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
+  // Chrome lets sites with a high Media Engagement Index (for example YouTube)
+  // bypass the user-gesture autoplay rule. Restored tabs should stay silent and
+  // paused until the user interacts, so disable that bypass as well.
+  'MediaEngagementBypassAutoplayPolicies',
+  'PreloadMediaEngagementData',
 ].join(','));
 // Network and browsing-speed tuning: HTTP/3/QUIC, larger HTTP/media caches,
 // parallel downloads, and Zstandard content decoding where sites support it.
