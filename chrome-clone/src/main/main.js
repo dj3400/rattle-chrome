@@ -664,7 +664,15 @@ function ensureSession(partition) {
   // location, pointer lock, etc. Only capabilities that never need a prompt in
   // Chrome (fullscreen and sanitized clipboard writes) are granted silently.
   // Decisions are remembered per origin + permission for the session only.
-  const silentPermissions = new Set(['fullscreen', 'clipboard-sanitized-write']);
+  // Storage Access API requests happen during normal sign-in/embed flows on
+  // sites like Google and Netflix. Chrome does not surface a prompt for these
+  // in its default cookie mode, so grant them quietly instead of showing one.
+  const silentPermissions = new Set([
+    'fullscreen',
+    'clipboard-sanitized-write',
+    'storage-access',
+    'top-level-storage-access',
+  ]);
   // Chrome's default notification setting is quiet: sites do not get a big
   // permission prompt just for calling Notification.requestPermission() and
   // are denied unless the user explicitly enables notifications for the site.
