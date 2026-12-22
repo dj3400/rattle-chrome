@@ -662,6 +662,10 @@ function ensureSession(partition) {
   // Chrome (fullscreen and sanitized clipboard writes) are granted silently.
   // Decisions are remembered per origin + permission for the session only.
   const silentPermissions = new Set(['fullscreen', 'clipboard-sanitized-write']);
+  // Chrome's default notification setting is quiet: sites do not get a big
+  // permission prompt just for calling Notification.requestPermission() and
+  // are denied unless the user explicitly enables notifications for the site.
+  const defaultBlockedPermissions = new Set(['notifications', 'push']);
   const permissionActions = {
     media: 'use your camera and microphone',
     audioCapture: 'use your microphone',
@@ -713,6 +717,10 @@ function ensureSession(partition) {
       callback(true);
       return;
     }
+    if (defaultBlockedPermissions.has(permission)) {
+      callback(false);
+      return;
+    }
     const originInfo = permissionOriginInfo(wc, details);
     const key = originInfo.key ? `${partitionKey}|${originInfo.key}|${permission}` : null;
     const remembered = key ? permissionDecisions.get(key) : null;
@@ -755,6 +763,7 @@ function ensureSession(partition) {
   ses.setPermissionRequestHandler((wc, permission, callback, details) => decidePermission(wc, permission, details, callback));
   ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
     if (silentPermissions.has(permission)) return true;
+    if (defaultBlockedPermissions.has(permission)) return false;
     const origin = normalizePermissionOrigin(requestingOrigin || (wc && wc.getURL()) || '');
     if (!origin) return false;
     return permissionDecisions.get(`${partitionKey}|${origin}|${permission}`) === 'allow';
@@ -2291,6 +2300,8 @@ class BrowserWindowController {
     }
 
     this.notifyState();
+    // Refresh any permission prompt so it only appears on its own tab.
+    this.sendPermissionPrompt();
     if (options.focusOmnibox) {
       this.focusShellOmnibox(true);
       // A newly attached WebContentsView can grab native focus milliseconds
@@ -2316,6 +2327,7 @@ class BrowserWindowController {
       this.activeTabId = null;
     }
     if (tab.wc) {
+      cancelPermissionRequests((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
     }
 
@@ -3333,9 +3345,13 @@ class BrowserWindowController {
 
   sendPermissionPrompt() {
     const req = this.activePermissionRequest;
+    // Chrome anchors permission prompts to the tab that requested them. Never
+    // leave another site's prompt floating over the active tab.
+    const active = this.activeTab();
+    const matchesActiveTab = Boolean(req && active && active.wc && req.wcId === active.wc.id);
     this.sendToShell({
       type: 'ui:permission-prompt',
-      prompt: req ? {
+      prompt: matchesActiveTab ? {
         id: req.id,
         origin: req.displayOrigin,
         action: req.action,

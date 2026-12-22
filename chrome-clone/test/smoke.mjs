@@ -846,22 +846,22 @@ async function main() {
     assertEqual(await versionTab.evaluate(`document.querySelector('#downloadUpdateBtn').hidden`), false, 'download update button shown');
     ok('Update service reports an available version from the configured feed');
 
-    // --- Chrome-style permission chip: allow notifications, block geolocation.
+    // --- Chrome default permissions: notification requests are quietly denied
+    // (no big prompt); geolocation still shows the Chrome-style permission chip.
     await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`http://127.0.0.1:${sitePort}/api/perms`)} }); true`);
     const permsTarget = await tabTarget(cdpPort, (item) => item.url.endsWith('/api/perms'), 'permissions test page');
     const permsTab = track(await connectTarget(permsTarget, 'permissions page'));
     await waitFor(async () => (await permsTab.evaluate(`typeof window.askNotify === 'function'`)) === true, { label: 'permissions page ready' });
     await permsTab.evaluate(`window.askNotify(); true`);
-    await waitFor(async () => (await shell.evaluate(`document.querySelector('#permissionPrompt').hidden === false`)) === true, { label: 'permission chip shown', timeout: 8000 });
-    const permissionTitle = await shell.evaluate(`document.querySelector('#permissionTitle').textContent`);
-    assert(permissionTitle.includes('wants to show notifications'), `permission chip title (${permissionTitle})`);
-    await shell.evaluate(`document.querySelector('#permissionAllow').click(); true`);
-    await waitFor(async () => (await permsTab.evaluate(`window.__permResult`)) === 'granted', { label: 'notification permission granted', timeout: 8000 });
+    await waitFor(async () => (await permsTab.evaluate(`window.__permResult`)) === 'denied', { label: 'notification permission quietly denied', timeout: 8000 });
+    assertEqual(await shell.evaluate(`document.querySelector('#permissionPrompt').hidden`), true, 'no notification permission prompt shown');
     await permsTab.evaluate(`window.askGeo(); true`);
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#permissionPrompt').hidden === false`)) === true, { label: 'geolocation permission chip shown', timeout: 8000 });
+    const permissionTitle = await shell.evaluate(`document.querySelector('#permissionTitle').textContent`);
+    assert(permissionTitle.includes('wants to know your location'), `permission chip title (${permissionTitle})`);
     await shell.evaluate(`document.querySelector('#permissionBlock').click(); true`);
     await waitFor(async () => (await permsTab.evaluate(`window.__geoResult`)) === 'denied', { label: 'geolocation permission blocked', timeout: 8000 });
-    ok('permission chip allows and blocks site permissions', permissionTitle);
+    ok('notifications are quietly denied like Chrome and permission chip blocks geolocation', permissionTitle);
 
     // --- Dangerous download prompt: executable is quarantined until Keep.
     await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}dangerous`)} }); true`);
