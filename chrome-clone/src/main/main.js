@@ -511,6 +511,7 @@ function popupWindowOptions(controller, features) {
       webSecurity: true,
       spellcheck: false,
       partition,
+      autoplayPolicy: 'document-user-activation-required',
     },
   };
   if (controller.win && !controller.win.isDestroyed()) options.parent = controller.win;
@@ -2105,6 +2106,7 @@ class BrowserWindowController {
         webSecurity: true,
         spellcheck: false,
         partition,
+        autoplayPolicy: 'document-user-activation-required',
       },
     });
     const wc = view.webContents;
@@ -4361,7 +4363,9 @@ class BrowserWindowController {
         await this.restoreTranslation(active);
         break;
       case 'window:new':
-        createBrowserWindow({ incognito: false });
+        // Chrome opens a New Tab Page in every new window, even when the
+        // browser itself is configured to continue where you left off.
+        createBrowserWindow({ incognito: false, restore: false });
         break;
       case 'window:new-url':
         createBrowserWindow({ incognito: false, initialUrl: payload.url || null });
@@ -4597,6 +4601,11 @@ app.commandLine.appendSwitch('enable-features', [
 ].join(','));
 app.commandLine.appendSwitch('disk-cache-size', String(512 * 1024 * 1024));
 app.commandLine.appendSwitch('media-cache-size', String(128 * 1024 * 1024));
+// Match desktop Chrome's default media policy: muted video may autoplay, but
+// audible media needs a user gesture on the page. Electron otherwise defaults
+// to no-user-gesture-required, which lets restored tabs, video links and
+// embedded players start playing with sound as soon as they open.
+app.commandLine.appendSwitch('autoplay-policy', 'document-user-activation-required');
 // Must be set before any session is created so every network request and
 // window default starts from the Chrome-compatible identity.
 try { app.userAgentFallback = userAgentForSession(); } catch { /* ignore */ }
