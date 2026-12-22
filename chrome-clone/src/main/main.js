@@ -1679,6 +1679,8 @@ class BrowserWindowController {
     this._overlayDetachedTabId = null;
     this._overlayFindWasAttached = false;
     this._overlaySnapshot = null;
+    this.htmlFullscreenTabId = null;
+    this._preHtmlFullscreenWindowFullScreen = false;
     this.permissionQueue = [];
     this.activePermissionRequest = null;
     this.dangerQueue = [];
@@ -1835,13 +1837,17 @@ class BrowserWindowController {
     const height = Math.max(0, bounds.height);
     const chromeHeight = this.chromeHeight();
     const tab = this.activeTab();
+    // HTML fullscreen (video players such as Netflix) and browser fullscreen
+    // (F11) both let the page cover the whole window, hiding the custom tab
+    // strip and toolbar just like Chrome.
+    const pageTop = this.win.isFullScreen() ? 0 : chromeHeight;
     if (tab && tab.view) {
       const palette = chromePalette(currentTheme(this), this.incognito);
       tab.view.setBounds({
         x: 0,
-        y: chromeHeight,
+        y: pageTop,
         width,
-        height: Math.max(0, height - chromeHeight),
+        height: Math.max(0, height - pageTop),
       });
       try { tab.view.setBackgroundColor(palette.page); } catch { /* ignore */ }
     }
@@ -1849,11 +1855,46 @@ class BrowserWindowController {
       const fw = Math.min(390, Math.max(280, width - 24));
       this.findView.setBounds({
         x: Math.max(8, width - fw - 12),
-        y: chromeHeight + 8,
+        y: pageTop + 8,
         width: fw,
         height: 56,
       });
     }
+  }
+
+  enterHtmlFullscreen(tab) {
+    if (!tab || !this.win || this.win.isDestroyed()) return;
+    if (this.htmlFullscreenTabId === tab.id) {
+      this.layout();
+      return;
+    }
+    this.htmlFullscreenTabId = tab.id;
+    this._preHtmlFullscreenWindowFullScreen = this.win.isFullScreen();
+    if (!this.win.isFullScreen()) this.win.setFullScreen(true);
+    this.layout();
+    this.notifyState();
+  }
+
+  leaveHtmlFullscreen(tab) {
+    if (!tab || this.htmlFullscreenTabId !== tab.id) return;
+    this.htmlFullscreenTabId = null;
+    const restoreFull = Boolean(this._preHtmlFullscreenWindowFullScreen);
+    this._preHtmlFullscreenWindowFullScreen = false;
+    if (!restoreFull && this.win && !this.win.isDestroyed() && this.win.isFullScreen()) {
+      this.win.setFullScreen(false);
+    }
+    this.layout();
+    this.notifyState();
+  }
+
+  exitHtmlFullscreenForTab(tab) {
+    if (!tab || this.htmlFullscreenTabId !== tab.id) return;
+    if (tab.wc && !tab.wc.isDestroyed()) {
+      try {
+        tab.wc.executeJavaScript('document.fullscreenElement && document.exitFullscreen ? document.exitFullscreen().catch(() => {}) : null').catch(() => {});
+      } catch { /* page going away */ }
+    }
+    this.leaveHtmlFullscreen(tab);
   }
 
   focusActive() {
@@ -2149,6 +2190,9 @@ class BrowserWindowController {
         spellcheck: false,
         partition,
         autoplayPolicy: 'document-user-activation-required',
+        // Keep background tabs rendering/timers alive so screen sharing from
+        // Discord or another tab does not turn black when switching tabs.
+        backgroundThrottling: false,
       },
     });
     const wc = view.webContents;
@@ -2301,6 +2345,12 @@ class BrowserWindowController {
   activateTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    // Leaving the tab that is currently in HTML fullscreen (for example via a
+    // keyboard shortcut) exits fullscreen first so the new tab gets the normal
+    // Chrome layout back.
+    if (this.htmlFullscreenTabId && this.htmlFullscreenTabId !== id) {
+      this.exitHtmlFullscreenForTab(this.tabs.get(this.htmlFullscreenTabId));
+    }
     // Any shell popup is dismissed by a tab switch. Closing the overlay first
     // re-attaches the previously hidden native view so the normal remove/add
     // logic below works on a consistent child list.
@@ -2344,6 +2394,7 @@ class BrowserWindowController {
   closeTab(id) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
     const index = this.tabOrder.indexOf(id);
     const wasActive = this.activeTabId === id;
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
@@ -2440,6 +2491,7 @@ class BrowserWindowController {
   closeTabSilently(id) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
     const wasActive = this.activeTabId === id;
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
@@ -2850,6 +2902,9 @@ class BrowserWindowController {
     const wc = tab.wc;
 
     wc.on('dom-ready', () => { injectChromeCompatIdentity(wc); });
+
+    wc.on('enter-html-full-screen', () => { this.enterHtmlFullscreen(tab); });
+    wc.on('leave-html-full-screen', () => { this.leaveHtmlFullscreen(tab); });
 
     wc.on('page-title-updated', (_event, title) => {
       if (!title) return;
@@ -3343,6 +3398,10 @@ class BrowserWindowController {
   }
 
   toggleFullscreen() {
+    if (this.htmlFullscreenTabId) {
+      this.exitHtmlFullscreenForTab(this.tabs.get(this.htmlFullscreenTabId));
+      return;
+    }
     this.win.setFullScreen(!this.win.isFullScreen());
   }
 
@@ -4699,7 +4758,12 @@ app.commandLine.appendSwitch('disable-features', [
   // paused until the user interacts, so disable that bypass as well.
   'MediaEngagementBypassAutoplayPolicies',
   'PreloadMediaEngagementData',
+  // Keep occluded/minimized windows painting so Discord/window screen shares
+  // do not go black when the user switches away from Rattle Chrome.
+  'CalculateNativeWinOcclusion',
 ].join(','));
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 // Network and browsing-speed tuning: HTTP/3/QUIC, larger HTTP/media caches,
 // parallel downloads, and Zstandard content decoding where sites support it.
 app.commandLine.appendSwitch('enable-quic');
