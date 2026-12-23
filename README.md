@@ -56,7 +56,9 @@ Read this before anything else in this repository.
     is open (pending briefly if Chrome is open). Sync runs automatically at startup and is
     controlled in Settings → You and Google with a toggle and **Sync now** button.
   - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
-    Bookmarks and New Tab shortcuts; the offline letter circle is now only the fallback.
+    Bookmarks and New Tab shortcuts; restored session tabs reuse cached icons immediately and
+    missing/dead-site icons fall back to a crisp deterministic coloured initial tile (never the
+    grey outline globe) on tabs, bookmarks and tab search.
   - **In-browser permission chip** — camera/microphone, notifications, location, etc. show a
     Chrome-style chip inside the browser chrome instead of a native dialog.
   - **Tab compression** — tabs shrink smoothly from 240 px down to 46 px before the strip
@@ -89,8 +91,10 @@ Read this before anything else in this repository.
     Memory Saver discards idle background tabs after 2 minutes, or sooner when total private
     memory exceeds a 560 MB soft budget (skipping the active, audible, error and safety-warning
     tabs), and keeps up to 40 back/forward history entries per sleeping tab; state updates are
-    coalesced (16 ms) and bookmark/favicon collections are only re-sent when they change;
-    session/profile writes are skipped when nothing changed; Chrome profile watching skips
+    coalesced (16 ms), bookmark/favicon collections are only re-sent when they change, the tab
+    strip reconciles DOM nodes in place instead of rebuilding on title/favicon/audio changes,
+    and toolbar avatar/extension/media popup rendering is signature-guarded to avoid flicker
+    and forced layout work; session/profile writes are skipped when nothing changed; Chrome profile watching skips
     unchanged profiles; favicon import reads metadata first and only decodes the icons actually
     used; Chrome favicons are size-capped while streaming; popup snapshots use JPEG; caches and
     permission decisions are bounded; and per-keystroke omnibox suggestions use the parity-tested
@@ -483,8 +487,9 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
   - Google Suggest (`https://suggestqueries.google.com/complete/search`) while typing in the
     omnibox, when the input resolves to a search and the network answers within 1.4 s.
   - **Favicons** are fetched directly from the site (`<origin>/favicon.ico` or the page's
-    `<link rel="icon">`) and cached as `data:` URLs in `profile.json`; History, bookmarks and
-    New Tab shortcuts fall back to deterministic offline letter circles when no icon is
+    `<link rel="icon">`) and Chrome's local `Favicons` database is imported for bookmarks;
+    icons are cached as `data:` URLs in `profile.json`; tabs, bookmarks, History and New Tab
+    shortcuts fall back to deterministic offline coloured initial tiles when no icon is
     cached. No third-party favicon service is contacted.
   - **Translate** sends the page's visible text nodes to
     `https://translate.googleapis.com/translate_a/single` (overridable with

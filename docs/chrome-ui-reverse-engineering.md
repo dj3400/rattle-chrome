@@ -184,7 +184,7 @@ claimed as pixel measurements.
 | Zoom chip | 24 px high, 8 px radius, shown only when zoom ≠ 100 % |
 | Profile pill | 32 px high, 999 px radius, `#d3e3fd` with `#041e49` text (light), `#004a77` with `#c2e7ff` text (dark), 12 px label |
 | Bookmarks bar | 34 px bar; 28 px chips with 6 px radius, 180 px max width, 12 px text; 28 px "All bookmarks" button |
-| Text colors | Light: `#1f1f1f` primary, `#5f6368` secondary, `#3c4043` inactive tab text. Dark: `#e3e3e3` primary/active tab, `#9aa0a6` secondary, `#d3d3d3` inactive tab text. Restored session tabs reuse the saved/cached site favicon so they do not fall back to a grey generic globe |
+| Text colors | Light: `#1f1f1f` primary, `#5f6368` secondary, `#3c4043` inactive tab text. Dark: `#e3e3e3` primary/active tab, `#9aa0a6` secondary, `#d3d3d3` inactive tab text. Restored session tabs reuse the saved/cached site favicon; missing or dead-site icons fall back to a deterministic coloured initial tile rather than a grey outline globe |
 | Accent and selection | Accent `#0b57d0` (light) / `#a8c7fa` (dark); selected row `#e8f0fe` / `#3c4043`; hover `rgba(31,31,31,0.08)` / `rgba(232,232,232,0.09)` |
 | Main menu | 306 px wide, 12 px radius, 34 px items, 36 px zoom row, 12 px shortcut hints |
 | Downloads bubble | 364 px wide, 12 px radius, 440 px max height, 32 px icon tile, 3 px progress bar |
@@ -369,8 +369,11 @@ Rattle Chrome is a desktop prototype, not a hardened browser. The model it does 
 - `file:` URLs can be opened by typing them or following `file:` links; there is no
   additional local-file warning.
 - Favicons are fetched directly from the sites visited and cached as `data:` URLs in the
-  profile (`favicons`); History/bookmark rows and New Tab shortcuts show the cached icon or
-  fall back to deterministic offline letter circles. No third-party favicon service is used.
+  profile (`favicons`); History/bookmark rows, tabs and New Tab shortcuts show the cached icon
+  or fall back to deterministic offline coloured initial tiles. The tab strip reconciles its
+  DOM nodes in place and skips layout reads during title/favicon/audio-only state updates, so
+  loading pages and switching tabs do not rebuild or flicker the strip. No third-party favicon
+  service is used.
 - Preloads duplicate IPC channel names as string literals because sandboxed preloads cannot
   `require` local modules; the unused `shell:context`/`tab:state` declarations were removed
   from `protocol.js`.

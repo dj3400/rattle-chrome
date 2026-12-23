@@ -380,6 +380,44 @@ html[data-theme="dark"] .app {
   display: block;
 }
 
+.favicon-letter {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  text-transform: uppercase;
+  user-select: none;
+  overflow: hidden;
+}
+
+.media-art .favicon-letter {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.tab-favicon .favicon-letter,
+.bookmark-chip .favicon-letter,
+.bookmark-overflow-item .favicon-letter,
+.tab-search-row .favicon-letter {
+  flex: none;
+  width: 16px;
+  min-width: 16px;
+  height: 16px;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
 .tab-favicon .loading-ring {
   width: 14px;
   height: 14px;

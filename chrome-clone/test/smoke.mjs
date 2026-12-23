@@ -497,6 +497,8 @@ async function main() {
     await shell.evaluate(`document.querySelector('#bookmarkStar').click()`);
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#bookmarkStar').classList.contains('bookmarked')`)) === true, { label: 'bookmark star active' });
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.bookmark-chip')].some((node) => node.textContent.includes('Smoke Second'))`)) === true, { label: 'bookmark bar chip appears' });
+    const bookmarkIcons = await shell.evaluate(`[...document.querySelectorAll('.bookmark-favicon')].map((node) => ({ globe: Boolean(node.querySelector('use[href="#i-globe"]')), img: Boolean(node.querySelector('img')), letter: Boolean(node.querySelector('.favicon-letter')) }))`);
+    assert(bookmarkIcons.length > 0 && bookmarkIcons.every((icon) => !icon.globe && (icon.img || icon.letter)), 'bookmark bar icons use favicons or letter tiles, never the line globe');
     await focusOmniboxViaShortcut(shell, tab);
     await navigateViaOmnibox(shell, 'chrome://bookmarks/');
     let bookmarksTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://bookmarks'), 'bookmarks target');

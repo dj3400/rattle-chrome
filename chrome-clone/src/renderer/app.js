@@ -97,7 +97,10 @@
   let bookmarkOverflowOpen = false;
   let overflowBookmarks = [];
   let draggedTabId = null;
-  let tabsSignature = '';
+  let tabLayoutKey = '';
+  let accountSignature = null;
+  let extensionActionsSignature = null;
+  let mediaBubbleSignature = null;
   let bookmarksSignature = null;
   let toastTimer = null;
   let lastActiveTabId = null;
@@ -168,16 +171,47 @@
     return map[host] || 'i-info';
   }
 
+  // Chrome-like site icon fallback: when a site or dead bookmark has no
+  // cached favicon, show a crisp coloured initial tile instead of a grey
+  // outline globe. The colour is deterministic per host so icons stay stable.
+  const FALLBACK_FAVICON_COLORS = ['#1a73e8', '#d93025', '#188038', '#e37400', '#9334e6', '#007b83', '#c5221f', '#3949ab', '#00897b', '#6d4c41'];
+  function fallbackFaviconColor(seed) {
+    let hash = 0;
+    for (let i = 0; i < seed.length; i += 1) hash = (Math.imul(hash, 31) + seed.charCodeAt(i)) >>> 0;
+    return FALLBACK_FAVICON_COLORS[hash % FALLBACK_FAVICON_COLORS.length];
+  }
+  function firstFaviconLetter(value) {
+    for (const ch of Array.from(String(value || '').trim())) {
+      if (/[\p{L}\p{N}]/u.test(ch)) return ch.toUpperCase();
+    }
+    return '';
+  }
+  function fallbackFaviconLetter(text, url, extraClass = '') {
+    const host = hostOf(url || '').replace(/^www\./i, '');
+    const seed = host || String(text || '?');
+    const letter = firstFaviconLetter(seed) || firstFaviconLetter(text) || '?';
+    const badge = el('span', `favicon-letter${extraClass ? ` ${extraClass}` : ''}`, letter);
+    badge.style.backgroundColor = fallbackFaviconColor(seed);
+    badge.setAttribute('aria-hidden', 'true');
+    badge.title = '';
+    return badge;
+  }
+
   function faviconFor(tab, wrapClass) {
     const wrap = el('span', wrapClass);
     const fallback = () => {
       wrap.textContent = '';
-      wrap.appendChild(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-info' : 'i-globe', wrapClass === 'tab-favicon' ? 'icon icon-16' : 'icon'));
+      if (tab.isInternal) {
+        wrap.appendChild(svgIcon(internalIconFor(tab) || 'i-info', wrapClass === 'tab-favicon' ? 'icon icon-16' : 'icon'));
+      } else {
+        wrap.appendChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url));
+      }
     };
     if (tab.favicon) {
       const img = document.createElement('img');
       img.alt = '';
       img.draggable = false;
+      img.decoding = 'async';
       img.src = tab.favicon;
       img.addEventListener('error', fallback, { once: true });
       wrap.appendChild(img);
@@ -396,7 +430,6 @@
     renderExtensionActions();
     renderAccount();
     updateSnapshotPosition();
-    if (mediaOpen) renderMediaBubble();
     if (translateOpen) resetTranslateForTab(activeTab());
 
     const active = activeTab();
@@ -427,8 +460,11 @@
   function renderExtensionActions() {
     const host = $('extensionActions');
     if (!host) return;
-    host.textContent = '';
     const exts = state && Array.isArray(state.extensions) ? state.extensions : [];
+    const signature = exts.map((ext) => `${ext && ext.id}~${ext && ext.enabled ? 1 : 0}~${ext && ext.hasAction ? 1 : 0}~${ext && ext.actionTitle || ''}~${ext && ext.actionIcon || ''}`).join('|');
+    if (signature === extensionActionsSignature) return;
+    extensionActionsSignature = signature;
+    host.textContent = '';
     for (const ext of exts) {
       if (!ext || !ext.enabled || !ext.hasAction || !ext.actionIcon) continue;
       const btn = document.createElement('button');
@@ -453,6 +489,13 @@
   function renderAccount() {
     if (!profileAvatar) return;
     const account = state && !state.incognito ? state.account : null;
+    const signature = state && state.incognito
+      ? 'incognito'
+      : account
+        ? `in~${account.name || ''}~${account.email || ''}~${account.picture || ''}`
+        : 'out';
+    if (signature === accountSignature) return;
+    accountSignature = signature;
     const fallback = () => {
       profileAvatar.textContent = '';
       if (account) {
@@ -536,107 +579,170 @@
     }
   }
 
+  function tabFaviconKey(tab) {
+    if (tab.isLoading && !tab.isPinned) return 'loading';
+    return `${tab.isInternal ? tab.actualUrl || '' : ''}|${tab.favicon || ''}`;
+  }
+
+  function tabFaviconElement(tab) {
+    if (tab.isLoading && !tab.isPinned) {
+      const wrap = el('span', 'tab-favicon');
+      wrap.appendChild(el('span', 'loading-ring'));
+      return wrap;
+    }
+    return faviconFor(tab, 'tab-favicon');
+  }
+
+  function syncTabFavicon(node, tab) {
+    const key = tabFaviconKey(tab);
+    if (node._rattleFaviconKey === key) return;
+    node._rattleFaviconKey = key;
+    const wrap = tabFaviconElement(tab);
+    const previous = node.querySelector(':scope > .tab-favicon');
+    if (previous) previous.replaceWith(wrap);
+    else node.insertBefore(wrap, node.firstChild);
+  }
+
+  function syncTabNode(node, tab) {
+    const url = tab.actualUrl || tab.url || '';
+    const titleText = tab.title || '';
+    if (node.dataset.url !== url) node.dataset.url = url;
+    const selected = tab.active ? 'true' : 'false';
+    if (node.getAttribute('aria-selected') !== selected) node.setAttribute('aria-selected', selected);
+    node.classList.toggle('active', Boolean(tab.active));
+    node.classList.toggle('pinned', Boolean(tab.isPinned));
+    node.classList.toggle('audible', Boolean(tab.isAudible));
+    node.classList.toggle('muted', Boolean(tab.muted));
+    if (node.title !== titleText) node.title = titleText;
+    if (!tab.isPinned) {
+      const displayTitle = titleText || hostOf(tab.url) || 'New Tab';
+      if (node._titleEl && node._titleEl.textContent !== displayTitle) node._titleEl.textContent = displayTitle;
+      if (node._closeEl) {
+        const closeLabel = `Close ${titleText || 'tab'}`;
+        if (node._closeEl.getAttribute('aria-label') !== closeLabel) node._closeEl.setAttribute('aria-label', closeLabel);
+      }
+    }
+    syncTabFavicon(node, tab);
+  }
+
+  function buildTabNode(tab) {
+    const tabId = tab.id;
+    const node = el('div', 'tab');
+    node.dataset.id = tabId;
+    node.dataset.pinned = tab.isPinned ? '1' : '0';
+    node.setAttribute('role', 'tab');
+    node.draggable = true;
+    node._rattleFaviconKey = null;
+
+    node.appendChild(tabFaviconElement(tab));
+    node._rattleFaviconKey = tabFaviconKey(tab);
+
+    if (!tab.isPinned) {
+      const titleEl = el('span', 'tab-title', tab.title || hostOf(tab.url) || 'New Tab');
+      node.appendChild(titleEl);
+      node._titleEl = titleEl;
+      const audio = el('span', 'tab-audio');
+      audio.appendChild(svgIcon('i-volume', 'icon icon-14'));
+      node.appendChild(audio);
+      const close = el('button', 'tab-close');
+      close.type = 'button';
+      close.title = 'Close tab';
+      close.setAttribute('aria-label', `Close ${tab.title || 'tab'}`);
+      close.appendChild(svgIcon('i-close', 'icon icon-14'));
+      close.addEventListener('click', (event) => {
+        event.stopPropagation();
+        api.command({ type: 'tab:close', id: tabId });
+      });
+      close.addEventListener('dblclick', (event) => event.stopPropagation());
+      node.appendChild(close);
+      node._closeEl = close;
+    }
+
+    node.addEventListener('click', () => {
+      if (tabId !== state.activeTabId) {
+        closePopups();
+        api.command({ type: 'tab:activate', id: tabId });
+      }
+    });
+    node.addEventListener('auxclick', (event) => {
+      if (event.button === 1) {
+        event.preventDefault();
+        api.command({ type: 'tab:close', id: tabId });
+      }
+    });
+    node.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      openTabContextMenu(tabId, event.clientX, event.clientY);
+    });
+    node.addEventListener('dragstart', (event) => {
+      draggedTabId = tabId;
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', tabId);
+      setTimeout(() => node.classList.add('dragging'), 0);
+    });
+    node.addEventListener('dragover', (event) => {
+      if (!draggedTabId || draggedTabId === tabId) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      clearDropIndicators();
+      const rect = node.getBoundingClientRect();
+      node.classList.add(event.clientX < rect.left + rect.width / 2 ? 'drop-before' : 'drop-after');
+    });
+    node.addEventListener('drop', (event) => {
+      if (!draggedTabId || draggedTabId === tabId) return;
+      event.preventDefault();
+      const after = node.classList.contains('drop-after');
+      completeTabDrop(tabId, after);
+    });
+    node.addEventListener('dragend', () => {
+      node.classList.remove('dragging');
+      clearDropIndicators();
+      draggedTabId = null;
+    });
+
+    syncTabNode(node, tab);
+    return node;
+  }
+
   function renderTabs() {
-    const signature = state.tabs.map((tab) => [
-      tab.id, tab.title, tab.favicon, tab.active ? 1 : 0, tab.isPinned ? 1 : 0,
-      tab.isLoading ? 1 : 0, tab.isAudible ? 1 : 0, tab.muted ? 1 : 0,
-      tab.isInternal ? tab.actualUrl : '',
-    ].join('~')).join('|');
-
-    // Keep drag indicator classes when the structure has not changed.
-    if (signature === tabsSignature) {
-      updateTabWidths();
-      if (translateOpen) resetTranslateForTab(activeTab());
-      return;
+    if (!state) return;
+    const tabs = state.tabs || [];
+    // Reconcile tab nodes in place instead of rebuilding the strip. Title,
+    // favicon, loading and audible updates now only touch the changed tab,
+    // which removes flicker/stutter during page loads and tab switching.
+    const existing = new Map();
+    for (const child of Array.from(tabstrip.children)) {
+      const id = child.dataset && child.dataset.id;
+      if (id) existing.set(id, child);
+      else child.remove();
     }
-    tabsSignature = signature;
-    tabstrip.textContent = '';
-
-    for (const tab of state.tabs) {
-      const node = el('div', 'tab');
-      node.dataset.id = tab.id;
-      node.dataset.url = tab.actualUrl || tab.url || '';
-      node.setAttribute('role', 'tab');
-      node.setAttribute('aria-selected', tab.active ? 'true' : 'false');
-      node.draggable = true;
-      node.title = tab.title;
-      if (tab.active) node.classList.add('active');
-      if (tab.isPinned) node.classList.add('pinned');
-      if (tab.isAudible) node.classList.add('audible');
-      if (tab.muted) node.classList.add('muted');
-
-      if (tab.isLoading && !tab.isPinned) {
-        const wrap = el('span', 'tab-favicon');
-        wrap.appendChild(el('span', 'loading-ring'));
-        node.appendChild(wrap);
+    const seen = new Set();
+    for (let index = 0; index < tabs.length; index += 1) {
+      const tab = tabs[index];
+      seen.add(tab.id);
+      let node = existing.get(tab.id) || null;
+      const pinnedMatches = node && (node.dataset.pinned === '1') === Boolean(tab.isPinned);
+      if (!node || !pinnedMatches) {
+        const fresh = buildTabNode(tab);
+        if (node && node.parentNode === tabstrip) node.replaceWith(fresh);
+        node = fresh;
       } else {
-        node.appendChild(faviconFor(tab, 'tab-favicon'));
+        syncTabNode(node, tab);
       }
-
-      if (!tab.isPinned) {
-        node.appendChild(el('span', 'tab-title', tab.title || hostOf(tab.url) || 'New Tab'));
-        const audio = el('span', 'tab-audio');
-        audio.appendChild(svgIcon('i-volume', 'icon icon-14'));
-        node.appendChild(audio);
-        const close = el('button', 'tab-close');
-        close.type = 'button';
-        close.title = 'Close tab';
-        close.setAttribute('aria-label', `Close ${tab.title || 'tab'}`);
-        close.appendChild(svgIcon('i-close', 'icon icon-14'));
-        close.addEventListener('click', (event) => {
-          event.stopPropagation();
-          api.command({ type: 'tab:close', id: tab.id });
-        });
-        close.addEventListener('dblclick', (event) => event.stopPropagation());
-        node.appendChild(close);
-      }
-
-      node.addEventListener('click', () => {
-        if (tab.id !== state.activeTabId) {
-          closePopups();
-          api.command({ type: 'tab:activate', id: tab.id });
-        }
-      });
-      node.addEventListener('auxclick', (event) => {
-        if (event.button === 1) {
-          event.preventDefault();
-          api.command({ type: 'tab:close', id: tab.id });
-        }
-      });
-      node.addEventListener('contextmenu', (event) => {
-        event.preventDefault();
-        openTabContextMenu(tab.id, event.clientX, event.clientY);
-      });
-      node.addEventListener('dragstart', (event) => {
-        draggedTabId = tab.id;
-        event.dataTransfer.effectAllowed = 'move';
-        event.dataTransfer.setData('text/plain', tab.id);
-        setTimeout(() => node.classList.add('dragging'), 0);
-      });
-      node.addEventListener('dragover', (event) => {
-        if (!draggedTabId || draggedTabId === tab.id) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = 'move';
-        clearDropIndicators();
-        const rect = node.getBoundingClientRect();
-        node.classList.add(event.clientX < rect.left + rect.width / 2 ? 'drop-before' : 'drop-after');
-      });
-      node.addEventListener('drop', (event) => {
-        if (!draggedTabId || draggedTabId === tab.id) return;
-        event.preventDefault();
-        const after = node.classList.contains('drop-after');
-        completeTabDrop(tab.id, after);
-      });
-      node.addEventListener('dragend', () => {
-        node.classList.remove('dragging');
-        clearDropIndicators();
-        draggedTabId = null;
-      });
-
-      tabstrip.appendChild(node);
+      const current = tabstrip.children[index] || null;
+      if (current !== node) tabstrip.insertBefore(node, current);
     }
-
-    updateTabWidths();
+    for (const [id, node] of existing) {
+      if (!seen.has(id) && node.parentNode === tabstrip) node.remove();
+    }
+    // Width/scroll geometry only depends on tab order, pinning, active tab and
+    // window width. Skip forced layout reads while titles/favicons/audio change.
+    const layoutKey = `${window.innerWidth}|${state.activeTabId}|${tabs.map((tab) => `${tab.id}:${tab.isPinned ? 1 : 0}`).join(',')}`;
+    if (layoutKey !== tabLayoutKey) {
+      tabLayoutKey = layoutKey;
+      updateTabWidths();
+    }
+    if (translateOpen) resetTranslateForTab(activeTab());
   }
 
   function clearDropIndicators() {
@@ -690,9 +796,8 @@
     homeBtn.hidden = !(state.settings && state.settings.showHomeButton === true);
     translateBtn.hidden = !(tab && tab.canTranslate);
 
-    updateOmniboxDecorations();
-
     if (!omniboxFocused) syncOmniboxFromActive();
+    else updateOmniboxDecorations();
 
     // Chrome only shows the Extensions puzzle button when extensions are
     // installed, and only shows the media controls button while media is
@@ -719,7 +824,8 @@
       downloadsBadge.hidden = true;
     }
 
-    document.title = tab ? `${tab.title || 'New Tab'} - Rattle Chrome` : 'Rattle Chrome';
+    const windowTitle = tab ? `${tab.title || 'New Tab'} - Rattle Chrome` : 'Rattle Chrome';
+    if (document.title !== windowTitle) document.title = windowTitle;
   }
 
   function syncOmniboxFromActive() {
@@ -744,13 +850,15 @@
 
   function updatePlaceholder() {
     const tab = activeTab();
+    let placeholder;
     if (omniboxFocused && tab && tab.isNewTab && omniboxInput.value === '') {
-      omniboxInput.placeholder = 'Press Tab then enter to ask AI Mode';
+      placeholder = 'Press Tab then enter to ask AI Mode';
     } else {
       const names = { google: 'Google', bing: 'Bing', duckduckgo: 'DuckDuckGo', yahoo: 'Yahoo', ecosia: 'Ecosia', brave: 'Brave' };
       const engine = (state.settings && state.settings.searchEngine) || 'google';
-      omniboxInput.placeholder = `Search ${names[engine] || 'Google'} or type a URL`;
+      placeholder = `Search ${names[engine] || 'Google'} or type a URL`;
     }
+    if (omniboxInput.placeholder !== placeholder) omniboxInput.placeholder = placeholder;
   }
 
   function updateOmniboxDecorations() {
@@ -1118,36 +1226,47 @@
   function renderMediaBubble() {
     if (!mediaOpen || !state) {
       mediaBubble.hidden = true;
+      mediaBubbleSignature = null;
       return;
     }
     const tabs = (state.tabs || []).filter((tab) => tab && tab.isAudible);
     if (tabs.length === 0) {
       mediaOpen = false;
       mediaBubble.hidden = true;
+      mediaBubbleSignature = null;
       return;
     }
-    mediaBubble.hidden = false;
-    mediaBubble.textContent = '';
+    let right = 8;
     try {
       const rect = mediaBtn.getBoundingClientRect();
-      mediaBubble.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+      right = Math.max(8, Math.round(window.innerWidth - rect.right));
     } catch { /* ignore */ }
+    const signature = `${right}:${window.innerWidth}:${tabs.map((tab) => `${tab.id}~${tab.title || ''}~${tab.favicon || ''}~${tab.muted ? 1 : 0}~${tab.isInternal ? tab.actualUrl || '' : ''}`).join('|')}`;
+    mediaBubble.hidden = false;
+    if (signature === mediaBubbleSignature) return;
+    mediaBubbleSignature = signature;
+    mediaBubble.textContent = '';
+    mediaBubble.style.right = `${right}px`;
     const head = el('div', 'media-head');
     head.appendChild(el('span', '', 'Media controls'));
     mediaBubble.appendChild(head);
     for (const tab of tabs) {
       const row = el('div', 'media-row');
       const art = el('span', 'media-art');
+      const mediaFallback = () => {
+        art.textContent = '';
+        if (tab.isInternal) art.appendChild(svgIcon(internalIconFor(tab) || 'i-media', 'icon icon-20'));
+        else art.appendChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url));
+      };
       if (tab.favicon) {
         const img = document.createElement('img');
         img.alt = '';
+        img.decoding = 'async';
         img.src = tab.favicon;
-        img.addEventListener('error', () => {
-          img.replaceWith(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-media' : 'i-globe', 'icon icon-20'));
-        }, { once: true });
+        img.addEventListener('error', mediaFallback, { once: true });
         art.appendChild(img);
       } else {
-        art.appendChild(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-media' : 'i-globe', 'icon icon-20'));
+        mediaFallback();
       }
       row.appendChild(art);
       const meta = el('div', 'media-meta');
@@ -1262,12 +1381,13 @@
       : '';
     const fallback = () => {
       wrap.textContent = '';
-      wrap.appendChild(svgIcon('i-globe', 'icon icon-16'));
+      wrap.appendChild(fallbackFaviconLetter(bookmark.title, bookmark.url));
     };
     if (/^data:image\//i.test(data)) {
       const img = document.createElement('img');
       img.alt = '';
       img.draggable = false;
+      img.decoding = 'async';
       img.src = data;
       img.addEventListener('error', fallback, { once: true });
       wrap.appendChild(img);
@@ -1363,10 +1483,12 @@
         if (bp !== null) return 1;
         return (Number(b.dateAdded) || 0) - (Number(a.dateAdded) || 0);
       });
-    const faviconSig = Object.keys(state.favicons || {})
-      .sort()
-      .map((key) => `${key}:${String(state.favicons[key] || '').length}`)
-      .join(',');
+    const faviconSig = Number.isFinite(state.collectionsVersion)
+      ? `v${state.collectionsVersion}`
+      : Object.keys(state.favicons || {})
+        .sort()
+        .map((key) => `${key}:${String(state.favicons[key] || '').length}`)
+        .join(',');
     const signature = `${barBookmarks.map((item) => `${item.id}~${item.title}~${item.url}~${item.folder}`).join('|')}#${faviconSig}`;
     if (!force && signature === bookmarksSignature) return;
     bookmarksSignature = signature;
@@ -1890,14 +2012,21 @@
       const row = el('button', 'tab-search-row');
       row.type = 'button';
       if (index === tabSearchSelected) row.classList.add('selected');
+      const tabSearchFallback = () => {
+        if (tab.isInternal) row.replaceChild(svgIcon(internalIconFor(tab) || 'i-info', 'icon icon-16'), row.firstChild);
+        else row.replaceChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url), row.firstChild);
+      };
       if (tab.favicon) {
         const img = document.createElement('img');
         img.alt = '';
+        img.decoding = 'async';
         img.src = tab.favicon;
-        img.addEventListener('error', () => img.replaceWith(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-info' : 'i-globe', 'icon icon-16')), { once: true });
+        img.addEventListener('error', tabSearchFallback, { once: true });
         row.appendChild(img);
+      } else if (tab.isInternal) {
+        row.appendChild(svgIcon(internalIconFor(tab) || 'i-info', 'icon icon-16'));
       } else {
-        row.appendChild(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-info' : 'i-globe', 'icon icon-16'));
+        row.appendChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url));
       }
       row.appendChild(el('span', '', tab.title || tab.url));
       if (tab.id === state.activeTabId) row.appendChild(el('em', '', 'Current tab'));
@@ -2124,7 +2253,11 @@
   window.addEventListener('resize', () => {
     if (contextMenuOpen) hideContextMenu();
     if (bookmarkOverflowOpen) hideBookmarkOverflow();
-    if (state) renderBookmarksBar(true);
+    if (state) {
+      renderBookmarksBar(true);
+      tabLayoutKey = '';
+      updateTabWidths();
+    }
   });
 
   document.addEventListener('keydown', (event) => {

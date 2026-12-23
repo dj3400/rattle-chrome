@@ -3587,6 +3587,7 @@ class BrowserWindowController {
 
   tabState(tab) {
     const url = tab.error ? tab.error.url : tab.actualUrl;
+    const bookmarkUrl = this.currentUrlFor(tab);
     return {
       id: tab.id,
       title: tab.title || hostOf(url) || 'New Tab',
@@ -3603,8 +3604,8 @@ class BrowserWindowController {
       hasError: Boolean(tab.error),
       isInternal: urlTools.isInternalUrl(tab.actualUrl),
       isNewTab: /^rattle:\/\/newtab/i.test(tab.actualUrl),
-      isBookmarked: Boolean(store.findBookmark(this.currentUrlFor(tab))),
-      canBookmark: /^(https?:|file:)/i.test(this.currentUrlFor(tab)),
+      isBookmarked: Boolean(store.findBookmark(bookmarkUrl)),
+      canBookmark: /^(https?:|file:)/i.test(bookmarkUrl),
       canTranslate: /^https?:/i.test(url) && store.settings.offerToTranslate !== false,
       translatedLang: tab.translatedLang || null,
       active: tab.id === this.activeTabId,
@@ -3615,6 +3616,7 @@ class BrowserWindowController {
     const theme = currentTheme(this);
     const active = this.activeTab();
     const includeCollections = this._sentCollectionsVersion !== store.collectionsVersion;
+    const allDownloads = this.allDownloads();
     const state = {
       windowId: this.id,
       incognito: this.incognito,
@@ -3622,8 +3624,9 @@ class BrowserWindowController {
       activeTabId: this.activeTabId,
       tabs: this.tabOrder.map((id) => this.tabState(this.tabs.get(id))).filter(Boolean),
       bookmarksBar: Boolean(store.settings.bookmarksBar),
-      downloads: this.allDownloads().slice(0, 6),
-      activeDownloads: this.allDownloads().filter((item) => item.state === 'progressing').length,
+      collectionsVersion: store.collectionsVersion,
+      downloads: allDownloads.slice(0, 6),
+      activeDownloads: allDownloads.filter((item) => item.state === 'progressing').length,
       settings: { ...store.settings },
       account: this.incognito ? null : (store.data.account ? { ...store.data.account } : null),
       sync: syncPublicState(),
