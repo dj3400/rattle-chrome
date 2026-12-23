@@ -143,9 +143,9 @@ value in Rattle Chrome's source.
 | Item | Chrome 159 reference | Rattle Chrome clone | Where the clone value lives |
 |---|---|---|---|
 | Light tab strip | `#d3e3fd` | `#d3e3fd` | `--tabstrip` (light) in `styles.css`; `chromePalette('light')` in `main.js` |
-| Dark tab strip | `#000000` | `#000000` | `html[data-theme="dark"] --tabstrip`; `chromePalette('dark')` |
+| Dark tab strip | `#1f2020` | `#1f2020` | `html[data-theme="dark"] --tabstrip`; `chromePalette('dark')` |
 | Light toolbar | `#ffffff` | `#ffffff` | `--toolbar` (light) |
-| Dark toolbar | `#353535` | `#353535` | `--toolbar` (dark); bookmarks bar shares it with a `#636363` bottom edge |
+| Dark toolbar | `#3c3c3c` | `#3c3c3c` | `--toolbar` (dark); bookmarks bar shares it with a `#636363` bottom edge |
 | Divider under toolbar | `#e1e3e1` | `#e1e3e1` (light) | `--divider` (light); dark uses `#444746`, a clone choice |
 | Tab strip / title bar height | 40 px | 40 px | `TAB_STRIP_HEIGHT`; `.titlebar`, `.tabstrip` |
 | Tab size | 240 × 34 px | 240 × 34 px | `.tab` (`width`/`flex-basis` 240 px, `height` 34 px) |
@@ -177,12 +177,12 @@ claimed as pixel measurements.
 | Element | Clone value |
 |---|---|
 | Tab shape | 9 px top corner radius, 12 px/16 px label (active tab weight 500), 16 px favicon, 20 px close button (14 px icon), 1 px side margins, 48 px when pinned |
-| Tab strip buttons | 34 px tab-search button, 32 px new-tab button; tab strip scrolls horizontally instead of compressing tabs |
+| Tab strip buttons | 28 px tinted tab-search button, 28 px new-tab button; unpinned tabs compress from 240 px down to 46 px before the strip scrolls horizontally |
 | Navigation buttons | 34 px circles with 20 px icons |
-| Omnibox | Fully rounded pill (999 px radius), 2 px transparent border; light: `#f1f3f4` background, hover `#e9eaeb`, focused `#ffffff` with `#0b57d0` border; dark: `#222326` / `#2a2b2e` / `#222326` with `#a8c7fa` border; 14 px input text; 28 px leading and trailing icon buttons |
-| Ask Gemini pill | In the title bar beside the window controls; 28 px high, 999 px radius, `#e8f0fe` (light) / `#273f43` (dark), gradient sparkle, 12 px medium label |
+| Omnibox | Fully rounded pill (999 px radius), 2 px transparent border; light: `#f1f3f4` background, hover `#e9eaeb`, focused `#ffffff` with `#0b57d0` border; dark: `#353535` / `#444746` / `#3c3c3c` with `#a8c7fa` border; 14 px input text; 28 px leading and trailing icon buttons |
+| AI Mode chip | Shown inside the focused New Tab omnibox with the "Press Tab then enter to ask AI Mode" placeholder; there is no separate Ask Gemini pill in the title bar, matching the Chrome 159 capture |
 | Zoom chip | 24 px high, 8 px radius, shown only when zoom ≠ 100 % |
-| Profile pill | 32 px high, 999 px radius, `#d3e3fd` with `#041e49` text (light), `#004a77` with `#c2e7ff` text (dark), 13 px label |
+| Profile pill | 32 px high, 999 px radius, `#d3e3fd` with `#041e49` text (light), `#004a77` with `#c2e7ff` text (dark), 12 px label |
 | Bookmarks bar | 34 px bar; 28 px chips with 6 px radius, 180 px max width, 12 px text; 28 px "All bookmarks" button |
 | Text colors | Light: `#1f1f1f` primary, `#5f6368` secondary, `#3c4043` inactive tab text. Dark: `#e3e3e3`, `#9aa0a6`, `#b7b7b7` |
 | Accent and selection | Accent `#0b57d0` (light) / `#a8c7fa` (dark); selected row `#e8f0fe` / `#3c4043`; hover `rgba(31,31,31,0.08)` / `rgba(232,232,232,0.09)` |
@@ -215,7 +215,8 @@ the product.
 | Omnibox resolution | Implemented | Rattle-dialect core binary with JS fallback; URL / search / internal-page classification, scheme defaulting, UTF-8 percent encoding. Covered by unit + parity tests. |
 | Omnibox suggestions | Approximation | Local history (5), bookmarks (3), Google Suggest (online, 1.4 s timeout, only for search-like input), URL row; 10-row cap, arrow/Tab/Enter/Escape navigation. Simpler ranking than Chrome; no rich suggestions, no site chips, no history thumbnails. |
 | Omnibox security chip | Approximation | Icon varies by scheme (https/http/chrome/file) and opens a small popover with connection text and a "Site settings" link. No certificate viewer, cookies dialog or per-site permission controls. |
-| Ask Gemini pill | Implemented (bring-your-own-key AI) | Sits in the title bar left of the window controls and opens the AI Mode page; the New Tab placeholder "Press Tab then enter to ask AI Mode" is cosmetic. |
+| AI Mode | Implemented (bring-your-own-key AI) | Chrome 159 places the AI Mode chip inside the focused New Tab omnibox beside the "Press Tab then enter to ask AI Mode" placeholder; the chip and the More tools → AI Mode menu entry open the AI Mode page. There is no separate Ask Gemini title-bar pill. |
+| Media controls | Implemented | The toolbar media button matches Chrome by appearing only while a tab is playing audio/video; clicking it opens a media controls bubble listing the playing tabs with mute and pause actions and click-to-switch. |
 | Profile pill / sign-in | Implemented (sign-in + direct Chrome profile sync) | "Sign in to Chrome" goes to `chrome://settings/`; the Settings "Sign in" button opens the real Google sign-in flow in a new tab. Rattle Chrome presents a desktop Google Chrome identity using the runtime's Chromium version (`156.0.8078.109`) across UA headers, low/high-entropy Client Hints, `navigator.userAgentData` and `window.chrome` so Google no longer rejects it as an insecure browser. The signed-in account is detected via Google's ListAccounts cookie endpoint and shown in the pill, menu and Settings with avatar; Sign out clears Google cookies. Settings → You and Google has direct bookmark + extension sync with the installed Google Chrome profile (toggle, Chrome profile path and **Sync now**); no OneDrive/shared-folder sync and no Google proprietary sync service. Profile switching is not implemented. |
 | Toolbar controls | Implemented | Back, forward, reload/stop, bookmark star (toggle), zoom chip reset, downloads badge; buttons disable correctly. |
 | Main menu | Approximation | Three-dot menu with profile row, New tab/window/Incognito, History/Downloads/Bookmarks and lists/Extensions submenus, zoom row, Print, Cast-save-share, More tools, Edit, Help, Settings, Exit. "Tabs from other devices", "Reading list", "Create QR Code", "Create shortcut…" are disabled. Chrome's menu has more entries. |
@@ -234,7 +235,7 @@ the product.
 | Safe Browsing | Implemented with limits | Local URL blocklist loaded from `<userData>/threat-list.json`, refreshed from the public OpenPhish feed when older than 12 h (disable with `RATTLE_DISABLE_THREAT_FEED=1`). Listings show the `rattle://safe-browsing/` warning before load, with Back to safety / Continue bypass; checked on tab creation, navigation, `will-navigate` and `will-redirect`. Not Google's Safe Browsing API; no download content scanning beyond executable-extension quarantine. |
 | Update service | Implemented with limits | `chrome://version/` checks a JSON update feed (`settings.updateFeed` or `RATTLE_UPDATE_FEED`) for a newer version, then downloads the installer to the Downloads folder with optional SHA-256 verification. No hosted update server; the user runs the downloaded installer manually. |
 | Google Lens | Approximation | Page context menu on an image opens `https://lens.google.com/uploadbyurl?url=<image>` in a new tab. No in-browser Lens crop/selection UI or in-page results panel. |
-| Find in page | Implemented | Overlay with live match count (`active/matches`, `1/0` for none), next/previous, Enter/Shift+Enter/F3, Escape, cleared on navigation. `Ctrl+G` is not bound. |
+| Find in page | Implemented | Overlay with live match count (`active/matches`, `1/0` for none), next/previous, Enter/Shift+Enter/F3, `Ctrl+G` / `Ctrl+Shift+G` next/previous, Escape, cleared on navigation. |
 | Save page as | Approximation | `Ctrl+S` or menu triggers `webContents.downloadURL` on the current http(s) URL; no HTML/single-file format chooser. |
 | Print | Approximation | `Ctrl+P` opens Electron's `webContents.print` system print dialog, not Chrome's print preview. |
 | View source | Approximation | `Ctrl+U` / context menu open `view-source:<url>` in a new tab for http(s) pages; relies on Chromium, not covered by automated tests. |
@@ -281,15 +282,18 @@ every tab. "Ctrl" also matches Cmd (`input.meta`) on macOS.
 | `Ctrl` + `+` / `=` / `-` | Zoom in / zoom out | 10 % steps, clamped to 25 %–500 %. |
 | `Ctrl+0` | Reset zoom to 100 % | |
 | `Ctrl+Shift+Q` | Quit Rattle Chrome | Calls `app.quit()` after saving the session. |
+| `Ctrl+G` / `Ctrl+Shift+G` | Find next / previous | Uses the active find-in-page query when the find overlay is open. |
+| `Ctrl+Shift+A` | Tab search | Opens the tab-search popover. |
+| `Ctrl+Shift+C` | Inspect element | Opens DevTools on the active page. |
+| `Ctrl+Shift+J` | Developer console | Opens DevTools on the active page. |
+| `Alt+F` / `F10` | Main menu | Opens the three-dot Chrome menu. |
 
 Not bound by the shortcut handler:
 
 - Editing keys (`Ctrl+C/X/V/Z/Y/A`) are handled by Chromium inside web content and by the
   shell's Edit menu (`edit:cut`, `edit:copy`, `edit:paste`, `edit:select-all`, `edit:undo`,
   `edit:redo` commands sent to the active tab).
-- No shortcuts for: `Ctrl+Shift+C` (inspect element), `Ctrl+Shift+J` (console), `Ctrl+G` /
-  `Ctrl+Shift+G` (find next/previous, outside the find overlay), `Ctrl+Shift+A` (tab search),
-  `F6` (focus cycle), `F3` (only inside the find overlay), `Alt+F`/`F10` (menu) or
+- No shortcuts for: `F6` (focus cycle), `F3` (only inside the find overlay) or
   `Ctrl+Shift+M` (profile).
 - The find overlay handles `Enter`, `Shift+Enter`, `F3`, `Shift+F3` and `Escape` itself.
 

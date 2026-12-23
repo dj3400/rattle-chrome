@@ -167,7 +167,7 @@ app. The end-to-end smoke test also writes screenshots of the running app to
 **Window and tab strip**
 
 - Custom 40 px tab strip under Windows' native caption buttons (Electron
-  `titleBarOverlay`), in Chrome's light (`#d3e3fd`) and dark (`#000000`) tab-strip colors with the Chrome 159 `#353535` dark toolbar.
+  `titleBarOverlay`), in Chrome's measured light (`#d3e3fd`) and dark (`#1f2020`) tab-strip colors with the Chrome 159 dark toolbar (`#3c3c3c`).
 - Tabs: create, close, activate, drag to reorder, pin/unpin, mute/unmute, audible indicator,
   cached real favicons (letter circle fallback), loading spinner, durable per-site zoom, tab
   compression down to 46 px before horizontal scrolling, duplicate, close other tabs, close
@@ -191,9 +191,12 @@ app. The end-to-end smoke test also writes screenshots of the running app to
   online), matching history and bookmarks; keyboard navigation with arrows/Tab/Enter/Escape.
 - Site-information chip (simplified), bookmark star, per-site zoom chip with reset, and a
   translate bubble for web pages.
-- "Ask Gemini" titlebar pill (opens the AI Mode page), extensions and media toolbar buttons, and a Chrome-style profile avatar. Sign in opens
-  the real Google account page; the signed-in name/email appears in the pill and Settings,
-  and Sign out clears Google cookies. Settings → You and Google has the sync controls:
+- Chrome 159 toolbar layout: the AI Mode chip sits inside the focused New Tab omnibox (with
+  the "Press Tab then enter to ask AI Mode" placeholder), the extensions puzzle button appears
+  only when extensions are installed, and the media controls button appears with a media panel
+  only while media is playing. A Chrome-style profile avatar opens sign-in: it launches the
+  real Google account page, shows the signed-in account in the avatar and Settings, and Sign
+  out clears Google cookies. Settings → You and Google has the sync controls:
   direct bookmark/extension sync with the installed Google Chrome profile (toggle, profile
   path and **Sync now**, no OneDrive/shared folder); see [Limitations](#limitations).
 - Chrome-style in-browser prompts for site permissions and dangerous downloads, painted above

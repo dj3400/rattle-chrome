@@ -355,10 +355,16 @@ async function main() {
     assertEqual(shellInfo.titlebar.h, 40, 'tab strip height');
     assertEqual(shellInfo.toolbar.h, 46, 'toolbar height');
     assertEqual(shellInfo.bookmarksBar.h, 34, 'bookmarks bar height');
-    assertEqual(shellInfo.tabstripBg, 'rgb(0, 0, 0)', 'dark tab strip color');
-    assertEqual(shellInfo.toolbarBg, 'rgb(53, 53, 53)', 'dark toolbar color');
+    assertEqual(shellInfo.tabstripBg, 'rgb(31, 32, 32)', 'dark tab strip color');
+    assertEqual(shellInfo.toolbarBg, 'rgb(60, 60, 60)', 'dark toolbar color');
     assertEqual(shellInfo.overflow, 0, 'shell has no horizontal overflow');
     ok('window + tab strip geometry', `tab ${shellInfo.tab.w}px, titlebar ${shellInfo.titlebar.h}px, toolbar ${shellInfo.toolbar.h}px`);
+    const chromeLayout = await shell.evaluate(`({ ask: !!document.querySelector('#askGeminiBtn'), extensionsHidden: document.querySelector('#extensionsBtn').hidden, mediaHidden: document.querySelector('#mediaBtn').hidden, dividerHidden: document.querySelector('#toolbarDivider').hidden })`);
+    assertEqual(chromeLayout.ask, false, 'no Ask Gemini pill in the title bar (Chrome 159)');
+    assertEqual(chromeLayout.extensionsHidden, true, 'extensions button hidden when no extensions are installed');
+    assertEqual(chromeLayout.mediaHidden, true, 'media button hidden when no media is playing');
+    assertEqual(chromeLayout.dividerHidden, true, 'toolbar divider hidden when there are no toolbar extras');
+    ok('toolbar matches Chrome default layout');
 
     const ntpInfo = await tab.evaluate(`(() => {
       const logo = document.querySelector('#ntpLogo');
@@ -597,8 +603,8 @@ async function main() {
     await waitFor(async () => (await shell.evaluate(`document.documentElement.dataset.theme`)) === 'dark', { label: 'shell switches back to dark theme' });
     await waitFor(async () => (await settings.evaluate(`document.documentElement.dataset.theme`)) === 'dark', { label: 'settings page switches back to dark theme' });
     const darkInfo = await shell.evaluate(`({ tabstrip: getComputedStyle(document.querySelector('#titlebar')).backgroundColor, toolbar: getComputedStyle(document.querySelector('#toolbar')).backgroundColor })`);
-    assertEqual(darkInfo.tabstrip, 'rgb(0, 0, 0)', 'dark tab strip color');
-    assertEqual(darkInfo.toolbar, 'rgb(53, 53, 53)', 'dark toolbar color');
+    assertEqual(darkInfo.tabstrip, 'rgb(31, 32, 32)', 'dark tab strip color');
+    assertEqual(darkInfo.toolbar, 'rgb(60, 60, 60)', 'dark toolbar color');
     ok('settings theme cards switch the whole browser between Chrome light/dark palettes');
     const pageHeightWithBar = await settings.evaluate(`window.innerHeight`);
     await settings.evaluate(`document.querySelector('#bookmarksToggle').click()`);

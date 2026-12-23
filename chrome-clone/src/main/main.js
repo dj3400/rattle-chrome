@@ -458,9 +458,12 @@ function currentTheme(controller) {
 
 function chromePalette(theme, incognito) {
   if (theme === 'dark') {
+    // Measured from the installed Chrome 159 dark New Tab capture
+    // (chrome-newtab.png): frame/tab strip #1f2020, active tab and toolbar
+    // #3c3c3c, with the #444746 divider underneath.
     return {
-      tabStrip: '#000000',
-      toolbar: '#353535',
+      tabStrip: '#1f2020',
+      toolbar: '#3c3c3c',
       symbol: '#e8eaed',
       page: '#202124',
     };
@@ -4245,6 +4248,12 @@ class BrowserWindowController {
       if (once() && active && active.wc) active.wc.openDevTools({ mode: 'detach' });
       return;
     }
+    if (key === 'f10' || (alt && key === 'f')) {
+      // Chrome opens the main menu with F10 or Alt+F.
+      consume();
+      if (once()) this.sendToShell({ type: 'ui:open-menu' });
+      return;
+    }
     if (alt && key === 'arrowleft') {
       consume();
       this.goBack();
@@ -4273,6 +4282,33 @@ class BrowserWindowController {
     }
     if (!ctrl) return;
 
+    if (shift && key === 'a') {
+      // Ctrl+Shift+A: Chrome's tab search.
+      consume();
+      if (!once()) return;
+      this.sendToShell({ type: 'ui:open-tab-search' });
+      return;
+    }
+    if (shift && key === 'c') {
+      // Ctrl+Shift+C: inspect element (opens DevTools on the active page).
+      consume();
+      if (!once() || !active || !active.wc) return;
+      try { active.wc.inspectElement(0, 0); } catch { active.wc.openDevTools({ mode: 'detach' }); }
+      return;
+    }
+    if (shift && key === 'j') {
+      // Ctrl+Shift+J: DevTools console.
+      consume();
+      if (once() && active && active.wc) active.wc.openDevTools({ mode: 'detach' });
+      return;
+    }
+    if (key === 'g') {
+      // Ctrl+G / Ctrl+Shift+G: next/previous find-in-page match.
+      consume();
+      if (!this.findOpen || !this.findQuery || !active || !active.wc) return;
+      active.wc.findInPage(this.findQuery, { findNext: true, forward: !shift });
+      return;
+    }
     if (key === 't') {
       consume();
       if (!once()) return;
@@ -4449,6 +4485,22 @@ class BrowserWindowController {
       case 'tab:reopen':
         this.reopenClosedTab();
         break;
+      case 'media:toggle': {
+        const target = payload.id ? this.tabs.get(payload.id) : active;
+        if (!target || !target.wc || target.wc.isDestroyed()) break;
+        try {
+          await target.wc.executeJavaScript(`(() => {
+            const media = [...document.querySelectorAll('video, audio')].filter((el) => !el.ended);
+            const current = media.find((el) => !el.paused) || media[0];
+            if (!current) return false;
+            if (current.paused) current.play().catch(() => {});
+            else current.pause();
+            return true;
+          })()`, true);
+        } catch { /* ignore */ }
+        setTimeout(() => { if (!this.win.isDestroyed()) this.notifyState(); }, 120);
+        break;
+      }
       case 'internal:action':
         await this.handleInternalAction(payload.action, payload.payload || {}, active);
         break;

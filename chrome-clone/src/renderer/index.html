@@ -59,6 +59,8 @@
     <symbol id="i-apps-grid" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="5" r="1.75"/><circle cx="12" cy="5" r="1.75"/><circle cx="19" cy="5" r="1.75"/><circle cx="5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19" cy="12" r="1.75"/><circle cx="5" cy="19" r="1.75"/><circle cx="12" cy="19" r="1.75"/><circle cx="19" cy="19" r="1.75"/></symbol>
     <symbol id="i-install" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M12 8.5v5m-2-2 2 2 2-2M9 17h6"/></symbol>
     <symbol id="i-media" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="6" width="9" height="2" rx="1"/><rect x="4" y="11" width="9" height="2" rx="1"/><rect x="4" y="16" width="6" height="2" rx="1"/><path d="M16 5.5h4v11.2a2.3 2.3 0 1 1-2-2.28V8h-2V5.5Z"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6L19 12 8 5.2Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/></symbol>
     <symbol id="i-translate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M8.5 4v2M6 6c.4 3.2 2.2 5.8 5 7.5M11 6c-.5 3.3-2.4 6.2-5.5 8.5"/><path d="m12.5 20 3.7-9 3.8 9M13.8 17h5"/></symbol>
     <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4.2"/><path d="m11.2 11.8 8.3-8.3M16 7l2.8 2.8M13.3 9.7l2 2"/></symbol>
   </svg>
@@ -74,18 +76,6 @@
           <svg class="icon icon-18"><use href="#i-plus"/></svg>
         </button>
         <div class="titlebar-drag"></div>
-        <button id="askGeminiBtn" class="ask-gemini" type="button" title="Ask Gemini">
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <defs>
-              <linearGradient id="askGeminiGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#4285f4"/><stop offset="0.45" stop-color="#9b72cb"/><stop offset="0.75" stop-color="#d96570"/><stop offset="1" stop-color="#f2a600"/>
-              </linearGradient>
-            </defs>
-            <path fill="url(#askGeminiGrad)" d="M12 2.2c.45 5.1 2.7 7.35 7.8 7.8-5.1.45-7.35 2.7-7.8 7.8-.45-5.1-2.7-7.35-7.8-7.8 5.1-.45 7.35-2.7 7.8-7.8Z"/>
-          </svg>
-          <span>Ask Gemini</span>
-        </button>
-        <span class="ask-gemini-divider" aria-hidden="true"></span>
         <div class="titlebar-reserve" aria-hidden="true"></div>
       </div>
 
@@ -138,11 +128,11 @@
             <span id="downloadsBadge" class="badge" hidden></span>
           </button>
           <div id="extensionActions" class="extension-actions" aria-label="Extension shortcuts"></div>
-          <button id="extensionsBtn" class="icon-btn" type="button" title="Extensions" aria-label="Extensions">
+          <button id="extensionsBtn" class="icon-btn" type="button" title="Extensions" aria-label="Extensions" hidden>
             <svg class="icon"><use href="#i-puzzle"/></svg>
           </button>
-          <span class="toolbar-divider" aria-hidden="true"></span>
-          <button id="mediaBtn" class="icon-btn media-btn" type="button" title="Media controls" aria-label="Media controls">
+          <span id="toolbarDivider" class="toolbar-divider" aria-hidden="true" hidden></span>
+          <button id="mediaBtn" class="icon-btn media-btn" type="button" title="Media controls" aria-label="Media controls" hidden>
             <svg class="icon"><use href="#i-media"/></svg>
           </button>
           <button id="profileBtn" class="profile-btn signed-out" type="button" title="Sign in to Chrome" aria-label="Sign in to Chrome">
@@ -157,6 +147,7 @@
         <div id="extensionsMenu" class="extensions-menu menu-panel" role="menu" aria-label="Extensions" hidden></div>
         <div id="menu" class="menu-panel" role="menu" hidden></div>
         <div id="downloadsBubble" class="downloads-bubble" hidden></div>
+        <div id="mediaBubble" class="media-bubble" role="dialog" aria-label="Media controls" hidden></div>
         <div id="translateBubble" class="translate-bubble" role="dialog" aria-label="Translate this page" hidden>
           <div class="translate-title">Translate this page</div>
           <label class="translate-label" for="translateLang">Translate to</label>

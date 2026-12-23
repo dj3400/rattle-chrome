@@ -67,8 +67,8 @@
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  --tabstrip: #000000;
-  --toolbar: #353535;
+  --tabstrip: #1f2020;
+  --toolbar: #3c3c3c;
   --page: #202124;
   --text: #e3e3e3;
   --text-secondary: #9aa0a6;
@@ -81,7 +81,7 @@ html[data-theme="dark"] {
   --icon: #c4c7c5;
   --icon-hover: #ffffff;
   --icon-disabled: #6b6b6b;
-  --divider: #464646;
+  --divider: #444746;
   --toolbar-edge: #444746;
   --toolbar-divider: #4a4d51;
   --bar-divider: #5f6368;
@@ -95,9 +95,9 @@ html[data-theme="dark"] {
   --tab-close-hover: rgba(255, 255, 255, 0.14);
   --bookmark-chip-hover: #474747;
 
-  --omni-bg: #222326;
-  --omni-bg-hover: #2a2b2e;
-  --omni-bg-focus: #353535;
+  --omni-bg: #353535;
+  --omni-bg-hover: #444746;
+  --omni-bg-focus: #3c3c3c;
   --omni-border-focus: #a8c7fa;
   --omni-chip-bg: #505050;
   --omni-chip-hover: #5e6165;
@@ -854,7 +854,8 @@ html[data-theme="dark"] .app {
 }
 
 .profile-btn.signed-out {
-  padding: 0 14px 0 9px;
+  gap: 6px;
+  padding: 0 12px 0 8px;
   background: var(--profile-bg);
   color: var(--profile-text);
 }
@@ -869,7 +870,7 @@ html[data-theme="dark"] .app {
 }
 
 .profile-label {
-  font-size: 13px;
+  font-size: 12px;
   line-height: 18px;
   font-weight: 500;
   letter-spacing: 0.1px;
@@ -1496,6 +1497,96 @@ body.incognito .tab-strip-button {
   padding: 6px 8px 8px;
   font-size: 14px;
   font-weight: 600;
+}
+
+/* Global media controls bubble (Chrome's toolbar media button panel). */
+.media-bubble {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 80px;
+  z-index: 460;
+  width: 340px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--surface-border);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
+}
+
+.media-head {
+  padding: 6px 8px 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.media-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 8px;
+  cursor: default;
+}
+
+.media-row:hover {
+  background: var(--menu-hover);
+}
+
+.media-art {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--chip-bg);
+  color: var(--icon);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.media-art img {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+}
+
+.media-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.media-title {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.media-host {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.media-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.media-action-btn {
+  width: 32px;
+  height: 32px;
 }
 
 .download-link {

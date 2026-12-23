@@ -26,10 +26,11 @@
   const omniboxDropdown = $('omniboxDropdown');
   const siteControlsBtn = $('siteControlsBtn');
   const securityIcon = $('securityIcon');
-  const askGeminiBtn = $('askGeminiBtn');
   const installPageBtn = $('installPageBtn');
   const extensionsBtn = $('extensionsBtn');
+  const toolbarDivider = $('toolbarDivider');
   const mediaBtn = $('mediaBtn');
+  const mediaBubble = $('mediaBubble');
   const zoomChip = $('zoomChip');
   const translateBtn = $('translateBtn');
   const translateBubble = $('translateBubble');
@@ -88,6 +89,7 @@
   let menuStack = [];
   let extensionsMenuOpen = false;
   let downloadsOpen = false;
+  let mediaOpen = false;
   let tabSearchOpen = false;
   let tabSearchSelected = 0;
   let contextMenuOpen = false;
@@ -230,7 +232,7 @@
 
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
-      || !tabSearchPanel.hidden || !tabContextMenu.hidden || !permissionPrompt.hidden
+      || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !permissionPrompt.hidden
       || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden;
   }
 
@@ -394,6 +396,7 @@
     renderExtensionActions();
     renderAccount();
     updateSnapshotPosition();
+    if (mediaOpen) renderMediaBubble();
     if (translateOpen) resetTranslateForTab(activeTab());
 
     const active = activeTab();
@@ -690,6 +693,22 @@
     updateOmniboxDecorations();
 
     if (!omniboxFocused) syncOmniboxFromActive();
+
+    // Chrome only shows the Extensions puzzle button when extensions are
+    // installed, and only shows the media controls button while media is
+    // playing. Keep the toolbar identical to Chrome's default layout.
+    const extensions = Array.isArray(state.extensions) ? state.extensions.filter(Boolean) : [];
+    const hasExtensions = extensions.length > 0;
+    extensionsBtn.hidden = !hasExtensions;
+    const hasMedia = Array.isArray(state.tabs) && state.tabs.some((item) => item && item.isAudible);
+    mediaBtn.hidden = !hasMedia;
+    if (toolbarDivider) toolbarDivider.hidden = !(hasExtensions || hasMedia);
+    if (!hasMedia && mediaOpen) {
+      mediaOpen = false;
+      mediaBubble.hidden = true;
+    } else if (mediaOpen) {
+      renderMediaBubble();
+    }
 
     const hasDownloads = state.downloads && state.downloads.length > 0;
     downloadsBtn.hidden = !hasDownloads;
@@ -1075,11 +1094,6 @@
     showSiteInfo();
   });
 
-  askGeminiBtn.addEventListener('mousedown', (event) => event.preventDefault());
-  askGeminiBtn.addEventListener('click', () => {
-    closePopups();
-    api.command({ type: 'ai:open' });
-  });
   if (omniAiModeBtn) {
     omniAiModeBtn.addEventListener('mousedown', (event) => event.preventDefault());
     omniAiModeBtn.addEventListener('click', () => {
@@ -1101,9 +1115,88 @@
     extensionsMenuOpen = true;
     renderExtensionsMenu();
   });
-  mediaBtn.addEventListener('click', () => {
-    closePopups();
-    showToast('No media is playing');
+  function renderMediaBubble() {
+    if (!mediaOpen || !state) {
+      mediaBubble.hidden = true;
+      return;
+    }
+    const tabs = (state.tabs || []).filter((tab) => tab && tab.isAudible);
+    if (tabs.length === 0) {
+      mediaOpen = false;
+      mediaBubble.hidden = true;
+      return;
+    }
+    mediaBubble.hidden = false;
+    mediaBubble.textContent = '';
+    try {
+      const rect = mediaBtn.getBoundingClientRect();
+      mediaBubble.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+    } catch { /* ignore */ }
+    const head = el('div', 'media-head');
+    head.appendChild(el('span', '', 'Media controls'));
+    mediaBubble.appendChild(head);
+    for (const tab of tabs) {
+      const row = el('div', 'media-row');
+      const art = el('span', 'media-art');
+      if (tab.favicon) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = tab.favicon;
+        img.addEventListener('error', () => {
+          img.replaceWith(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-media' : 'i-globe', 'icon icon-20'));
+        }, { once: true });
+        art.appendChild(img);
+      } else {
+        art.appendChild(svgIcon(tab.isInternal ? internalIconFor(tab) || 'i-media' : 'i-globe', 'icon icon-20'));
+      }
+      row.appendChild(art);
+      const meta = el('div', 'media-meta');
+      meta.appendChild(el('div', 'media-title', tab.title || tab.url || 'Media'));
+      meta.appendChild(el('div', 'media-host', hostOf(tab.actualUrl || tab.url || '')));
+      row.appendChild(meta);
+      const actions = el('div', 'media-actions');
+      const mute = el('button', 'icon-btn media-action-btn');
+      mute.type = 'button';
+      mute.title = tab.muted ? 'Unmute site' : 'Mute site';
+      mute.setAttribute('aria-label', mute.title);
+      mute.appendChild(svgIcon('i-volume', 'icon icon-18'));
+      mute.addEventListener('click', (event) => {
+        event.stopPropagation();
+        api.command({ type: 'tab:mute', id: tab.id });
+      });
+      actions.appendChild(mute);
+      const toggle = el('button', 'icon-btn media-action-btn');
+      toggle.type = 'button';
+      toggle.title = 'Pause';
+      toggle.setAttribute('aria-label', 'Pause');
+      toggle.appendChild(svgIcon('i-pause', 'icon icon-18'));
+      toggle.addEventListener('click', (event) => {
+        event.stopPropagation();
+        api.command({ type: 'media:toggle', id: tab.id });
+      });
+      actions.appendChild(toggle);
+      row.appendChild(actions);
+      row.addEventListener('click', () => {
+        closePopups();
+        api.command({ type: 'tab:activate', id: tab.id });
+      });
+      mediaBubble.appendChild(row);
+    }
+  }
+
+  mediaBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (mediaOpen) {
+      closePopups();
+      return;
+    }
+    if (!state || !state.tabs.some((tab) => tab && tab.isAudible)) {
+      showToast('No media is playing');
+      return;
+    }
+    closePopups('media');
+    mediaOpen = true;
+    renderMediaBubble();
   });
 
   permissionBlock.addEventListener('click', () => { answerPermission(false); });
@@ -1337,6 +1430,10 @@
     if (except !== 'downloads' && downloadsOpen) {
       downloadsOpen = false;
       downloadsBubble.hidden = true;
+    }
+    if (except !== 'media' && mediaOpen) {
+      mediaOpen = false;
+      mediaBubble.hidden = true;
     }
     if (except !== 'tab-search' && tabSearchOpen) {
       tabSearchOpen = false;
@@ -1929,6 +2026,12 @@
       { label: 'Duplicate', icon: 'i-copy', action: command({ type: 'tab:duplicate', id: tabId }) },
       { label: tab.isPinned ? 'Unpin' : 'Pin', icon: 'i-bookmark', action: command({ type: 'tab:pin', id: tabId, pinned: !tab.isPinned }) },
       { label: tab.muted ? 'Unmute site' : 'Mute site', icon: 'i-volume', action: command({ type: 'tab:mute', id: tabId }) },
+      { label: 'Move tab to new window', icon: 'i-window', action: () => {
+        api.command({ type: 'window:new-url', url: tab.actualUrl || tab.url });
+        api.command({ type: 'tab:close', id: tabId });
+      } },
+      { label: 'Add tab to new group', icon: 'i-plus', disabled: true },
+      { label: 'Send to your devices', icon: 'i-share', disabled: true },
       { sep: true },
       { label: 'Close', icon: 'i-close', action: command({ type: 'tab:close', id: tabId }) },
       { label: 'Close other tabs', action: command({ type: 'tab:close-others', id: tabId }), disabled: state.tabs.length < 2 },
@@ -2000,6 +2103,10 @@
       downloadsOpen = false;
       downloadsBubble.hidden = true;
     }
+    if (mediaOpen && !mediaBubble.contains(target) && !mediaBtn.contains(target)) {
+      mediaOpen = false;
+      mediaBubble.hidden = true;
+    }
     if (tabSearchOpen && !tabSearchPanel.contains(target) && !tabSearchBtn.contains(target)) {
       tabSearchOpen = false;
       tabSearchPanel.hidden = true;
@@ -2023,7 +2130,7 @@
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (event.target === omniboxInput || event.target === tabSearchInput) return;
-    const anyPopup = menuOpen || downloadsOpen || tabSearchOpen || contextMenuOpen || translateOpen || bookmarkOverflowOpen;
+    const anyPopup = menuOpen || downloadsOpen || mediaOpen || tabSearchOpen || contextMenuOpen || translateOpen || bookmarkOverflowOpen;
     if (anyPopup) {
       closePopups();
       event.preventDefault();
@@ -2135,7 +2242,7 @@
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu]) {
     popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
@@ -2160,6 +2267,22 @@
     } else if (message.type === 'ui:close-popups') {
       closePopups();
       closeDropdown();
+    } else if (message.type === 'ui:open-tab-search') {
+      closePopups('tab-search');
+      tabSearchOpen = true;
+      tabSearchInput.value = '';
+      tabSearchSelected = 0;
+      renderTabSearchList();
+      tabSearchInput.focus();
+    } else if (message.type === 'ui:open-menu') {
+      if (menuOpen) {
+        closePopups();
+      } else {
+        closePopups('menu');
+        menuOpen = true;
+        menuStack = [];
+        renderMenu();
+      }
     } else if (message.type === 'ui:blur-omnibox') {
       omniboxReclaimGuardUntil = 0;
       if (document.activeElement === omniboxInput) omniboxInput.blur();
