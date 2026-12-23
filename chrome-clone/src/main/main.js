@@ -2110,12 +2110,12 @@ class BrowserWindowController {
       error: null,
       showingError: false,
       discarded: Boolean(fromSession),
-      // Restored, startup and background web tabs stay paused and silent
-      // until the user actually interacts with the page. Foreground tabs that
-      // the user opened deliberately (links, bookmarks, address bar) are not
-      // locked, so YouTube and similar sites behave like Chrome and start
-      // playback on the user's click/navigation.
-      mediaLocked: Boolean(fromSession) || Boolean(background) || (!activate && /^(https?:|file:)/i.test(target)),
+      // Every new/restored web tab starts paused and silent until the user
+      // actually interacts with the page, so opening a new tab (including via
+      // links that open a new tab) never starts video/audio automatically.
+      // Once the user clicks, media unlocks synchronously so the first click
+      // on a video's play button starts playback immediately.
+      mediaLocked: Boolean(fromSession) || /^(https?:|file:)/i.test(target),
       lastActiveAt: Date.now(),
     };
 
