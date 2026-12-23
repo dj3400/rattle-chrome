@@ -184,7 +184,7 @@ claimed as pixel measurements.
 | Zoom chip | 24 px high, 8 px radius, shown only when zoom ≠ 100 % |
 | Profile pill | 32 px high, 999 px radius, `#d3e3fd` with `#041e49` text (light), `#004a77` with `#c2e7ff` text (dark), 12 px label |
 | Bookmarks bar | 34 px bar; 28 px chips with 6 px radius, 180 px max width, 12 px text; 28 px "All bookmarks" button |
-| Text colors | Light: `#1f1f1f` primary, `#5f6368` secondary, `#3c4043` inactive tab text. Dark: `#e3e3e3`, `#9aa0a6`, `#b7b7b7` |
+| Text colors | Light: `#1f1f1f` primary, `#5f6368` secondary, `#3c4043` inactive tab text. Dark: `#e3e3e3` primary/active tab, `#9aa0a6` secondary, `#d3d3d3` inactive tab text. Restored session tabs reuse the saved/cached site favicon so they do not fall back to a grey generic globe |
 | Accent and selection | Accent `#0b57d0` (light) / `#a8c7fa` (dark); selected row `#e8f0fe` / `#3c4043`; hover `rgba(31,31,31,0.08)` / `rgba(232,232,232,0.09)` |
 | Main menu | 306 px wide, 12 px radius, 34 px items, 36 px zoom row, 12 px shortcut hints |
 | Downloads bubble | 364 px wide, 12 px radius, 440 px max height, 32 px icon tile, 3 px progress bar |

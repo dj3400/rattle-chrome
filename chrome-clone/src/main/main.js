@@ -1802,6 +1802,7 @@ class BrowserWindowController {
           this.createTab({
             url: urlTools.normalizeTypedUrl(savedTab.url),
             title: savedTab.title || '',
+            favicon: typeof savedTab.favicon === 'string' ? savedTab.favicon : '',
             pinned: Boolean(savedTab.pinned),
             activate: false,
             focusOmnibox: false,
@@ -2090,10 +2091,22 @@ class BrowserWindowController {
       focusOmnibox = null,
       background = false,
       fromSession = false,
+      favicon = '',
     } = options;
 
     const id = `t${++this.tabSeq}`;
     const target = normalizeForLoad(url);
+    // Restored tabs are lazy/discarded, so the page never fires
+    // page-favicon-updated until the tab is activated. Reuse the session's
+    // saved icon or the profile's favicon cache so inactive tabs show their
+    // real site icons (and not Chrome's generic globe) immediately.
+    const cacheHost = !this.incognito ? faviconHostFor(target) : '';
+    const cachedFavicon = cacheHost && store.data.favicons && store.data.favicons[cacheHost]
+      ? String(store.data.favicons[cacheHost].data || '')
+      : '';
+    const initialFavicon = (typeof favicon === 'string' && /^(https?:|data:image\/)/i.test(favicon) && favicon.length <= 32000)
+      ? favicon
+      : cachedFavicon;
     const tab = {
       id,
       view: null,
@@ -2102,7 +2115,7 @@ class BrowserWindowController {
       actualUrl: target,
       url: urlTools.toDisplayUrl(target),
       title: title || urlTools.internalTitle(target) || hostOf(target) || 'New Tab',
-      favicon: '',
+      favicon: initialFavicon,
       isLoading: false,
       canGoBack: false,
       canGoForward: false,
@@ -2923,6 +2936,7 @@ class BrowserWindowController {
       const favicon = list[0] || '';
       if (favicon && favicon.length <= 4096) {
         tab.favicon = favicon;
+        this.scheduleSessionSave();
         this.notifyState();
       }
       // Cache the site's real icon for history, bookmarks and shortcuts.
@@ -3552,7 +3566,12 @@ class BrowserWindowController {
       if (!tab) continue;
       if (tab.id === this.activeTabId) activeIndex = tabs.length;
       const url = tab.error && tab.error.url ? tab.error.url : tab.actualUrl;
-      tabs.push({ url, title: tab.title, pinned: tab.isPinned });
+      tabs.push({
+        url,
+        title: tab.title,
+        pinned: tab.isPinned,
+        favicon: tab.favicon && tab.favicon.length <= 32000 ? tab.favicon : '',
+      });
     }
     const payload = { tabs, activeIndex, closed: this.closedTabs };
     const signature = JSON.stringify(tabs) + `#${activeIndex}#${JSON.stringify(this.closedTabs)}`;
