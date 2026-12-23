@@ -55,6 +55,10 @@ Read this before anything else in this repository.
     written back to Chrome with a valid Chromium bookmark checksum as soon as no Chrome window
     is open (pending briefly if Chrome is open). Sync runs automatically at startup and is
     controlled in Settings → You and Google with a toggle and **Sync now** button.
+  - **Chrome autoplay rules** — muted media may autoplay, and engaged sites (visited
+    repeatedly in history, e.g. YouTube) may autoplay on same-tab navigation, but links,
+    bookmarks, new windows and `window.open` pages opened in a new tab stay paused until the
+    user clicks or types in the page, matching Chrome instead of starting videos automatically.
   - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
     Bookmarks and New Tab shortcuts; restored session tabs reuse cached icons immediately and
     missing/dead-site icons fall back to a crisp deterministic coloured initial tile (never the

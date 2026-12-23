@@ -55,6 +55,30 @@ async function freePort() {
 function startSite() {
   const UPDATE_PAYLOAD = 'RATTLE SMOKE UPDATE PAYLOAD\n';
   const UPDATE_SHA256 = crypto.createHash('sha256').update(UPDATE_PAYLOAD).digest('hex');
+  // Small audible WAV used to exercise Chrome's autoplay rules in the smoke run.
+  const toneWav = (() => {
+    const sampleRate = 8000;
+    const samples = sampleRate * 2;
+    const data = Buffer.alloc(samples * 2);
+    for (let i = 0; i < samples; i += 1) {
+      data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 8000), i * 2);
+    }
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0);
+    header.writeUInt32LE(36 + data.length, 4);
+    header.write('WAVE', 8);
+    header.write('fmt ', 12);
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(sampleRate, 24);
+    header.writeUInt32LE(sampleRate * 2, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write('data', 36);
+    header.writeUInt32LE(data.length, 40);
+    return Buffer.concat([header, data]);
+  })();
   const html = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
     <link rel="icon" href="/favicon.ico">
     <style>body{font-family:Segoe UI,Arial,sans-serif;margin:40px;line-height:1.5}h1{font-size:30px}
@@ -65,6 +89,27 @@ function startSite() {
       const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
       res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(png.length), 'Cache-Control': 'no-store' });
       res.end(png);
+      return;
+    }
+    if (url.pathname === '/tone.wav') {
+      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': String(toneWav.length), 'Cache-Control': 'no-store' });
+      res.end(toneWav);
+      return;
+    }
+    if (url.pathname === '/autoplay') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('Autoplay Smoke', `<h1 id="autoplayTitle">Autoplay policy</h1>
+        <audio id="tone" preload="auto" src="/tone.wav"></audio>
+        <button id="playTone" type="button">Play tone</button>
+        <script>
+          window.__autoplayState = 'pending';
+          const tone = document.getElementById('tone');
+          window.__tone = tone;
+          tone.play().then(() => { window.__autoplayState = 'played'; }).catch((error) => { window.__autoplayState = 'blocked:' + error.name; });
+          document.getElementById('playTone').addEventListener('click', () => {
+            tone.play().then(() => { window.__autoplayState = 'played'; }).catch((error) => { window.__autoplayState = 'blocked:' + error.name; });
+          });
+        </script>`));
       return;
     }
     if (url.pathname === '/translate') {
@@ -889,6 +934,37 @@ async function main() {
     await extTab.evaluate(`(() => { document.querySelector('#storeInput').value = 'not-a-valid-id'; document.querySelector('#storeForm').requestSubmit(); return true; })()`);
     await waitFor(async () => (await extTab.evaluate(`!document.querySelector('#storeStatus').hidden && document.querySelector('#storeStatus').classList.contains('error')`)) === true, { label: 'invalid store ID error shown', timeout: 8000 });
     ok('extension store form validates Chrome Web Store IDs inline');
+
+    // --- Autoplay parity: an engaged site navigated in the same tab may
+    // autoplay (YouTube behaviour), but a link/bookmark opened in a new tab
+    // must wait for a user gesture like Chrome.
+    const autoplayUrl = `http://127.0.0.1:${sitePort}/autoplay`;
+    await shell.evaluate(`window.browserAPI.command({ type: 'nav:go', input: ${JSON.stringify(autoplayUrl)} }); true`);
+    const autoplayTarget = await tabTarget(cdpPort, (item) => item.url === autoplayUrl, 'same-tab autoplay page');
+    const autoplayTab = track(await connectTarget(autoplayTarget, 'autoplay engaged'));
+    await waitFor(async () => (await autoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'engaged same-tab autoplay allowed', timeout: 10000 });
+    ok('Chrome media-engaged same-tab navigation can start audible playback');
+
+    const newTabAutoplayUrl = `${autoplayUrl}?newtab=1`;
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(newTabAutoplayUrl)}, background: true }); true`);
+    const newAutoplayTarget = await tabTarget(cdpPort, (item) => item.url === newTabAutoplayUrl, 'new-tab autoplay page');
+    const newAutoplayTab = track(await connectTarget(newAutoplayTarget, 'autoplay new tab'));
+    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'blocked:NotAllowedError', { label: 'new-tab audible autoplay blocked', timeout: 10000 });
+    const blockedState = await newAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
+    assertEqual(blockedState.paused, true, 'new-tab video/audio stays paused until interaction');
+    ok('Opening a video in a new tab does not autoplay');
+    // Switch to the tab and click the page: a real user gesture unlocks play.
+    await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').includes('newtab=1')); if (!tab) return false; tab.click(); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => node.classList.contains('active') && (node.dataset.url || '').includes('newtab=1'))`)) === true, { label: 'new autoplay tab activated' });
+    await newAutoplayTab.evaluate(`(() => {
+      const button = document.querySelector('#playTone');
+      button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true }));
+      button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      button.click();
+      return true;
+    })()`);
+    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'user gesture starts new-tab media', timeout: 10000 });
+    ok('A user click in the new tab starts playback normally');
 
     // ------------------------------------------------------------------
     console.log('14. Clean up');

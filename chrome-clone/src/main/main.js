@@ -2092,6 +2092,7 @@ class BrowserWindowController {
       background = false,
       fromSession = false,
       favicon = '',
+      blockAudibleAutoplay = false,
     } = options;
 
     const id = `t${++this.tabSeq}`;
@@ -2122,6 +2123,10 @@ class BrowserWindowController {
       isPinned: Boolean(pinned),
       muted: false,
       isAudible: false,
+      // Chrome does not let a link/bookmark opened in a new tab start audible
+      // playback on its own. The tab preload treats this as "no media
+      // engagement" until the user actually interacts with the page.
+      blockAudibleAutoplay: Boolean(blockAudibleAutoplay),
       zoom: 1,
       error: null,
       showingError: false,
@@ -2183,7 +2188,7 @@ class BrowserWindowController {
       if (isPopupWindowRequest(disposition, features)) {
         return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(this, features) };
       }
-      this.createTab({ url: normalizeForLoad(url), activate: true });
+      this.createTab({ url: normalizeForLoad(url), activate: true, blockAudibleAutoplay: true });
       return { action: 'deny' };
     });
     wc.on('did-create-window', (nested) => this.registerPopupWindow(nested));
@@ -2481,7 +2486,7 @@ class BrowserWindowController {
     const tab = this.tabs.get(id);
     if (!tab) return;
     const index = this.tabOrder.indexOf(id) + 1;
-    this.createTab({ url: tab.error ? tab.error.url : tab.actualUrl, index, activate: true });
+    this.createTab({ url: tab.error ? tab.error.url : tab.actualUrl, index, activate: true, blockAudibleAutoplay: true });
   }
 
   closeOtherTabs(id) {
@@ -2531,7 +2536,7 @@ class BrowserWindowController {
       entry = savedClosed.shift() || null;
     }
     if (!entry || !entry.url) return;
-    this.createTab({ url: normalizeForLoad(entry.url), activate: true });
+    this.createTab({ url: normalizeForLoad(entry.url), activate: true, blockAudibleAutoplay: true });
   }
 
   cycleTab(direction) {
@@ -2605,6 +2610,9 @@ class BrowserWindowController {
   navigateActiveInput(input) {
     const tab = this.activeTab();
     if (!tab) return;
+    // Typing a URL/search in the omnibox is a deliberate user navigation, so
+    // the Chrome media-engagement rules apply to the destination again.
+    tab.blockAudibleAutoplay = false;
     this.navigateTabResolved(tab, resolveInput(input));
   }
 
@@ -3125,14 +3133,14 @@ class BrowserWindowController {
       const target = normalizeForLoad(url);
       if (!/^https?:/i.test(target)) {
         const background = disposition === 'background-tab';
-        this.createTab({ url: target, activate: !background, background });
+        this.createTab({ url: target, activate: !background, background, blockAudibleAutoplay: true });
         return { action: 'deny' };
       }
       if (isPopupWindowRequest(disposition, features)) {
         return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(this, features) };
       }
       const background = disposition === 'background-tab';
-      this.createTab({ url: target, activate: !background, background });
+      this.createTab({ url: target, activate: !background, background, blockAudibleAutoplay: true });
       return { action: 'deny' };
     });
     wc.on('did-create-window', (childWindow) => this.registerPopupWindow(childWindow));
@@ -3222,20 +3230,20 @@ class BrowserWindowController {
     if (isImage) {
       // Chrome's image menu also includes Save image as… and Copy image.
       template.push(
-        { label: 'Open image in new tab', enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true }); } },
+        { label: 'Open image in new tab', enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true, blockAudibleAutoplay: true }); } },
         { label: 'Save image as…', enabled: srcAllowed, click: () => this.downloadUrlWithPrompt(tab, srcUrl) },
         { label: 'Copy image', click: () => { try { if (tab.wc && !tab.wc.isDestroyed()) tab.wc.copyImageAt(params.x, params.y); } catch { /* ignore */ } } },
         { label: 'Copy image address', click: () => clipboard.writeText(srcUrl) },
         {
           label: 'Search image with Google Lens',
-          click: () => this.createTab({ url: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(srcUrl)}`, activate: true }),
+          click: () => this.createTab({ url: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(srcUrl)}`, activate: true, blockAudibleAutoplay: true }),
         },
         { type: 'separator' },
       );
     } else if (isVideo || isAudio) {
       const kind = isAudio ? 'audio' : 'video';
       template.push(
-        { label: `Open ${kind} in new tab`, enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true }); } },
+        { label: `Open ${kind} in new tab`, enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true, blockAudibleAutoplay: true }); } },
         { label: `Save ${kind} as…`, enabled: srcAllowed, click: () => this.downloadUrlWithPrompt(tab, srcUrl) },
         { label: `Copy ${kind} address`, click: () => clipboard.writeText(srcUrl) },
         { type: 'separator' },
@@ -3243,7 +3251,7 @@ class BrowserWindowController {
     }
     if (hasLink) {
       template.push(
-        { label: 'Open link in new tab', enabled: linkAllowed, click: () => { if (linkAllowed) this.createTab({ url: params.linkURL, activate: false, background: true }); } },
+        { label: 'Open link in new tab', enabled: linkAllowed, click: () => { if (linkAllowed) this.createTab({ url: params.linkURL, activate: false, background: true, blockAudibleAutoplay: true }); } },
         { label: 'Open link in new window', enabled: linkAllowed, click: () => { if (linkAllowed) createBrowserWindow({ incognito: this.incognito, initialUrl: params.linkURL }); } },
         {
           label: 'Open link in Incognito window',
@@ -3274,7 +3282,7 @@ class BrowserWindowController {
         { role: 'copy' },
         {
           label: `Search Google for “${snippet}${params.selectionText.trim().length > 60 ? '…' : ''}”`,
-          click: () => this.createTab({ url: resolveInput(params.selectionText.trim()).url, activate: true }),
+          click: () => this.createTab({ url: resolveInput(params.selectionText.trim()).url, activate: true, blockAudibleAutoplay: true }),
         },
         { type: 'separator' },
       );
@@ -3290,7 +3298,7 @@ class BrowserWindowController {
     if (!urlTools.isInternalUrl(tab.actualUrl)) {
       template.push({
         label: 'View page source',
-        click: () => this.createTab({ url: `view-source:${tab.actualUrl}`, activate: true }),
+        click: () => this.createTab({ url: `view-source:${tab.actualUrl}`, activate: true, blockAudibleAutoplay: true }),
       });
     }
     template.push(
@@ -4062,7 +4070,7 @@ class BrowserWindowController {
         break;
       }
       case 'new-tab':
-        this.createTab({ url: normalizeForLoad(payload.url || 'rattle://newtab/'), activate: true, focusOmnibox: !payload.url });
+        this.createTab({ url: normalizeForLoad(payload.url || 'rattle://newtab/'), activate: true, focusOmnibox: !payload.url, blockAudibleAutoplay: Boolean(payload.url) });
         break;
       case 'new-window':
         createBrowserWindow({ incognito: this.incognito, initialUrl: payload.url || null });
@@ -4468,6 +4476,7 @@ class BrowserWindowController {
           background,
           activate: !background,
           focusOmnibox: !payload.url && !background,
+          blockAudibleAutoplay: Boolean(payload.url),
         });
         break;
       }
@@ -4546,6 +4555,7 @@ class BrowserWindowController {
         break;
       case 'nav:search': {
         if (!active) break;
+        active.blockAudibleAutoplay = false;
         const query = String(payload.query || '');
         this.navigateTabResolved(active, {
           kind: 'search',
@@ -4678,7 +4688,7 @@ function createBrowserWindow(options = {}) {
     const originalBootstrap = controller.bootstrapTabs.bind(controller);
     controller.bootstrapTabs = (opts) => {
       if (controller.tabs.size > 0) return;
-      controller.createTab({ url: options.initialUrl, activate: true, focusOmnibox: false });
+      controller.createTab({ url: options.initialUrl, activate: true, focusOmnibox: false, blockAudibleAutoplay: Boolean(options.blockAudibleAutoplay || options.initialUrl) });
     };
     controller._originalBootstrap = originalBootstrap;
   }
@@ -4694,7 +4704,7 @@ function createBrowserWindowWithUrls(urls, options = {}) {
       if (controller.tabs.size > 0) return;
       for (const raw of list) {
         const resolution = resolveInput(raw);
-        controller.createTab({ url: resolution.url, activate: true, focusOmnibox: false });
+        controller.createTab({ url: resolution.url, activate: true, focusOmnibox: false, blockAudibleAutoplay: true });
       }
     };
     controller._originalBootstrap = originalBootstrap;
@@ -4795,9 +4805,16 @@ function registerIpc() {
   // Approximate Chrome's Media Engagement Index from the local history: an
   // origin the user has visited repeatedly is allowed to autoplay audible
   // media (for example YouTube), while unfamiliar origins wait for a click.
+  // Tabs opened from links/bookmarks/window.open in a new tab are never
+  // treated as engaged until the user interacts with that tab.
   ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {
     let engaged = false;
     try {
+      const entry = tabRegistry.get(event.sender.id);
+      if (entry && entry.tab && entry.tab.blockAudibleAutoplay) {
+        event.returnValue = false;
+        return;
+      }
       const senderUrl = typeof pageUrl === 'string' && pageUrl
         ? pageUrl
         : (event.sender && !event.sender.isDestroyed() ? event.sender.getURL() : '');
@@ -4824,6 +4841,9 @@ function registerIpc() {
     // reclaim stops once the user starts interacting with the page.
     const entry = tabRegistry.get(event.sender.id);
     if (entry) {
+      // Once the user clicks or types in the newly opened tab, it becomes a
+      // normal user-activated tab (same as Chrome's sticky activation).
+      if (entry.tab) entry.tab.blockAudibleAutoplay = false;
       const hadReclaim = entry.controller.cancelOmniboxFocusReclaim();
       // The user chose the page over the omnibox: release any guarded focus
       // state in the shell now that the reclaim loop has stopped.
@@ -4913,7 +4933,7 @@ if (!gotLock) {
       if (urls.length) {
         for (const raw of urls) {
           const resolution = resolveInput(raw);
-          target.createTab({ url: resolution.url, activate: true });
+          target.createTab({ url: resolution.url, activate: true, blockAudibleAutoplay: true });
         }
       } else {
         target.createTab({ url: 'rattle://newtab/', activate: true, focusOmnibox: true });
