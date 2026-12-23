@@ -56,9 +56,11 @@ Read this before anything else in this repository.
     is open (pending briefly if Chrome is open). Sync runs automatically at startup and is
     controlled in Settings → You and Google with a toggle and **Sync now** button.
   - **Chrome autoplay rules** — muted media may autoplay, and engaged sites (visited
-    repeatedly in history, e.g. YouTube) may autoplay on same-tab navigation, but links,
-    bookmarks, new windows and `window.open` pages opened in a new tab stay paused until the
-    user clicks or types in the page, matching Chrome instead of starting videos automatically.
+    repeatedly in history, e.g. YouTube) may autoplay on same-tab navigation and when opened
+    as a new window URL (e.g. right-click "Open link in new window" or `window:new-url`), while
+    links, bookmarks and `window.open` pages opened in a new tab stay paused until the user
+    clicks or types in the page, matching Chrome instead of starting videos automatically.
+    Incognito windows have no engagement history and stay paused until interaction.
   - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
     Bookmarks and New Tab shortcuts; restored session tabs reuse cached icons immediately and
     missing/dead-site icons fall back to a crisp deterministic coloured initial tile (never the
@@ -155,6 +157,22 @@ Read this before anything else in this repository.
     In the same local benchmark the real-profile copy launch dropped from 607 ms (previous
     build) to 470 ms median (~1.29x faster); fresh-profile median is 419 ms. Numbers depend on
     machine, disk cache, network and extensions.
+    A fourth speed pass (this build) targets runtime smoothness and new-window speed:
+    background tabs now use Chromium's normal background throttling (hidden tabs drop from
+    ~120 timer ticks/s to ~1.5 ticks/s and rAF stops, cutting CPU dramatically while sites,
+    streams and Discord tab shares stay alive); only the active tab is unthrottled and the
+    occluded-window feature is still disabled so window shares do not go black. `process-per-site`
+    shares one renderer per site (including the browser shell), so new windows reuse the warm
+    shell renderer — new-window ready dropped from ~280–330 ms to ~170–185 ms and new-window URL
+    pages from ~280–570 ms to ~40–50 ms in local probes — while keeping sites isolated and
+    reducing RAM. Persistent-cookie flushes are coalesced (at most once per 15 s, persistent
+    cookies only, plus an unconditional flush on graceful quit) instead of calling
+    `flushStorageData()`+`flushStore()` every 350 ms during cookie rotation; extension service
+    workers load after the shell's first `shell:ready` frame (with a 1.6 s fallback) rather than
+    competing with first paint; the native window is shown immediately on an opaque theme
+    background; quit flushes only the persistent browsing partition; bookmark-bar measurement is
+    batched; new-window and second-instance URL opens keep Chrome media-engagement autoplay
+    instead of forcing the paused/play-overlay state.
   - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
     Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
     at startup so Chromium's component updater installs/updates Google's Widevine CDM. This
@@ -529,8 +547,9 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
   shortcuts, the favicon cache (`data:` image URLs keyed by host), per-site zoom levels, AI
   provider/endpoint/model (no key), and the last session (tabs, active index, up to 25 closed
   tabs). Cookies, cache and site storage live in Chromium's partition inside the same
-  user-data directory; cookie/storage writes are flushed promptly after cookie changes and
-  awaited during app quit so sign-in sessions (Netflix, Google, etc.) survive restarts, and
+  user-data directory; persistent cookie changes are flushed on a gentle coalesced cadence
+  (at most once per 15 s) and storage/cookies are awaited during app quit so sign-in sessions
+  (Netflix, Google, etc.) survive restarts, and
   the package/sign/relaunch script closes the app gracefully before signing. `profile.json`
   itself is not encrypted. Passwords live separately in
   `<userData>/passwords.enc` and the AI API key in `<userData>/ai-key.enc`, both encrypted with

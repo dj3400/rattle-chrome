@@ -1618,17 +1618,28 @@
       }
       return count;
     };
-    for (const bookmark of barBookmarks) {
-      const chip = createBookmarkChip(bookmark);
-      measure.appendChild(chip);
-      chips.push(chip);
-      const width = Math.ceil(chip.getBoundingClientRect().width) || 28;
-      widths.push(width);
-      totalWidth += width + (widths.length > 1 ? gap : 0);
-      if (totalWidth > maxAll) exceedsAll = true;
-      if (exceedsAll) {
-        cutoff = computeCutoff();
-        if (cutoff < widths.length) break;
+    // Append/measure in small batches: one forced layout per batch instead of
+    // one forced layout per bookmark.
+    const MEASURE_BATCH = 32;
+    for (let start = 0; start < barBookmarks.length && !(exceedsAll && cutoff < widths.length); start += MEASURE_BATCH) {
+      const batchEnd = Math.min(barBookmarks.length, start + MEASURE_BATCH);
+      const batchChips = [];
+      for (let i = start; i < batchEnd; i += 1) {
+        const chip = createBookmarkChip(barBookmarks[i]);
+        measure.appendChild(chip);
+        batchChips.push(chip);
+      }
+      const batchWidths = batchChips.map((chip) => Math.ceil(chip.getBoundingClientRect().width) || 28);
+      for (let i = 0; i < batchChips.length; i += 1) {
+        const width = batchWidths[i];
+        chips.push(batchChips[i]);
+        widths.push(width);
+        totalWidth += width + (widths.length > 1 ? gap : 0);
+        if (totalWidth > maxAll) exceedsAll = true;
+        if (exceedsAll) {
+          cutoff = computeCutoff();
+          if (cutoff < widths.length) break;
+        }
       }
     }
     measure.remove();

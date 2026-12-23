@@ -295,13 +295,19 @@ snapshot. `focusShellOmnibox()` flushes a pending snapshot before sending
 `persistSessionNow()` skips the profile write when the serialized session signature is
 unchanged, or while a pending Restore-pages candidate exists and the sole tab is still the
 untouched startup New Tab (so the previous session is preserved until Restore or dismiss).
-`ensureSession()` debounces `ses.flushStorageData()` + `ses.cookies.flushStore()` for ~350 ms
-after any cookie change. On `before-quit`, all live sessions (persist partition, find session,
-default session and each live tab session) have storage and cookies flushed; `before-quit`
-prevents default once and re-quits only after those promises settle (3 s timeout), so freshly
-rotated login cookies such as Netflix's are on disk before the process exits. The EVS
-sign/relaunch script also asks the app to close gracefully and waits for exit before falling
-back to a force-kill.
+`ensureSession()` coalesces persistent-cookie changes (session cookies are skipped) and calls
+`ses.cookies.flushStore()` at most once per 15 s instead of flushing storage+cookies every
+350 ms, which previously stalled the network service during cookie rotation. On `before-quit`,
+the persistent browsing partition has storage and cookies flushed; `before-quit` prevents
+default once and re-quits only after the flush settles (3 s timeout), so freshly rotated login
+cookies such as Netflix's are on disk before the process exits. The EVS sign/relaunch script
+also asks the app to close gracefully and waits for exit before falling back to a force-kill.
+Background tabs use normal Chromium throttling (`backgroundThrottling: true` by default) and
+only the active tab is switched off via `applyActiveTabThrottling()`; with
+`--process-per-site` tabs of the same site may share a renderer, so the active tab is always
+unthrottled last. Hidden tabs therefore stop rAF and timers run at ~1/s while the active tab
+(and window screen shares of it) stays painted; `CalculateNativeWinOcclusion` remains disabled
+so an occluded window still paints.
 
 ## IPC channels
 
@@ -451,8 +457,9 @@ warning page; `safety.continue` adds the URL to the controller's `safetyBypass` 
   `clients2.google.com/service/update2/crx?...&prodversion=<chrome>`, locates the ZIP payload
   after the CRX header, extracts it safely (`extractZip` rejects path traversal), loads it
   with `session.loadExtension` on `persist:rattle-chrome`, and records `source: 'store'`.
-  Startup `restorePersistedExtensions()` reloads enabled entries 60 ms after the first window
-  is created (so extension I/O does not delay the first page request). `extension-compat`
+  Startup `restorePersistedExtensions()` reloads enabled entries shortly after the first shell
+  reports `shell:ready` (150 ms later, with a 1.6 s fallback timer) so extension manifests and
+  service workers do not compete with first paint or the first page request. `extension-compat`
   writes its service-worker/content shims only when their content fingerprint marker is
   missing or changed, so unchanged extensions are not rewritten on every launch. CRX
   signatures are not verified (see [`extensions-store.md`](extensions-store.md)).

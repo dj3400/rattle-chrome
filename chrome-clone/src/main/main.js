@@ -198,6 +198,7 @@ let threatList = safetyTools.emptyThreatList();
 const pendingDangerousDownloads = new Map(); // download record id -> request
 let nextWindowId = 0;
 const controllers = new Set();
+let triggerStartupExtensions = null;
 const controllerByShell = new Map();
 const controllerByWindow = new Map();
 const tabRegistry = new Map(); // webContents.id -> { controller, tab }
@@ -690,16 +691,35 @@ function ensureSession(partition) {
   // leave stale tokens on disk and sign the user out.
   if (partition === PERSIST_PARTITION) {
     let cookieFlushTimer = null;
+    let lastCookieFlushAt = 0;
+    let cookieFlushDirty = false;
+    // Flush persistent cookie changes on a gentle cadence. Calling
+    // flushStorageData()+flushStore() every 350 ms while sites rotate cookies
+    // stalled the network service and made browsing feel sluggish. Graceful
+    // quit still flushes unconditionally, so login sessions such as Netflix
+    // are safely written before exit.
     const schedulePersistentFlush = () => {
+      cookieFlushDirty = true;
       if (cookieFlushTimer) return;
+      const sinceLast = Date.now() - lastCookieFlushAt;
+      const delay = Math.max(1000, 15000 - sinceLast);
       cookieFlushTimer = setTimeout(() => {
         cookieFlushTimer = null;
-        try { ses.flushStorageData(); } catch { /* ignore */ }
+        if (!cookieFlushDirty) return;
+        cookieFlushDirty = false;
+        lastCookieFlushAt = Date.now();
         try { ses.cookies.flushStore().catch(() => {}); } catch { /* ignore */ }
-      }, 350);
+      }, delay);
       if (cookieFlushTimer.unref) cookieFlushTimer.unref();
     };
-    try { ses.cookies.on('changed', schedulePersistentFlush); } catch { /* ignore */ }
+    try {
+      ses.cookies.on('changed', (_event, cookie) => {
+        // Session cookies are not persisted across restarts anyway; only
+        // persistent login cookie rotations need an on-disk flush.
+        if (cookie && cookie.session) return;
+        schedulePersistentFlush();
+      });
+    } catch { /* ignore */ }
   }
   // Electron's network stack can keep the fallback Electron/... User-Agent and
   // Chromium-only Client Hints even after setUserAgent(). Rewrite the headers
@@ -1924,7 +1944,10 @@ class BrowserWindowController {
       height: 860,
       minWidth: 680,
       minHeight: 480,
-      show: false,
+      // Show the native window immediately (Chrome paints the frame before
+      // content too); the opaque theme backgroundColor prevents a white flash
+      // and ready-to-show below still focuses the active tab when painted.
+      show: true,
       center: true,
       title: 'Rattle Chrome',
       backgroundColor: palette.tabStrip,
@@ -1936,7 +1959,6 @@ class BrowserWindowController {
         sandbox: true,
         nodeIntegration: false,
         spellcheck: false,
-        backgroundThrottling: false,
         // Cache compiled shell JS so later windows and launches skip V8
         // parsing/compilation of the 100 KB renderer on every open.
         v8CacheOptions: 'bypassHeatCheck',
@@ -2538,9 +2560,11 @@ class BrowserWindowController {
         // Chrome's audible-autoplay rules (muted autoplay, user gesture, and
         // media-engaged sites allowed) in page context.
         autoplayPolicy: 'no-user-gesture-required',
-        // Keep background tabs rendering/timers alive so screen sharing from
-        // Discord or another tab does not turn black when switching tabs.
-        backgroundThrottling: false,
+        // Background tabs are throttled like Chrome. Only the active tab is
+        // kept unthrottled (applyActiveTabThrottling) so window screen shares
+        // stay painted when the user tabs out, without letting every hidden
+        // tab and extension run timers/animations at full speed.
+        backgroundThrottling: true,
       },
     });
     const wc = view.webContents;
@@ -2690,6 +2714,20 @@ class BrowserWindowController {
     if (discarded) this.notifyState();
   }
 
+  applyActiveTabThrottling() {
+    // With process-per-site, same-site tabs can share one renderer. Apply the
+    // background state first and the active state last so a shared renderer
+    // always ends up unthrottled when one of its tabs is active.
+    const active = this.tabs.get(this.activeTabId);
+    for (const tab of this.tabs.values()) {
+      if (!tab || tab === active || !tab.wc || tab.wc.isDestroyed()) continue;
+      try { tab.wc.setBackgroundThrottling(true); } catch { /* ignore */ }
+    }
+    if (active && active.wc && !active.wc.isDestroyed()) {
+      try { active.wc.setBackgroundThrottling(false); } catch { /* ignore */ }
+    }
+  }
+
   activateTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
@@ -2716,6 +2754,7 @@ class BrowserWindowController {
     this.activeTabId = id;
     tab.lastActiveAt = Date.now();
     tab.discarded = false;
+    this.applyActiveTabThrottling();
 
     if (changed || !previous) {
       try { this.win.contentView.addChildView(tab.view); } catch { /* ignore */ }
@@ -5098,7 +5137,10 @@ function createBrowserWindow(options = {}) {
     const originalBootstrap = controller.bootstrapTabs.bind(controller);
     controller.bootstrapTabs = (opts) => {
       if (controller.tabs.size > 0) return;
-      controller.createTab({ url: options.initialUrl, activate: true, focusOmnibox: false, blockAudibleAutoplay: Boolean(options.blockAudibleAutoplay || options.initialUrl) });
+      // New-window navigations follow Chrome's profile-wide media engagement
+      // (e.g. YouTube may start playing without a big play overlay); a
+      // non-engaged origin is still blocked by the tab preload until gesture.
+      controller.createTab({ url: options.initialUrl, activate: true, focusOmnibox: false });
     };
     controller._originalBootstrap = originalBootstrap;
   }
@@ -5120,7 +5162,7 @@ function createBrowserWindowWithUrls(urls, options = {}) {
       if (controller.tabs.size > 0) return;
       for (const raw of list) {
         const resolution = resolveInput(raw);
-        controller.createTab({ url: resolution.url, activate: true, focusOmnibox: false, blockAudibleAutoplay: true });
+        controller.createTab({ url: resolution.url, activate: true, focusOmnibox: false });
       }
     };
     controller._originalBootstrap = originalBootstrap;
@@ -5262,6 +5304,9 @@ function registerIpc() {
     if (controller) {
       controller.notifyState();
       controller.flushPendingShellCommands();
+      // Load extension service workers after the first frame of browser UI
+      // has been committed instead of competing with renderer startup.
+      if (triggerStartupExtensions) triggerStartupExtensions();
     }
   });
 
@@ -5346,6 +5391,11 @@ function registerIpc() {
     let engaged = false;
     try {
       const entry = tabRegistry.get(event.sender.id);
+      if (entry && entry.controller && entry.controller.incognito) {
+        // Incognito windows have no media engagement history.
+        event.returnValue = false;
+        return;
+      }
       if (entry && entry.tab && entry.tab.blockAudibleAutoplay) {
         event.returnValue = false;
         return;
@@ -5407,12 +5457,12 @@ app.commandLine.appendSwitch('disable-features', [
   'GlobalMediaControls',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
-  // Keep occluded/minimized windows painting so Discord/window screen shares
-  // do not go black when the user switches away from Rattle Chrome.
+  // Keep the visible window painting when another app covers it so Discord/
+  // window screen shares do not go black when the user tabs out. Background
+  // tabs are still throttled per-WebContents and renderer priorities stay
+  // normal, so this no longer keeps every hidden tab running at full speed.
   'CalculateNativeWinOcclusion',
 ].join(','));
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
 // Network and browsing-speed tuning: HTTP/3/QUIC, larger HTTP/media caches,
 // parallel downloads, and Zstandard content decoding where sites support it.
 app.commandLine.appendSwitch('enable-quic');
@@ -5421,6 +5471,11 @@ app.commandLine.appendSwitch('enable-features', [
   'ZstdContentEncoding',
   'CompressionDictionaryTransport',
 ].join(','));
+// Reuse one renderer process per site across tabs/windows. Chromium still
+// keeps different sites isolated, but same-site pages (including every
+// file:// browser shell window) share a process: new windows reuse the already
+// warm shell renderer (~3x faster) and repeated-site tabs use less RAM.
+app.commandLine.appendSwitch('process-per-site');
 app.commandLine.appendSwitch('disk-cache-size', String(512 * 1024 * 1024));
 app.commandLine.appendSwitch('media-cache-size', String(128 * 1024 * 1024));
 
@@ -5508,7 +5563,7 @@ if (!gotLock) {
       if (urls.length) {
         for (const raw of urls) {
           const resolution = resolveInput(raw);
-          target.createTab({ url: resolution.url, activate: true, blockAudibleAutoplay: true });
+          target.createTab({ url: resolution.url, activate: true });
         }
       } else {
         target.createTab({ url: 'rattle://newtab/', activate: true, focusOmnibox: true });
@@ -5606,7 +5661,6 @@ if (!gotLock) {
       } catch { /* taskbar tasks unavailable */ }
     };
     ensureSession(PERSIST_PARTITION);
-    ensureSession('persist:rattle-find');
     const launchArgs = process.argv.map((arg) => String(arg).toLowerCase());
     const restore = !launchArgs.includes('--no-session-restore') && !launchArgs.includes('--new-window');
     const forceIncognito = launchArgs.includes('--incognito');
@@ -5661,7 +5715,18 @@ if (!gotLock) {
     } else {
       createBrowserWindow({ incognito: forceIncognito, restore });
     }
-    setTimeout(beginRestoreExtensions, 60);
+    // Extensions are restored shortly after the first shell reports ready, so
+    // loading their manifests/service workers no longer delays first paint or
+    // the initial page. A fallback timer keeps them loading even if the first
+    // shell never reports ready (for example a minimized/hidden launch).
+    const extensionFallbackTimer = setTimeout(beginRestoreExtensions, 1600);
+    if (extensionFallbackTimer.unref) extensionFallbackTimer.unref();
+    triggerStartupExtensions = () => {
+      triggerStartupExtensions = null;
+      clearTimeout(extensionFallbackTimer);
+      const timer = setTimeout(beginRestoreExtensions, 150);
+      if (timer.unref) timer.unref();
+    };
 
     app.on('activate', () => {
       if (controllers.size === 0) createBrowserWindow({ restore });
@@ -5687,21 +5752,14 @@ if (!gotLock) {
   let quitFlushStarted = false;
   let quitFlushFinished = false;
   const flushSessionsForQuit = async () => {
-    const sessions = new Set();
-    try { sessions.add(session.fromPartition(PERSIST_PARTITION)); } catch { /* ignore */ }
-    try { sessions.add(session.fromPartition('persist:rattle-find')); } catch { /* ignore */ }
-    try { sessions.add(session.defaultSession); } catch { /* ignore */ }
-    for (const controller of controllers) {
-      for (const tab of controller.tabs.values()) {
-        try {
-          if (tab.wc && !tab.wc.isDestroyed()) sessions.add(tab.wc.session);
-        } catch { /* tab is gone */ }
-      }
-    }
-    await Promise.all([...sessions].map(async (ses) => {
+    // Only the persistent browsing partition holds cookies/localStorage for
+    // logins; the shell/find/incognito partitions are ephemeral UI state and
+    // flushing them just added shutdown latency.
+    try {
+      const ses = session.fromPartition(PERSIST_PARTITION);
       try { ses.flushStorageData(); } catch { /* ignore */ }
       try { await ses.cookies.flushStore(); } catch { /* ignore */ }
-    }));
+    } catch { /* ignore */ }
   };
 
   app.on('before-quit', (event) => {

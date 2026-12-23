@@ -954,6 +954,7 @@ async function main() {
     assertEqual(blockedState.paused, true, 'new-tab video/audio stays paused until interaction');
     ok('Opening a video in a new tab does not autoplay');
     // Switch to the tab and click the page: a real user gesture unlocks play.
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => (node.dataset.url || '').includes('newtab=1'))`)) === true, { label: 'new autoplay tab in tab strip', timeout: 8000 });
     await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').includes('newtab=1')); if (!tab) return false; tab.click(); return true; })()`);
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => node.classList.contains('active') && (node.dataset.url || '').includes('newtab=1'))`)) === true, { label: 'new autoplay tab activated' });
     await newAutoplayTab.evaluate(`(() => {
@@ -965,6 +966,20 @@ async function main() {
     })()`);
     await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'user gesture starts new-tab media', timeout: 10000 });
     ok('A user click in the new tab starts playback normally');
+
+    // A new window with an engaged site URL follows Chrome's profile-wide
+    // media engagement (normal playback, no forced paused/play-overlay state).
+    const newWindowAutoplayUrl = `${autoplayUrl}?newwindow=1`;
+    const shellIdsBefore = new Set((await getTargets(cdpPort)).filter(isShell).map((item) => item.id));
+    await shell.evaluate(`window.browserAPI.command({ type: 'window:new-url', url: ${JSON.stringify(newWindowAutoplayUrl)} }); true`);
+    const newWindowTabTarget = await tabTarget(cdpPort, (item) => item.url === newWindowAutoplayUrl, 'new-window engaged autoplay page');
+    const newWindowTab = track(await connectTarget(newWindowTabTarget, 'autoplay new window'));
+    await waitFor(async () => (await newWindowTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'new-window engaged autoplay allowed', timeout: 12000 });
+    ok('New window navigation keeps Chrome media-engagement autoplay (no forced play overlay)');
+    const newWindowShellTarget = await findTarget(cdpPort, (item) => isShell(item) && !shellIdsBefore.has(item.id), { label: 'new window shell' });
+    const newWindowShell = track(await connectTarget(newWindowShellTarget, 'shell new window'));
+    await newWindowShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`);
+    await waitFor(async () => !(await getTargets(cdpPort)).some((item) => item.id === newWindowShellTarget.id || item.id === newWindowTabTarget.id), { label: 'new window closed' });
 
     // ------------------------------------------------------------------
     console.log('14. Clean up');

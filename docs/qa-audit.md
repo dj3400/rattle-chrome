@@ -468,3 +468,36 @@ benchmark previous build **607 ms**, ~1.29x faster). The packaged build was repa
 production-VMP signed with Castlabs EVS (1303 days remaining, verified), relaunched, and its
 real profile migrated to `startup: 'newtab'` / `restoreTabs: false` / `startupMigrated: true`
 while retaining the 2 saved session tabs for Restore.
+
+## Speed pass 4: new-window autoplay parity, background throttling and process-per-site
+
+- **New-window autoplay regression fixed:** `createBrowserWindow({ initialUrl })` (right-click
+  "Open link in new window", `window:new-url`, `second-instance` URL windows) no longer forces
+  `blockAudibleAutoplay`; those navigations follow Chrome's profile-wide media engagement so
+  engaged sites (e.g. YouTube) start normally without the paused/play-overlay state, while
+  non-engaged origins are still blocked by the tab preload until a user gesture. Incognito
+  windows always report "not engaged" in `tab:autoplay-engaged`. Smoke phase 13 now covers a
+  new window with an engaged autoplay URL (52 checks).
+- **Background tab throttling:** tab `WebContentsView`s use Chromium's default
+  `backgroundThrottling: true`; `applyActiveTabThrottling()` unthrottles only the active tab
+  (applied after throttling the others so shared renderers stay unthrottled). Measured in a
+  local probe: hidden tab timers dropped from ~120 ticks/s to ~1.5 ticks/s and rAF from ~600/s
+  to 0, while the active tab stays unthrottled even when the window is covered
+  (`CalculateNativeWinOcclusion` remains disabled so Discord/window shares do not go black).
+- **Process-per-site:** `--process-per-site` reuses one renderer per site, including the
+  `file://` browser shell. Local packaged probe medians (8 extensions, real-profile copy):
+  startup shell target ~256 ms / shell ready ~295–361 ms; new-window shell target ~30 ms,
+  new-window ready ~170–185 ms (was ~280–330 ms); new-window URL page ready ~40–50 ms (was
+  ~280–570 ms); new-tab page ready ~44–177 ms; quit ~360–670 ms.
+- **Cookie flush no longer stalls browsing:** `ensureSession()` ignores session cookies and
+  coalesces persistent-cookie flushes to at most one `cookies.flushStore()` per 15 s (no
+  `flushStorageData()` in the hot path). Graceful quit still flushes storage + cookies for the
+  persistent partition unconditionally before exit.
+- **Other:** extension service workers load 150 ms after the shell's first `shell:ready`
+  (1.6 s fallback) instead of 60 ms after window creation; the main window is created with
+  `show: true` on the opaque theme background; bookmark-bar chip measurement is batched
+  (32 chips per layout pass); quit flushes only the persistent browsing partition.
+
+**Pass-4 verification:** `npm.cmd test` passes **101 tests**; `npm.cmd run smoke` (with
+`RATTLE_DISABLE_WIDEVINE=1`) passes **52 checks**; the packaged build was rebuilt, production
+VMP-signed and relaunched.
