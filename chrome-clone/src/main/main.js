@@ -514,7 +514,7 @@ function popupWindowOptions(controller, features) {
       webSecurity: true,
       spellcheck: false,
       partition,
-      autoplayPolicy: 'document-user-activation-required',
+      autoplayPolicy: 'no-user-gesture-required',
     },
   };
   if (controller.win && !controller.win.isDestroyed()) options.parent = controller.win;
@@ -2187,7 +2187,10 @@ class BrowserWindowController {
         webSecurity: true,
         spellcheck: false,
         partition,
-        autoplayPolicy: 'document-user-activation-required',
+        // Chromium's native policy is relaxed here and the tab preload applies
+        // Chrome's audible-autoplay rules (muted autoplay, user gesture, and
+        // media-engaged sites allowed) in page context.
+        autoplayPolicy: 'no-user-gesture-required',
         // Keep background tabs rendering/timers alive so screen sharing from
         // Discord or another tab does not turn black when switching tabs.
         backgroundThrottling: false,
@@ -4715,6 +4718,33 @@ function registerIpc() {
     entry.controller.navigateTab(entry.tab, targetUrl);
   });
 
+  // Approximate Chrome's Media Engagement Index from the local history: an
+  // origin the user has visited repeatedly is allowed to autoplay audible
+  // media (for example YouTube), while unfamiliar origins wait for a click.
+  ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {
+    let engaged = false;
+    try {
+      const senderUrl = typeof pageUrl === 'string' && pageUrl
+        ? pageUrl
+        : (event.sender && !event.sender.isDestroyed() ? event.sender.getURL() : '');
+      const host = new URL(senderUrl).hostname.toLowerCase().replace(/^www\./, '');
+      const base = host.split('.').slice(-2).join('.');
+      const history = store && Array.isArray(store.data.history) ? store.data.history : [];
+      let visits = 0;
+      for (const entry of history) {
+        try {
+          const h = new URL(entry.url).hostname.toLowerCase().replace(/^www\./, '');
+          if (h === host || h.split('.').slice(-2).join('.') === base) visits += 1;
+        } catch { /* ignore malformed history url */ }
+        if (visits >= 3) {
+          engaged = true;
+          break;
+        }
+      }
+    } catch { /* ignore */ }
+    event.returnValue = engaged;
+  });
+
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {
     // The tab preload reports real pointer/key input so a pending Ctrl+T focus
     // reclaim stops once the user starts interacting with the page.
@@ -4775,11 +4805,12 @@ app.commandLine.appendSwitch('enable-features', [
 ].join(','));
 app.commandLine.appendSwitch('disk-cache-size', String(512 * 1024 * 1024));
 app.commandLine.appendSwitch('media-cache-size', String(128 * 1024 * 1024));
-// Match desktop Chrome's default media policy: muted video may autoplay, but
-// audible media needs a user gesture on the page. Electron otherwise defaults
-// to no-user-gesture-required, which lets restored tabs, video links and
-// embedded players start playing with sound as soon as they open.
-app.commandLine.appendSwitch('autoplay-policy', 'document-user-activation-required');
+// Mirror Chrome's audible-autoplay policy at the page level in tab-preload:
+// muted video may always autoplay; audible media needs a user gesture on the
+// page or a media-engaged site (tracked from the profile's browsing history).
+// Relax Chromium's own gate so engaged sites such as YouTube start playback
+// without showing a paused play overlay, exactly as they do in Chrome.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // Must be set before any session is created so every network request and
 // window default starts from the Chrome-compatible identity.
 try { app.userAgentFallback = userAgentForSession(); } catch { /* ignore */ }

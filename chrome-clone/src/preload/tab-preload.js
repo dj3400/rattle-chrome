@@ -4,6 +4,70 @@
 // to the browser's own rattle:// pages, never to ordinary web content.
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Chrome's audible-autoplay policy: muted media may always autoplay; audible
+// media is allowed after the user interacts with the page, or on sites the
+// user has engaged with repeatedly (for example YouTube). Chromium's own gate
+// is relaxed in main.js so engaged sites start playing straight away instead
+// of being replaced by a paused play overlay; unfamiliar sites get the same
+// NotAllowedError behavior Chrome gives them until the user clicks.
+if (/^https?:$/.test(window.location.protocol)) {
+  let mediaEngaged = false;
+  try {
+    if (typeof ipcRenderer.sendSync === 'function') mediaEngaged = Boolean(ipcRenderer.sendSync('tab:autoplay-engaged', window.location.href));
+  } catch { /* treat as not engaged */ }
+  if (!mediaEngaged) {
+    try {
+      contextBridge.executeInMainWorld({
+        func: () => {
+          let unlocked = false;
+          const hasActivation = () => unlocked || Boolean(
+            typeof navigator !== 'undefined'
+            && navigator.userActivation
+            && navigator.userActivation.isActive
+          );
+          const isMuted = (media) => {
+            try { return Boolean(media.muted) || Number(media.volume) === 0; } catch { return false; }
+          };
+          const unlock = () => {
+            unlocked = true;
+            for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+              window.removeEventListener(type, unlock, true);
+            }
+          };
+          for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+            window.addEventListener(type, unlock, { capture: true, passive: true });
+          }
+          try {
+            const nativePlay = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function patchedPlay(...args) {
+              if (isMuted(this) || hasActivation()) {
+                if (!unlocked && hasActivation()) unlock();
+                return nativePlay.apply(this, args);
+              }
+              try { this.pause(); } catch { /* ignore */ }
+              return Promise.reject(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError'));
+            };
+          } catch { /* prototype frozen */ }
+          const stopMedia = (event) => {
+            const media = event.target;
+            if (!media || typeof media.pause !== 'function' || isMuted(media) || hasActivation()) return;
+            try { media.pause(); } catch { /* ignore */ }
+          };
+          document.addEventListener('play', stopMedia, true);
+          document.addEventListener('playing', stopMedia, true);
+          document.addEventListener('DOMContentLoaded', () => {
+            if (hasActivation()) return;
+            for (const media of document.querySelectorAll('video,audio')) {
+              if (isMuted(media)) continue;
+              try { media.pause(); } catch { /* ignore */ }
+            }
+          }, true);
+        },
+      });
+    } catch { /* executeInMainWorld unavailable */ }
+  }
+}
+
 // Present a normal desktop Chrome identity to web pages before any of their
 // scripts run. Google sign-in rejects embedded browsers that expose Chromium/
 // Electron Client Hints (navigator.userAgentData) or lack the small
