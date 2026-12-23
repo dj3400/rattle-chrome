@@ -4,65 +4,6 @@
 // to the browser's own rattle:// pages, never to ordinary web content.
 const { contextBridge, ipcRenderer } = require('electron');
 
-// New and restored web tabs start with media locked until the user clicks or
-// presses a key on the page. Main tells the preload whether this document
-// should be locked; installing the guard in the page's main world at document
-// start stops sites such as YouTube from autoplaying or resuming in the
-// background even when Chromium's own autoplay policy would allow it.
-if (/^https?:$/.test(window.location.protocol)) {
-  let mediaLocked = false;
-  try {
-    if (typeof ipcRenderer.sendSync === 'function') mediaLocked = Boolean(ipcRenderer.sendSync('tab:media-locked'));
-  } catch { /* fall back to the normal autoplay policy */ }
-  if (mediaLocked) {
-    try {
-      contextBridge.executeInMainWorld({
-        func: () => {
-          let unlocked = false;
-          const hasActivation = () => unlocked || Boolean(
-            typeof navigator !== 'undefined'
-            && navigator.userActivation
-            && navigator.userActivation.isActive
-          );
-          const unlock = () => {
-            unlocked = true;
-            for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
-              window.removeEventListener(type, unlock, true);
-            }
-          };
-          for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
-            window.addEventListener(type, unlock, { capture: true, passive: true });
-          }
-          try {
-            const nativePlay = HTMLMediaElement.prototype.play;
-            HTMLMediaElement.prototype.play = function patchedPlay(...args) {
-              if (!hasActivation()) {
-                try { this.pause(); } catch { /* ignore */ }
-                return Promise.reject(new DOMException('play() blocked until the user interacts with the page', 'NotAllowedError'));
-              }
-              if (!unlocked) unlock();
-              return nativePlay.apply(this, args);
-            };
-          } catch { /* prototype frozen */ }
-          const stopMedia = (event) => {
-            const media = event.target;
-            if (hasActivation() || !media || typeof media.pause !== 'function') return;
-            try { media.pause(); } catch { /* ignore */ }
-          };
-          document.addEventListener('play', stopMedia, true);
-          document.addEventListener('playing', stopMedia, true);
-          document.addEventListener('DOMContentLoaded', () => {
-            if (hasActivation()) return;
-            for (const media of document.querySelectorAll('video,audio')) {
-              try { media.pause(); } catch { /* ignore */ }
-            }
-          }, true);
-        },
-      });
-    } catch { /* executeInMainWorld unavailable */ }
-  }
-}
-
 // Present a normal desktop Chrome identity to web pages before any of their
 // scripts run. Google sign-in rejects embedded browsers that expose Chromium/
 // Electron Client Hints (navigator.userAgentData) or lack the small
@@ -157,19 +98,10 @@ if (/^https?:$/.test(window.location.protocol)) {
 
 // Let main know when the user actually interacts with the page (mouse or
 // keyboard) so it can cancel a pending "focus the omnibox" reclaim after a new
-// tab opens. The first gesture also synchronously unlocks media so the click
-// that follows presses play on the first try. The messages carry no data and
-// are mapped to a controller via the sender's webContents id in main.
-let sentMediaUnlock = false;
-function reportPageInput() {
-  if (!sentMediaUnlock) {
-    sentMediaUnlock = true;
-    try { ipcRenderer.sendSync('tab:media-unlock'); } catch { /* ignore */ }
-  }
-  ipcRenderer.send('tab:user-input');
-}
+// tab opens. The message carries no data and is mapped to a controller via the
+// sender's webContents id in main.
 for (const type of ['pointerdown', 'keydown']) {
-  window.addEventListener(type, reportPageInput, { capture: true, passive: true });
+  window.addEventListener(type, () => ipcRenderer.send('tab:user-input'), { capture: true, passive: true });
 }
 
 if (window.location.protocol === 'rattle:') {

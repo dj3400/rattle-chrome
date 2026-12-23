@@ -2110,12 +2110,6 @@ class BrowserWindowController {
       error: null,
       showingError: false,
       discarded: Boolean(fromSession),
-      // Every new/restored web tab starts paused and silent until the user
-      // actually interacts with the page, so opening a new tab (including via
-      // links that open a new tab) never starts video/audio automatically.
-      // Once the user clicks, media unlocks synchronously so the first click
-      // on a video's play button starts playback immediately.
-      mediaLocked: Boolean(fromSession) || /^(https?:|file:)/i.test(target),
       lastActiveAt: Date.now(),
     };
 
@@ -2206,7 +2200,7 @@ class BrowserWindowController {
     tab.lastActiveAt = Date.now();
     tabRegistry.set(wc.id, { controller: this, tab });
     this.wireTab(tab);
-    if (tab.muted || tab.mediaLocked) {
+    if (tab.muted) {
       try { wc.setAudioMuted(true); } catch { /* ignore */ }
     }
     if (options.initialLoad === false) return tab;
@@ -3096,36 +3090,6 @@ class BrowserWindowController {
     });
 
     wc.on('media-started-playing', () => {
-      if (tab.mediaLocked) {
-        // A restored/startup tab tried to start media before the user touched
-        // it. Keep it muted and pause it once any in-flight user input has had
-        // a chance to unlock the tab; pausing synchronously here raced the
-        // pointerdown IPC and swallowed the first click on YouTube's play
-        // button, forcing the user to press play a second time.
-        tab.isAudible = false;
-        const lockedWcId = wc.id;
-        setTimeout(() => {
-          if (!this.tabs.has(tab.id) || !tab.mediaLocked) {
-            if (this.tabs.has(tab.id) && tab.wc && !tab.wc.isDestroyed() && tab.wc.id === lockedWcId) {
-              try {
-                tab.isAudible = typeof tab.wc.isCurrentlyAudible === 'function' ? tab.wc.isCurrentlyAudible() : tab.isAudible;
-              } catch { /* ignore */ }
-              this.notifyState();
-            }
-            return;
-          }
-          if (!tab.wc || tab.wc.isDestroyed() || tab.wc.id !== lockedWcId) return;
-          tab.isAudible = false;
-          try {
-            tab.wc.executeJavaScript(
-              `(() => { for (const media of document.querySelectorAll('video,audio')) { try { media.pause(); } catch {} } return true; })()`,
-              true,
-            ).catch(() => {});
-          } catch { /* page is navigating */ }
-          this.notifyState();
-        }, 180);
-        return;
-      }
       tab.isAudible = true;
       this.notifyState();
     });
@@ -4465,7 +4429,7 @@ class BrowserWindowController {
         const target = payload.id ? this.tabs.get(payload.id) : active;
         if (target) {
           target.muted = !target.muted;
-          if (target.wc) target.wc.setAudioMuted(Boolean(target.muted || target.mediaLocked));
+          if (target.wc) target.wc.setAudioMuted(Boolean(target.muted));
           this.notifyState();
         }
         break;
@@ -4751,49 +4715,11 @@ function registerIpc() {
     entry.controller.navigateTab(entry.tab, targetUrl);
   });
 
-  ipcMain.on('tab:media-locked', (event) => {
-    const entry = tabRegistry.get(event.sender.id);
-    event.returnValue = Boolean(entry && entry.tab && entry.tab.mediaLocked);
-  });
-
-  // Synchronous unlock sent by the preload on the first real pointer/key
-  // gesture. Because it is synchronous, the main process clears mediaLocked
-  // and unmutes the tab before the page's click handler calls play(), so the
-  // first press of a video's play button works immediately.
-  ipcMain.on('tab:media-unlock', (event) => {
-    const entry = tabRegistry.get(event.sender.id);
-    if (entry && entry.tab) {
-      const { tab, controller } = entry;
-      if (tab.mediaLocked) {
-        tab.mediaLocked = false;
-        if (tab.wc && !tab.wc.isDestroyed()) {
-          try {
-            tab.wc.setAudioMuted(Boolean(tab.muted));
-            tab.isAudible = typeof tab.wc.isCurrentlyAudible === 'function' ? tab.wc.isCurrentlyAudible() : tab.isAudible;
-          } catch { /* ignore */ }
-        }
-        controller.notifyState();
-      }
-    }
-    event.returnValue = true;
-  });
-
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {
     // The tab preload reports real pointer/key input so a pending Ctrl+T focus
     // reclaim stops once the user starts interacting with the page.
     const entry = tabRegistry.get(event.sender.id);
     if (entry) {
-      const { tab, controller } = entry;
-      if (tab.mediaLocked) {
-        tab.mediaLocked = false;
-        if (tab.wc && !tab.wc.isDestroyed()) {
-          try {
-            tab.wc.setAudioMuted(Boolean(tab.muted));
-            tab.isAudible = typeof tab.wc.isCurrentlyAudible === 'function' ? tab.wc.isCurrentlyAudible() : tab.isAudible;
-          } catch { /* ignore */ }
-        }
-        controller.notifyState();
-      }
       const hadReclaim = entry.controller.cancelOmniboxFocusReclaim();
       // The user chose the page over the omnibox: release any guarded focus
       // state in the shell now that the reclaim loop has stopped.
