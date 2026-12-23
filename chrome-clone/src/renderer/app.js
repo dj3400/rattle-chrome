@@ -1026,6 +1026,26 @@
     selectedSuggestion = 0;
     dropdownOpen = suggestionItems.length > 0;
     renderDropdown();
+    // Fetch Google's live suggestions after the local rows are already on
+    // screen; when they arrive, merge them without resetting the user's
+    // current arrow-key selection.
+    if (typeof api.remoteSuggest === 'function' && (result.searches || []).length > 0) {
+      api.remoteSuggest(text).then((remote) => {
+        if (seq !== suggestionSeq || !omniboxFocused) return;
+        if (omniboxInput.value.trim() !== text.trim()) return;
+        const extra = Array.isArray(remote) ? remote : [];
+        if (!extra.length) return;
+        const merged = {
+          history: result.history || [],
+          bookmarks: result.bookmarks || [],
+          searches: [...(result.searches || []), ...extra],
+        };
+        suggestionItems = buildSuggestionItems(merged, text);
+        if (selectedSuggestion >= suggestionItems.length) selectedSuggestion = 0;
+        dropdownOpen = suggestionItems.length > 0;
+        renderDropdown();
+      }).catch(() => {});
+    }
   }
 
   function scheduleSuggestions(text) {

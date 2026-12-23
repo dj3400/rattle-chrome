@@ -49,7 +49,7 @@ Read this before anything else in this repository.
   - **Bookmark and extension sync** — sync is direct with the installed Google Chrome profile;
     there is no OneDrive, Dropbox or shared-folder sync and no Google proprietary sync backend.
     A live mirror (`AccountBookmarks` / `Bookmarks` and `Secure Preferences`; built-in
-    component extensions are skipped) checks the local Chrome profile every 2 seconds: Chrome
+    component extensions are skipped) checks the local Chrome profile every 3 seconds: Chrome
     bookmark adds/edits/folder moves/deletions and extension installs, toggles, updates and
     removals are applied here automatically, while bookmark changes made in Rattle Chrome are
     written back to Chrome with a valid Chromium bookmark checksum as soon as no Chrome window
@@ -98,16 +98,32 @@ Read this before anything else in this repository.
     coalesced (16 ms), bookmark/favicon collections are only re-sent when they change, the tab
     strip reconciles DOM nodes in place instead of rebuilding on title/favicon/audio changes,
     and toolbar avatar/extension/media popup rendering is signature-guarded to avoid flicker
-    and forced layout work; session/profile writes are skipped when nothing changed; Chrome profile watching skips
-    unchanged profiles; favicon import reads metadata first and only decodes the icons actually
-    used; Chrome favicons are size-capped while streaming; popup snapshots use JPEG; caches and
-    permission decisions are bounded; and per-keystroke omnibox suggestions use the parity-tested
-    JS resolver instead of spawning the core executable. In local measurements on this machine
-    with the real 8-tab saved session and 9 extensions loaded, the packaged build restored the
-    session with only the active tab renderer live at ~971 MB working set / 436 MB private,
-    compared with ~1.52 GB working set / 548 MB private for the old eager 8-tab build;
-    Memory Saver keeps background tab memory bounded afterwards. Numbers depend on installed
-    extensions and the pages open.
+    and forced layout work; session/profile writes are skipped when nothing changed and
+    debounced navigation/session writes no longer force a synchronous whole-profile flush;
+    `profile.json` is written compact; Chrome profile watching polls only the default profile
+    every 3 s and skips unchanged profiles; favicon import reads metadata first and only decodes
+    the icons actually used; Chrome favicons are size-capped while streaming; popup snapshots use
+    JPEG; caches and permission decisions are bounded. The page-load and runtime hot paths were
+    also tightened: internal `rattle://` pages/assets are served from an in-memory cache with
+    direct asynchronous reads instead of `existsSync` + file fetches per resource; the per-request
+    Chrome identity header hook mutates headers in place with precomputed values instead of
+    cloning every request's headers and building a `Map`; history and bookmark lookups use
+    incrementally maintained indexes and a cached sorted history for omnibox search;
+    media-engagement checks use a versioned cache instead of re-parsing every history URL in the
+    renderer's blocking preload IPC; the Chrome identity script runs once from the preload instead
+    of being re-injected on every tab's `dom-ready`; internal-page broadcasts are coalesced and
+    signature-filtered per page so a download progress tick no longer re-renders History, New Tab
+    or Settings; extension toolbar metadata/icons are cached until an extension changes;
+    already-cached site icons are no longer re-downloaded on every page load; startup defers
+    background favicon/threat/sync work and trims the cached-Widevine wait; the Rattle core
+    verifies new omnibox inputs asynchronously instead of blocking navigation with a synchronous
+    helper process; and per-keystroke omnibox suggestions render local rows immediately while
+    Google Suggest is merged in afterwards.
+    In local measurements on this machine with the real 8-tab saved session and 9 extensions
+    loaded, the packaged build restored the session with only the active tab renderer live at
+    ~971 MB working set / 436 MB private, compared with ~1.52 GB working set / 548 MB private for
+    the old eager 8-tab build; Memory Saver keeps background tab memory bounded afterwards.
+    Numbers depend on installed extensions and the pages open.
   - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
     Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
     at startup so Chromium's component updater installs/updates Google's Widevine CDM. This
@@ -375,7 +391,7 @@ find, persistence) are described in [`docs/architecture.md`](docs/architecture.m
 
 ### Honest remaining limits
 
-- **Bookmarks and extensions sync directly with your installed Google Chrome profile — there is no OneDrive/shared-folder sync and no Google proprietary sync backend** — sign-in opens the real Google page, detects the account and supports sign-out. Sync reads and mirrors the local Chrome profile every 2 seconds: Chrome bookmark adds/edits/moves/deletions and extension installs/toggles/updates/removals propagate into Rattle Chrome (for example removing an extension in Chrome removes it here too), and Rattle bookmark edits/deletions are written back to Chrome's `AccountBookmarks`/`Bookmarks` with a valid Chromium checksum once no Chrome window is open. Extensions installed only in Rattle Chrome stay in Rattle and are not injected into Chrome's protected extension preferences. Other devices receive Chrome data only through Chrome's own sync; extension files are copied up to 512 MB / 25000 files per extension; profile data other than bookmarks and extensions (history, passwords, settings, open tabs) is not synced.
+- **Bookmarks and extensions sync directly with your installed Google Chrome profile — there is no OneDrive/shared-folder sync and no Google proprietary sync backend** — sign-in opens the real Google page, detects the account and supports sign-out. Sync reads and mirrors the local Chrome profile every 3 seconds: Chrome bookmark adds/edits/moves/deletions and extension installs/toggles/updates/removals propagate into Rattle Chrome (for example removing an extension in Chrome removes it here too), and Rattle bookmark edits/deletions are written back to Chrome's `AccountBookmarks`/`Bookmarks` with a valid Chromium checksum once no Chrome window is open. Extensions installed only in Rattle Chrome stay in Rattle and are not injected into Chrome's protected extension preferences. Other devices receive Chrome data only through Chrome's own sync; extension files are copied up to 512 MB / 25000 files per extension; profile data other than bookmarks and extensions (history, passwords, settings, open tabs) is not synced.
 - **Cast device discovery/streaming is still not implemented.**
 - **AI Mode is not Google’s AI Mode** — it is bring-your-own-key Gemini/OpenAI-compatible chat with no bundled key or live Google search grounding.
 - **Chrome Web Store installs are limited by Electron’s extension runtime and CRX signatures are not verified.** Live store download was not exercised in automated tests; offline CRX tests and the invalid-ID UI path are covered.
@@ -402,7 +418,7 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
   Google reject the browser), detects the signed-in account via Google's ListAccounts cookie
   endpoint, shows name/email/avatar in the profile avatar, menu and Settings, and signs out by
   clearing Google cookies. Bookmarks and extensions sync directly with the installed Google
-  Chrome profile (`chrome-sync.js`, polled every 2 seconds); there is no OneDrive/shared-folder
+  Chrome profile (`chrome-sync.js`, polled every 3 seconds); there is no OneDrive/shared-folder
   sync and no Google proprietary sync protocol. Chrome-side edits/deletions/toggles propagate
   to Rattle Chrome, Rattle bookmark edits/deletions are written back to Chrome when no Chrome
   window is open, and extension installs made only in Rattle Chrome are not injected into

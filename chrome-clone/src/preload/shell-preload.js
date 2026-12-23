@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
   ready: () => ipcRenderer.send('shell:ready'),
   command: (message) => ipcRenderer.send('shell:command', message),
   suggest: (text) => ipcRenderer.invoke('shell:suggest', text),
+  remoteSuggest: (text) => ipcRenderer.invoke('shell:remote-suggest', text),
   // While a shell popup (menu, omnibox dropdown, downloads bubble, tab search or
   // context menu) is visible, the main process hides the native tab view and
   // returns a snapshot of the page so the popup can be painted above it.

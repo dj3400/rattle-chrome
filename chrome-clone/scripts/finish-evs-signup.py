@@ -183,7 +183,12 @@ def main():
     subprocess.run(['taskkill', '/IM', 'Rattle Chrome.exe', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.6)
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-    subprocess.Popen([str(EXE)], cwd=str(PKG_DIR), creationflags=flags)
+    # Never inherit ELECTRON_RUN_AS_NODE: if this helper is launched from a
+    # shell that set it, the packaged browser would start as plain Node and
+    # exit immediately with "bad option" instead of opening a window.
+    launch_env = os.environ.copy()
+    launch_env.pop('ELECTRON_RUN_AS_NODE', None)
+    subprocess.Popen([str(EXE)], cwd=str(PKG_DIR), env=launch_env, creationflags=flags)
     print('')
     print('SUCCESS: Rattle Chrome is production-VMP signed and has been reopened.')
     print('Netflix playback should now pass the licence/device check. You can close this window.')

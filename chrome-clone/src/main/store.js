@@ -125,7 +125,48 @@ class Store {
     // Bumped whenever bookmarks or cached favicons change so the shell can
     // avoid re-sending those collections on every tab/navigation update.
     this.collectionsVersion = 0;
+    // Incremental history/bookmark indexes keep per-navigation and
+    // per-keystroke work O(1)/O(log n) instead of scanning the whole profile.
+    this.historyVersion = 0;
+    this._historyNewest = 0;
+    this._historyByUrl = null;
+    this._historySorted = null;
+    this._historySortedVersion = -1;
+    this._bookmarkByUrl = null;
+    this._bookmarkIndexVersion = -1;
     this.load();
+  }
+
+  _resetHistoryIndex() {
+    const byUrl = new Map();
+    let newest = 0;
+    for (const entry of this.data.history || []) {
+      if (!entry || typeof entry.url !== 'string') continue;
+      if (!byUrl.has(entry.url)) byUrl.set(entry.url, entry);
+      const time = Number(entry.lastVisitTime) || 0;
+      if (time > newest) newest = time;
+    }
+    this._historyByUrl = byUrl;
+    this._historyNewest = newest;
+    this._historySorted = null;
+    this._historySortedVersion = -1;
+  }
+
+  _historyIndex() {
+    if (!this._historyByUrl) this._resetHistoryIndex();
+    return this._historyByUrl;
+  }
+
+  _invalidateHistory() {
+    this._historyByUrl = null;
+    this._historySorted = null;
+    this._historySortedVersion = -1;
+    this.historyVersion += 1;
+  }
+
+  _resetBookmarkIndex() {
+    this._bookmarkByUrl = null;
+    this._bookmarkIndexVersion = -1;
   }
 
   load() {
@@ -211,6 +252,8 @@ class Store {
     } catch {
       this.data = defaultState();
     }
+    this._resetHistoryIndex();
+    this._resetBookmarkIndex();
   }
 
   saveNow() {
@@ -221,7 +264,7 @@ class Store {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       const tmp = `${this.filePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(this.data), 'utf8');
       fs.renameSync(tmp, this.filePath);
     } catch (error) {
       console.error('[store] save failed:', error.message);
@@ -235,6 +278,7 @@ class Store {
 
   bumpCollections() {
     this.collectionsVersion = (this.collectionsVersion || 0) + 1;
+    this._resetBookmarkIndex();
     return this.collectionsVersion;
   }
 
@@ -258,16 +302,17 @@ class Store {
     if (!/^https?:\/\//i.test(url)) return null;
     // Strictly increasing timestamps keep ordering deterministic when several
     // visits happen in the same millisecond (common in automated runs).
-    let newest = 0;
-    for (const entry of this.data.history) {
-      if (entry.lastVisitTime > newest) newest = entry.lastVisitTime;
-    }
-    const now = Math.max(Date.now(), newest + 1);
-    const existing = this.data.history.find((entry) => entry.url === url);
+    const now = Math.max(Date.now(), this._historyNewest + 1);
+    const index = this._historyIndex();
+    const existing = index.get(url);
     if (existing) {
       existing.lastVisitTime = now;
       existing.visitCount = (existing.visitCount || 1) + 1;
       if (title) existing.title = title;
+      this._historyNewest = now;
+      this._historySorted = null;
+      this._historySortedVersion = -1;
+      this.historyVersion += 1;
       this.save();
       return existing;
     }
@@ -279,15 +324,23 @@ class Store {
       visitCount: 1,
     };
     this.data.history.unshift(entry);
-    if (this.data.history.length > 5000) this.data.history.length = 5000;
+    index.set(url, entry);
+    if (this.data.history.length > 5000) {
+      const dropped = this.data.history.pop();
+      if (dropped && dropped.url !== url && index.get(dropped.url) === dropped) index.delete(dropped.url);
+    }
+    this._historyNewest = now;
+    this._historySorted = null;
+    this._historySortedVersion = -1;
+    this.historyVersion += 1;
     this.save();
     return entry;
   }
 
   updateHistoryTitle(url, title) {
     if (!title) return;
-    const entry = this.data.history.find((item) => item.url === url);
-    if (entry) {
+    const entry = this._historyIndex().get(url);
+    if (entry && entry.title !== title) {
       entry.title = title;
       this.save();
     }
@@ -295,18 +348,31 @@ class Store {
 
   removeHistory(ids) {
     const set = new Set(ids);
+    const before = this.data.history.length;
     this.data.history = this.data.history.filter((entry) => !set.has(entry.id));
-    this.save();
+    if (this.data.history.length !== before) {
+      this._invalidateHistory();
+      this._historyNewest = 0;
+      this.save();
+    }
   }
 
   clearHistory() {
+    if (!this.data.history.length) return;
     this.data.history = [];
+    this._invalidateHistory();
+    this._historyNewest = 0;
     this.save();
   }
 
   searchHistory(query, limit = 8) {
     const q = String(query || '').toLowerCase().trim();
-    const sorted = [...this.data.history].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+    if (!this._historySorted || this._historySortedVersion !== this.historyVersion) {
+      this._historySorted = [...this.data.history].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+      this._historySortedVersion = this.historyVersion;
+    }
+    const sorted = this._historySorted;
+    if (!q) return sorted.slice(0, limit);
     if (!q) return sorted.slice(0, limit);
     const tokens = q.split(/\s+/).filter(Boolean);
     const scored = [];
@@ -398,7 +464,16 @@ class Store {
   }
 
   findBookmark(url) {
-    return this.data.bookmarks.find((item) => item.url === url) || null;
+    if (!url) return null;
+    if (!this._bookmarkByUrl || this._bookmarkIndexVersion !== this.collectionsVersion) {
+      const map = new Map();
+      for (const item of this.data.bookmarks || []) {
+        if (item && typeof item.url === 'string' && !map.has(item.url)) map.set(item.url, item);
+      }
+      this._bookmarkByUrl = map;
+      this._bookmarkIndexVersion = this.collectionsVersion;
+    }
+    return this._bookmarkByUrl.get(url) || null;
   }
 
   updateBookmark(id, patch) {
@@ -426,12 +501,16 @@ class Store {
 
   searchBookmarks(query, limit = 5) {
     const q = String(query || '').toLowerCase().trim();
-    const list = [...this.data.bookmarks].sort((a, b) => b.dateAdded - a.dateAdded);
-    if (!q) return list.slice(0, limit);
+    if (!q) return this.data.bookmarks.slice(0, limit);
     const tokens = q.split(/\s+/).filter(Boolean);
-    return list
-      .filter((item) => tokens.every((token) => item.url.toLowerCase().includes(token) || String(item.title).toLowerCase().includes(token)))
-      .slice(0, limit);
+    const matches = [];
+    for (const item of this.data.bookmarks) {
+      const url = String(item.url || '').toLowerCase();
+      const title = String(item.title || '').toLowerCase();
+      if (tokens.every((token) => url.includes(token) || title.includes(token))) matches.push(item);
+    }
+    matches.sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
+    return matches.slice(0, limit);
   }
 
   // ---------- Downloads ----------
@@ -459,6 +538,17 @@ class Store {
     const item = this.data.downloads.find((entry) => entry.id === id);
     if (!item) return null;
     Object.assign(item, patch);
+    // Progress events arrive continuously; persist them at most every couple
+    // of seconds (final states still write immediately) so a long download
+    // does not rewrite the entire profile dozens of times per second.
+    const progressing = Boolean(patch && patch.state === 'progressing');
+    if (progressing) {
+      const now = Date.now();
+      if (this._lastDownloadProgressSave && now - this._lastDownloadProgressSave < 2000) return item;
+      this._lastDownloadProgressSave = now;
+    } else {
+      this._lastDownloadProgressSave = 0;
+    }
     this.save();
     return item;
   }

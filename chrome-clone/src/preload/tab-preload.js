@@ -157,7 +157,11 @@ if (/^https?:$/.test(window.location.protocol)) {
       },
       args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion],
     });
-  } catch { /* executeInMainWorld unavailable: main.js re-injects on dom-ready */ }
+  } catch {
+    // executeInMainWorld unavailable: let main.js fall back to injecting on
+    // dom-ready instead of running the identity script twice on every page.
+    try { ipcRenderer.send('tab:compat-inject-failed'); } catch { /* ignore */ }
+  }
 }
 
 // Let main know when the user actually interacts with the page (mouse or

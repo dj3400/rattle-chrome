@@ -20,8 +20,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const https = require('node:https');
-const { pathToFileURL } = require('node:url');
-const { execFileSync, execFile } = require('node:child_process');
+const { execFile } = require('node:child_process');
 
 const { Store } = require('./store');
 const urlTools = require('../shared/url');
@@ -332,12 +331,21 @@ function safetyThreatFor(url) {
   return safetyTools.classifyUrl(url, threatList.index);
 }
 
+let defaultBrowserCheckedAt = 0;
+let defaultBrowserCached = false;
+
 function isDefaultBrowser() {
+  const now = Date.now();
+  if (now - defaultBrowserCheckedAt < 2000) return defaultBrowserCached;
+  let value = false;
   try {
-    return app.isDefaultProtocolClient('http') && app.isDefaultProtocolClient('https');
+    value = app.isDefaultProtocolClient('http') && app.isDefaultProtocolClient('https');
   } catch {
-    return false;
+    value = false;
   }
+  defaultBrowserCheckedAt = now;
+  defaultBrowserCached = value;
+  return value;
 }
 
 // Default page zoom from Settings > Appearance. Per-site zoom overrides it.
@@ -372,33 +380,52 @@ function getCoreExecutable() {
 let coreExecutable = null;
 const coreMismatchInputs = new Set();
 const coreResolveCache = new Map(); // bounded cache of resolved inputs (including failures)
+const coreVerifyInFlight = new Set();
 
-function coreResolve(input) {
-  if (!coreExecutable) return null;
-  if (coreResolveCache.has(input)) return coreResolveCache.get(input);
-  let parsed = null;
+function warnCoreMismatch(text, js, core) {
+  if (!text || coreMismatchInputs.has(text)) return;
+  if (js.kind !== core.kind || js.url !== core.url
+    || js.displayUrl !== core.displayUrl || js.query !== core.query) {
+    if (coreMismatchInputs.size >= 200) coreMismatchInputs.clear();
+    coreMismatchInputs.add(text);
+    console.warn('[core] JS/Rattle mismatch for input:', JSON.stringify(text), js, core);
+  }
+}
+
+// Verify a fresh omnibox input against the Rattle-dialect core off the main
+// thread. Spawning the helper synchronously on every Enter/URL open blocked the
+// main process for tens of milliseconds before navigation even started. The JS
+// twin is parity-tested against the core, so it answers immediately while the
+// core result fills the cache and any divergence is logged.
+function verifyInputWithCore(text) {
+  if (!coreExecutable || coreResolveCache.has(text) || coreVerifyInFlight.has(text)) return;
+  if (coreVerifyInFlight.size >= 64) return;
+  const executable = coreExecutable;
+  coreVerifyInFlight.add(text);
   try {
-    const out = execFileSync(coreExecutable, ['resolve', input], {
-      encoding: 'utf8',
-      timeout: 1500,
-      windowsHide: true,
+    execFile(executable, ['resolve', text], { encoding: 'utf8', timeout: 1500, windowsHide: true }, (error, stdout) => {
+      coreVerifyInFlight.delete(text);
+      let parsed = null;
+      try { parsed = error ? null : parseCoreOutput(stdout); } catch { parsed = null; }
+      if (coreResolveCache.size >= 256) {
+        const oldest = coreResolveCache.keys().next().value;
+        coreResolveCache.delete(oldest);
+      }
+      coreResolveCache.set(text, parsed);
+      if (parsed) {
+        try { warnCoreMismatch(text, urlTools.resolveInput(text), parsed); } catch { /* best effort */ }
+      }
     });
-    parsed = parseCoreOutput(out);
   } catch {
-    parsed = null;
+    coreVerifyInFlight.delete(text);
   }
-  if (coreResolveCache.size >= 256) {
-    const oldest = coreResolveCache.keys().next().value;
-    coreResolveCache.delete(oldest);
-  }
-  coreResolveCache.set(input, parsed);
-  return parsed;
 }
 
 /**
- * Resolve omnibox text. When the Rattle-dialect core executable is available
- * it is the source of truth; the JS twin is the fallback for unpackaged dev
- * runs and for platforms where the core has not been built.
+ * Resolve omnibox text. The parity-tested JS resolver answers synchronously so
+ * navigation and suggestions are never blocked by a helper process; the
+ * Rattle-dialect core verifies each new input asynchronously and cached core
+ * results remain the source of truth for repeat requests.
  */
 const SEARCH_ENGINE_TEMPLATES = {
   google: 'https://www.google.com/search?q=',
@@ -416,25 +443,15 @@ function searchUrlFor(engine, query) {
 
 function resolveInput(input) {
   const text = String(input == null ? '' : input);
-  const fromCore = coreResolve(text);
-  let result;
-  if (fromCore) {
-    // Verify every resolution against the JS twin (cheap, no extra process) and
-    // warn once per mismatching input instead of comparing only the first call.
-    try {
-      const js = urlTools.resolveInput(text);
-      if (js.kind !== fromCore.kind || js.url !== fromCore.url
-        || js.displayUrl !== fromCore.displayUrl || js.query !== fromCore.query) {
-        if (!coreMismatchInputs.has(text)) {
-          if (coreMismatchInputs.size >= 200) coreMismatchInputs.clear();
-          coreMismatchInputs.add(text);
-          console.warn('[core] JS/Rattle mismatch for input:', JSON.stringify(text), js, fromCore);
-        }
-      }
-    } catch { /* parity check is best effort */ }
-    result = fromCore;
+  let result = urlTools.resolveInput(text);
+  if (coreResolveCache.has(text)) {
+    const fromCore = coreResolveCache.get(text);
+    if (fromCore) {
+      try { warnCoreMismatch(text, result, fromCore); } catch { /* parity check is best effort */ }
+      result = fromCore;
+    }
   } else {
-    result = urlTools.resolveInput(text);
+    verifyInputWithCore(text);
   }
   if (result.kind === 'search' && result.query != null) {
     const engine = store && store.settings ? store.settings.searchEngine : 'google';
@@ -554,13 +571,15 @@ function userAgentForSession() {
   return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_COMPAT_FULL} Safari/537.36`;
 }
 
-function injectChromeCompatIdentity(wc) {
+function injectChromeCompatIdentity(wc, options = {}) {
   if (!wc || wc.isDestroyed()) return;
   const current = wc.getURL();
   if (!/^https?:/i.test(current)) return;
-  try {
-    wc.executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT, true).catch(() => {});
-  } catch { /* ignore */ }
+  if (!options.skipMainFrame) {
+    try {
+      wc.executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT, true).catch(() => {});
+    } catch { /* ignore */ }
+  }
   try {
     const frames = wc.mainFrame ? wc.mainFrame.framesInSubtree : [];
     for (const frame of frames) {
@@ -594,14 +613,54 @@ function resolveRattleFile(url) {
   return path.join(PAGES_DIR, file);
 }
 
+const RATTLE_MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+};
+const rattleAssetCache = new Map(); // file path -> Promise<{ buffer, contentType }>
+
+function readRattleAsset(file) {
+  const cached = rattleAssetCache.get(file);
+  if (cached) return cached;
+  const reading = fs.promises.readFile(file).then((buffer) => ({
+    buffer,
+    contentType: RATTLE_MIME_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
+  }));
+  rattleAssetCache.set(file, reading);
+  reading.catch(() => { rattleAssetCache.delete(file); });
+  return reading;
+}
+
 async function handleRattleProtocol(request) {
   try {
     const file = resolveRattleFile(request.url);
-    if (!file || !fs.existsSync(file)) {
+    if (!file) {
       return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } });
     }
-    return net.fetch(pathToFileURL(file).toString());
+    const { buffer, contentType } = await readRattleAsset(file);
+    return new Response(buffer, {
+      status: 200,
+      headers: {
+        'content-type': contentType,
+        'cache-control': 'no-cache',
+      },
+    });
   } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } });
+    }
     return new Response(`Bad request: ${error.message}`, { status: 400 });
   }
 }
@@ -622,38 +681,64 @@ function ensureSession(partition) {
   // a normal desktop Chrome identity.
   const chromeUa = userAgentForSession();
   const clientPlatform = process.platform === 'win32' ? '"Windows"' : process.platform === 'darwin' ? '"macOS"' : '"Linux"';
+  // Precompute every header Chrome identity we rewrite so the onBeforeSendHeaders
+  // hot path (runs for every request, including all subresources) allocates
+  // nothing in the common case and only scans existing header names when a
+  // differently-cased key needs to be replaced.
+  const requiredIdentityHeaders = [
+    ['User-Agent', chromeUa],
+    ['Accept-Language', 'en-US,en;q=0.9'],
+    ['sec-ch-ua', CHROME_COMPAT_SEC_CH_UA],
+    ['sec-ch-ua-mobile', '?0'],
+    ['sec-ch-ua-platform', clientPlatform],
+  ];
+  const highEntropyIdentityHeaders = [
+    ['sec-ch-ua-full-version-list', CHROME_COMPAT_SEC_CH_UA_FULL],
+    ['sec-ch-ua-full-version', `"${CHROME_COMPAT_FULL}"`],
+    ['sec-ch-ua-arch', '"x86"'],
+    ['sec-ch-ua-bitness', '"64"'],
+    ['sec-ch-ua-platform-version', `"${CHROME_COMPAT_PLATFORM_VERSION}"`],
+    ['sec-ch-ua-model', '""'],
+    ['sec-ch-ua-wow64', '?0'],
+    ['sec-ch-ua-form-factors', '"Desktop"'],
+  ];
   try {
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
       try {
-        const headers = { ...(details.requestHeaders || {}) };
-        const keys = new Map(Object.keys(headers).map((key) => [key.toLowerCase(), key]));
-        const setHeader = (name, value) => {
-          const existing = keys.get(name.toLowerCase());
-          headers[existing || name] = value;
+        const headers = details.requestHeaders || {};
+        let lowerKeys = null;
+        const findHeaderKey = (name) => {
+          if (!lowerKeys) {
+            lowerKeys = Object.create(null);
+            for (const key in headers) lowerKeys[key.toLowerCase()] = key;
+          }
+          return lowerKeys[name] || name;
         };
-        setHeader('User-Agent', chromeUa);
-        setHeader('Accept-Language', 'en-US,en;q=0.9');
-        setHeader('sec-ch-ua', CHROME_COMPAT_SEC_CH_UA);
-        setHeader('sec-ch-ua-mobile', '?0');
-        setHeader('sec-ch-ua-platform', clientPlatform);
-        // Keep every high-entropy Client Hint in sync with the same identity
-        // whenever the site asked Chromium to send it; otherwise the raw
-        // Chromium values would contradict the spoofed low-entropy hints and
-        // navigator.userAgentData.
-        const highEntropy = [
-          ['sec-ch-ua-full-version-list', CHROME_COMPAT_SEC_CH_UA_FULL],
-          ['sec-ch-ua-full-version', `"${CHROME_COMPAT_FULL}"`],
-          ['sec-ch-ua-arch', '"x86"'],
-          ['sec-ch-ua-bitness', '"64"'],
-          ['sec-ch-ua-platform-version', `"${CHROME_COMPAT_PLATFORM_VERSION}"`],
-          ['sec-ch-ua-model', '""'],
-          ['sec-ch-ua-wow64', '?0'],
-          ['sec-ch-ua-form-factors', '"Desktop"'],
-        ];
-        for (const [name, value] of highEntropy) {
-          if (keys.has(name)) setHeader(name, value);
+        for (let i = 0; i < requiredIdentityHeaders.length; i += 1) {
+          const name = requiredIdentityHeaders[i][0];
+          const value = requiredIdentityHeaders[i][1];
+          const key = Object.prototype.hasOwnProperty.call(headers, name) ? name : findHeaderKey(name.toLowerCase());
+          if (headers[key] !== value) headers[key] = value;
         }
-        if (store && store.settings.doNotTrack === true) setHeader('DNT', '1');
+        // Only replace high-entropy Client Hints the site asked Chromium to
+        // send; never add hints the request did not already include.
+        for (let i = 0; i < highEntropyIdentityHeaders.length; i += 1) {
+          const name = highEntropyIdentityHeaders[i][0];
+          const value = highEntropyIdentityHeaders[i][1];
+          let key = null;
+          if (Object.prototype.hasOwnProperty.call(headers, name)) key = name;
+          else if (lowerKeys && lowerKeys[name]) key = lowerKeys[name];
+          else if (!lowerKeys) {
+            for (const existing in headers) {
+              if (existing.toLowerCase() === name) { key = existing; break; }
+            }
+          }
+          if (key && headers[key] !== value) headers[key] = value;
+        }
+        if (store && store.settings.doNotTrack === true) {
+          const dntKey = Object.prototype.hasOwnProperty.call(headers, 'DNT') ? 'DNT' : findHeaderKey('dnt');
+          if (headers[dntKey] !== '1') headers[dntKey] = '1';
+        }
         callback({ cancel: false, requestHeaders: headers });
       } catch {
         callback({ cancel: false, requestHeaders: details.requestHeaders });
@@ -1019,6 +1104,9 @@ async function fetchFaviconAsDataUrl(url) {
 function cacheFaviconFromPage(pageUrl, faviconUrl) {
   const host = faviconHostFor(pageUrl);
   if (!host || !faviconUrl) return;
+  // The site already has a cached real icon: skip re-downloading it on every
+  // visit (keeps page loads lighter and avoids needless profile writes).
+  if (store.data.favicons && store.data.favicons[host]) return;
   if (/^data:image\//i.test(faviconUrl)) {
     storeFaviconData(host, faviconUrl);
     return;
@@ -1295,8 +1383,21 @@ function extensionIconDataUrl(ext, manifest) {
 // UI-facing extension metadata shared by the browser shell (toolbar actions and
 // the extensions dropdown) and chrome://extensions. Shell state normally omits
 // internal page data, so extensions must be included explicitly.
+let extensionShellCacheSignature = '';
+let extensionShellCacheList = [];
+let currentExtensionShellSignature = '';
+
 function extensionShellList() {
-  return (store && store.data && Array.isArray(store.data.extensions) ? store.data.extensions : []).map((ext) => {
+  const extensions = store && store.data && Array.isArray(store.data.extensions) ? store.data.extensions : [];
+  let signature = '';
+  for (const ext of extensions) {
+    if (!ext) continue;
+    signature += `${ext.id || ''}|${ext.path || ''}|${ext.enabled ? 1 : 0}|${ext.runtimeId || ''}|${ext.updatedAt || 0}|${ext.name || ''};`;
+  }
+  currentExtensionShellSignature = signature;
+  if (signature === extensionShellCacheSignature) return extensionShellCacheList;
+  const list = extensions.map((ext) => {
+    if (!ext) return ext;
     let manifest = null;
     try { manifest = extensionCompat.readManifest(ext.path); } catch { /* ignore */ }
     const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
@@ -1314,6 +1415,9 @@ function extensionShellList() {
       hasAction: Boolean(manifest && manifest.action),
     };
   });
+  extensionShellCacheSignature = signature;
+  extensionShellCacheList = list;
+  return list;
 }
 
 const syncExtensionRuntime = {
@@ -1458,19 +1562,28 @@ let chromePendingPolledAt = 0;
 
 function chromeProfileWatchSignature() {
   try {
-    const profiles = chromeImportTools.listChromeProfiles();
-    if (!profiles.length) return '';
-    const profile = profiles.find((item) => item.name === 'Default') || profiles[0];
+    // Poll the active/default Chrome profile directly instead of reading the
+    // whole User Data directory every 2 s. Fall back to profile discovery only
+    // when there is no Default profile.
+    const root = chromeImportTools.defaultChromeUserDataDir();
+    let profileDir = path.join(root, 'Default');
+    let exists = false;
+    try { exists = fs.statSync(profileDir).isDirectory(); } catch { exists = false; }
+    if (!exists) {
+      const profiles = chromeImportTools.listChromeProfiles(root);
+      if (!profiles.length) return '';
+      profileDir = profiles[0].dir;
+    }
     const files = ['AccountBookmarks', 'Bookmarks', 'Secure Preferences', 'Preferences', 'Favicons'];
     const parts = files.map((name) => {
       try {
-        const stat = fs.statSync(path.join(profile.dir, name));
+        const stat = fs.statSync(path.join(profileDir, name));
         return `${name}:${stat.mtimeMs}:${stat.size}`;
       } catch {
         return `${name}:-`;
       }
     });
-    return `${profile.dir}|${profiles.map((item) => item.name).join(',')}|${parts.join('|')}`;
+    return `${profileDir}|${parts.join('|')}`;
   } catch {
     return '';
   }
@@ -1501,7 +1614,7 @@ function startChromeWatcher() {
     } catch { /* ignore */ } finally {
       chromeWatcherBusy = false;
     }
-  }, 2000);
+  }, 3000);
   if (chromeWatcherTimer.unref) chromeWatcherTimer.unref();
 }
 
@@ -1740,7 +1853,7 @@ class BrowserWindowController {
     this.win.on('focus', () => this.notifyState());
     this.win.on('blur', () => this.notifyState());
     this.win.on('close', () => {
-      this.persistSessionNow();
+      this.persistSessionNow({ immediate: true });
     });
     this.win.on('closed', () => {
       cancelPermissionRequests((req) => req.controller === this);
@@ -2875,7 +2988,8 @@ class BrowserWindowController {
       store.updateDownload(id, patch);
     }
     this.notifyState();
-    broadcastInternalData();
+    const finalState = Boolean(patch && (patch.state === 'completed' || patch.state === 'blocked' || patch.state === 'cancelled' || patch.state === 'interrupted'));
+    broadcastInternalData(finalState ? 20 : 150);
   }
 
   allDownloads() {
@@ -2926,7 +3040,14 @@ class BrowserWindowController {
   wireTab(tab) {
     const wc = tab.wc;
 
-    wc.on('dom-ready', () => { injectChromeCompatIdentity(wc); });
+    wc.on('dom-ready', () => {
+    // tab-preload.js already injects the Chrome identity into the main world
+    // before any page script runs; only re-run it here when that bridge was
+    // unavailable (or for http(s) iframes, which have no preload).
+    const needsMainFrame = Boolean(tab.needsCompatInject);
+    tab.needsCompatInject = false;
+    injectChromeCompatIdentity(wc, { skipMainFrame: !needsMainFrame });
+  });
 
     wc.on('enter-html-full-screen', () => { this.enterHtmlFullscreen(tab); });
     wc.on('leave-html-full-screen', () => { this.leaveHtmlFullscreen(tab); });
@@ -2942,7 +3063,7 @@ class BrowserWindowController {
       const list = (favicons || []).filter((item) => /^(https?:|data:)/i.test(item)
         && !(/^data:/i.test(item) && item.length > 4096));
       const favicon = list[0] || '';
-      if (favicon && favicon.length <= 4096) {
+      if (favicon && favicon.length <= 4096 && favicon !== tab.favicon) {
         tab.favicon = favicon;
         this.scheduleSessionSave();
         this.notifyState();
@@ -3556,7 +3677,7 @@ class BrowserWindowController {
     this._sessionTimer = setTimeout(() => this.persistSessionNow(), 300);
   }
 
-  persistSessionNow() {
+  persistSessionNow({ immediate = false } = {}) {
     if (this.incognito) return;
     if (this._sessionTimer) {
       clearTimeout(this._sessionTimer);
@@ -3588,7 +3709,10 @@ class BrowserWindowController {
     if (signature === this._lastSessionSignature) return;
     this._lastSessionSignature = signature;
     store.saveSession(payload);
-    store.saveNow();
+    // Let the normal debounced writer coalesce this with history/favicon/title
+    // updates instead of blocking the main thread with a synchronous whole-
+    // profile write shortly after each navigation.
+    if (immediate) store.saveNow();
   }
 
   // ----- state -----
@@ -3700,17 +3824,23 @@ class BrowserWindowController {
       lastVisitTime: item.lastVisitTime,
     }));
     const bookmarks = store.searchBookmarks(q, 3).map((item) => ({ title: item.title, url: item.url }));
-    // The JS resolver is parity-tested against the Rattle-dialect core on
-    // every vector; using it for per-keystroke suggestions avoids spawning the
-    // core executable synchronously on the main process while typing.
+    // Return local history/bookmark rows immediately; the renderer asks for
+    // remote Google suggestions separately so a slow network never delays the
+    // dropdown while typing.
     const resolution = urlTools.resolveInput(q);
-    let searches = [];
-    if (resolution.kind === 'search') {
-      const engine = store.settings.searchEngine || 'google';
-      const remote = engine === 'google' ? await googleSuggest(q) : [];
-      searches = [q, ...remote.filter((item) => item.toLowerCase() !== q.toLowerCase())].slice(0, 6);
-    }
+    const searches = resolution.kind === 'search' ? [q] : [];
     return { history, bookmarks, searches };
+  }
+
+  async getRemoteSuggestions(text) {
+    const q = String(text || '').trim();
+    if (!q) return [];
+    const resolution = urlTools.resolveInput(q);
+    if (resolution.kind !== 'search') return [];
+    const engine = store.settings.searchEngine || 'google';
+    if (engine !== 'google') return [];
+    const remote = await googleSuggest(q);
+    return remote.filter((item) => String(item || '').toLowerCase() !== q.toLowerCase()).slice(0, 5);
   }
 
   // ----- internal page API -----
@@ -4716,22 +4846,123 @@ function broadcastState() {
   for (const controller of controllers) controller.notifyState();
 }
 
-function broadcastInternalData() {
-  const snapshot = store.snapshot();
-  for (const [webContentsId, entry] of tabRegistry.entries()) {
+// Cache the set of media-engaged base domains from profile history. This used
+// to parse every history URL synchronously in the renderer's blocking preload
+// IPC on every page load; with the cache (invalidated by Store.historyVersion)
+// each document start is a binary-search-free Set lookup.
+let mediaEngagementCache = { version: -1, bases: null };
+
+function mediaEngagedBases() {
+  const version = store ? store.historyVersion : 0;
+  if (mediaEngagementCache.bases && mediaEngagementCache.version === version) return mediaEngagementCache.bases;
+  const counts = new Map();
+  for (const entry of (store && store.data.history) || []) {
+    try {
+      const host = new URL(entry.url).hostname.toLowerCase().replace(/^www\./, '');
+      const base = host.split('.').slice(-2).join('.');
+      counts.set(base, (counts.get(base) || 0) + 1);
+    } catch { /* ignore malformed history url */ }
+  }
+  const bases = new Set();
+  for (const [base, count] of counts) {
+    if (count >= 3) bases.add(base);
+  }
+  mediaEngagementCache = { version, bases };
+  return bases;
+}
+
+let internalDataBroadcastTimer = null;
+let internalDataBroadcastAt = 0;
+const internalPageSignatures = new Map(); // webContents id -> last data signature
+
+function internalPageHost(tab) {
+  try {
+    return new URL(tab.actualUrl).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+// Only the fields a given internal page reads contribute to its update
+// signature, so for example download progress updates do not force an open
+// History/New Tab/Settings page to re-render and reserialize the whole profile.
+function internalPageSignature(host, data) {
+  switch (host) {
+    case 'history':
+      return `h${store.historyVersion}:c${store.collectionsVersion}`;
+    case 'bookmarks':
+      return `c${store.collectionsVersion}`;
+    case 'newtab':
+      return `c${store.collectionsVersion}:${JSON.stringify(data.shortcuts)}`;
+    case 'downloads':
+      return JSON.stringify(data.downloads);
+    case 'extensions':
+      return currentExtensionShellSignature;
+    case 'passwords':
+      return `c${store.collectionsVersion}:${data.passwordVaultEncrypted ? 1 : 0}:${JSON.stringify(data.passwords)}`;
+    case 'settings':
+      return JSON.stringify({ settings: data.settings, account: data.account, sync: data.sync, system: data.system });
+    case 'ai-mode':
+      return JSON.stringify(data.ai);
+    default:
+      return JSON.stringify(data);
+  }
+}
+
+function broadcastInternalDataNow() {
+  if (!store) return;
+  // Internal pages in normal windows all share the same profile data, so build
+  // the payload once per broadcast instead of per open internal tab. Incognito
+  // windows keep their own downloads/account view.
+  let sharedNormalData = null;
+  const liveIds = new Set();
+  for (const entry of tabRegistry.values()) {
     const { controller, tab } = entry;
-    if (!/^rattle:\/\//i.test(tab.actualUrl)) continue;
+    if (!tab || !/^rattle:\/\//i.test(tab.actualUrl || '')) continue;
     try {
       const wc = tab.wc;
-      if (wc && !wc.isDestroyed()) {
-        wc.send(IPC.INTERNAL_DATA, {
-          theme: currentTheme(controller),
-          incognito: controller.incognito,
-          data: controller.internalData(),
-        });
+      if (!wc || wc.isDestroyed()) continue;
+      let data;
+      if (controller.incognito) {
+        data = controller.internalData();
+      } else {
+        if (!sharedNormalData) sharedNormalData = controller.internalData();
+        data = sharedNormalData;
       }
+      const theme = currentTheme(controller);
+      const signature = `${theme}:${internalPageSignature(internalPageHost(tab), data)}`;
+      if (internalPageSignatures.get(wc.id) === signature) continue;
+      internalPageSignatures.set(wc.id, signature);
+      liveIds.add(wc.id);
+      wc.send(IPC.INTERNAL_DATA, {
+        theme,
+        incognito: controller.incognito,
+        data,
+      });
     } catch { /* tab is gone */ }
   }
+  for (const id of internalPageSignatures.keys()) {
+    if (!tabRegistry.has(id)) internalPageSignatures.delete(id);
+  }
+}
+
+// Coalesce bursts of internal state changes (favicon prewarm, download
+// progress, theme/clipboard updates) into a single IPC payload per window so
+// internal pages never re-render the whole profile on every event.
+function broadcastInternalData(delay = 50) {
+  if (internalDataBroadcastTimer) {
+    const due = Date.now() + delay;
+    if (due <= internalDataBroadcastAt) return;
+    clearTimeout(internalDataBroadcastTimer);
+    internalDataBroadcastTimer = null;
+  }
+  internalDataBroadcastAt = Date.now() + delay;
+  internalDataBroadcastTimer = setTimeout(() => {
+    internalDataBroadcastTimer = null;
+    internalDataBroadcastAt = 0;
+    broadcastInternalDataNow();
+  }, delay);
+  if (internalDataBroadcastTimer.unref) internalDataBroadcastTimer.unref();
 }
 
 function registerIpc() {
@@ -4752,6 +4983,16 @@ function registerIpc() {
       return await controller.getSuggestions(text);
     } catch {
       return { history: [], bookmarks: [], searches: [] };
+    }
+  });
+
+  ipcMain.handle(IPC.SHELL_REMOTE_SUGGEST, async (event, text) => {
+    const controller = controllerByShell.get(event.sender.id);
+    if (!controller) return [];
+    try {
+      return await controller.getRemoteSuggestions(text);
+    } catch {
+      return [];
     }
   });
 
@@ -4807,6 +5048,11 @@ function registerIpc() {
   // media (for example YouTube), while unfamiliar origins wait for a click.
   // Tabs opened from links/bookmarks/window.open in a new tab are never
   // treated as engaged until the user interacts with that tab.
+  ipcMain.on('tab:compat-inject-failed', (event) => {
+    const entry = tabRegistry.get(event.sender.id);
+    if (entry && entry.tab) entry.tab.needsCompatInject = true;
+  });
+
   ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {
     let engaged = false;
     try {
@@ -4820,18 +5066,7 @@ function registerIpc() {
         : (event.sender && !event.sender.isDestroyed() ? event.sender.getURL() : '');
       const host = new URL(senderUrl).hostname.toLowerCase().replace(/^www\./, '');
       const base = host.split('.').slice(-2).join('.');
-      const history = store && Array.isArray(store.data.history) ? store.data.history : [];
-      let visits = 0;
-      for (const entry of history) {
-        try {
-          const h = new URL(entry.url).hostname.toLowerCase().replace(/^www\./, '');
-          if (h === host || h.split('.').slice(-2).join('.') === base) visits += 1;
-        } catch { /* ignore malformed history url */ }
-        if (visits >= 3) {
-          engaged = true;
-          break;
-        }
-      }
+      engaged = mediaEngagedBases().has(base);
     } catch { /* ignore */ }
     event.returnValue = engaged;
   });
@@ -5044,14 +5279,16 @@ if (!gotLock) {
 
     // Fetch real site icons in the background for bookmarks, shortcuts and
     // recent history rows that have no cached favicon yet.
-    setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 1500);
-    setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 2500);
+    // Defer background network/disk work until after the first window and its
+    // first page have had a chance to load without competing for CPU/network.
+    setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 3000);
+    setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 3500);
     setTimeout(async () => {
       try { await restoreExtensionsPromise; } catch { /* ignore */ }
       try { await syncChromeProfileNow(); } catch { /* ignore */ }
       startChromeWatcher();
       try { await refreshGoogleAccount(); } catch { /* ignore */ }
-    }, 1200);
+    }, 1500);
 
     // Widevine CDM is already cached on disk after the first run. Don't hold
     // the first window hostage while ECS re-validates it in the background;
@@ -5063,7 +5300,7 @@ if (!gotLock) {
       try {
         await Promise.race([
           protectedContentPromise,
-          new Promise((resolve) => { shortTimer = setTimeout(resolve, 250); if (shortTimer.unref) shortTimer.unref(); }),
+          new Promise((resolve) => { shortTimer = setTimeout(resolve, 100); if (shortTimer.unref) shortTimer.unref(); }),
         ]);
       } finally {
         if (shortTimer) clearTimeout(shortTimer);
@@ -5107,7 +5344,7 @@ if (!gotLock) {
       clearInterval(chromeWatcherTimer);
       chromeWatcherTimer = null;
     }
-    for (const controller of controllers) controller.persistSessionNow();
+    for (const controller of controllers) controller.persistSessionNow({ immediate: true });
     if (store) store.saveNow();
     // Flush cookies/cache to disk so closing or signing/relaunching the app
     // does not drop login sessions.

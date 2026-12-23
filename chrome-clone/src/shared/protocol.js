@@ -6,6 +6,7 @@ module.exports = {
   SHELL_COMMAND: 'shell:command',
   SHELL_READY: 'shell:ready',
   SHELL_SUGGEST: 'shell:suggest',
+  SHELL_REMOTE_SUGGEST: 'shell:remote-suggest',
   SHELL_OVERLAY: 'shell:overlay',
   SHELL_PERMISSION_DECISION: 'shell:permission-decision',
   SHELL_DANGER_DECISION: 'shell:danger-decision',

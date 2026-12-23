@@ -167,11 +167,16 @@ navigateTabResolved(tab, resolution) → navigateTab(tab, resolution.url, resolu
   the JS twin in `src/shared/url.js` is kept behaviourally identical and is the parity oracle.
 - **Suggestions** take a different path: the shell calls
   `browserAPI.suggest(text)` → `ipcMain.handle('shell:suggest')` → `controller.getSuggestions`.
-  That combines `store.searchHistory` (top 5), `store.searchBookmarks` (top 3) and, only when
-  the resolver classifies the text as a search, `googleSuggest(query)` — an HTTPS request to
+  That returns local `store.searchHistory` (top 5), `store.searchBookmarks` (top 3) and the
+  typed search row immediately (the identity resolver runs synchronously using the parity-tested
+  JS twin, while new inputs are verified by the Rattle core asynchronously in the background).
+  When the resolver classifies the text as a search, the shell then calls
+  `browserAPI.remoteSuggest(text)` → `controller.getRemoteSuggestions` to fetch
+  `googleSuggest(query)` — an HTTPS request to
   `https://suggestqueries.google.com/complete/search?client=chrome&hl=en&q=…` with a 1.4 s
-  timeout and a 64 KB body cap. The shell debounces input by 55 ms and drops stale responses
-  by sequence number.
+  timeout and a 64 KB body cap — and merges the returned rows into the already-visible dropdown
+  without resetting the selected row. The shell debounces input by 55 ms and drops stale
+  responses by sequence number.
 - The dropdown is built in `app.js` (`buildSuggestionItems`): a URL row first for URL-like
   input, then up to 6 search suggestions, then history and bookmark rows (deduplicated by
   URL), capped at 10 rows.
@@ -226,7 +231,7 @@ notifyState() ──coalesced 16 ms──▶ shell:state ──▶ applyState(st
               └─ui:find-theme (if find open)──▶ find.js                   [find]
 
 broadcastState()      = notifyState() for every open window
-broadcastInternalData() = snapshots store → internal:data for every tab on rattle://
+broadcastInternalData() = coalesced (50 ms; 150 ms download progress) + per-page signature check → internal:data
 sendToShell(payload)  ──shell:command (ui:focus-omnibox | ui:toast | ui:close-popups | ui:blur-omnibox |
                         ui:permission-prompt | ui:danger-prompt | ui:translate-state)──▶ app.js
 ```
@@ -260,7 +265,8 @@ use the same string literals because they cannot `require` project files.
 | `shell:command` | main → shell | `send` | UI directives: `ui:focus-omnibox`, `ui:toast`, `ui:close-popups`, `ui:blur-omnibox`. |
 | `shell:state` | main → shell | `send` | Full state snapshot. |
 | `shell:ready` | shell → main | `send` | Shell finished loading; main answers with a state snapshot. |
-| `shell:suggest` | shell → main | `invoke` | Omnibox suggestions (history, bookmarks, Google Suggest). |
+| `shell:suggest` | shell → main | `invoke` | Immediate omnibox suggestions (history, bookmarks, typed search row). |
+| `shell:remote-suggest` | shell → main | `invoke` | Google Suggest rows fetched separately and merged into the open dropdown. |
 | `shell:overlay` | shell → main | `invoke` | `true` while a shell popup is visible → main detaches the active tab (and find) view and resolves with a PNG data URL of the page from `capturePage()`, or `null`; `false` re-attaches the views and re-runs layout. |
 | `shell:permission-decision` | shell → main | `invoke` | `{id, allow}` answer to the in-browser permission chip. |
 | `shell:danger-decision` | shell → main | `invoke` | `{id, keep}` answer to the dangerous-download prompt. |
@@ -294,8 +300,10 @@ scheme here. The app therefore serves its pages from a custom privileged scheme:
      aliases `newtab`);
    - any path whose basename has an extension (relative `pages.css`, `newtab.js`, …) →
      `chrome-clone/src/pages/<basename>`.
-   Only base names are used, so paths cannot escape these two directories. Files are returned
-   with `net.fetch(file://…)`.
+   Only base names are used, so paths cannot escape these two directories. Files are read once
+   asynchronously into an in-memory `rattleAssetCache` and served as `Response`s with their MIME
+   type (from the file extension), so page assets avoid per-request `existsSync` + `file://` fetch
+   overhead.
 3. Display/target conversion lives in `src/shared/url.js`: `toDisplayUrl('rattle://history/')`
    → `chrome://history/`; `toTargetUrl('chrome://settings/privacy')` → `rattle://settings/`;
    unknown hosts → `rattle://unknown/?host=<host>`. The resolver (`resolveInput`) performs
@@ -584,7 +592,7 @@ extension folders into `<userData>/extensions/<id>/`.
 
 ### Mirroring with installed Google Chrome
 
-`chromeSyncTools.syncChromeProfile()` runs at startup and from a 2-second watcher
+`chromeSyncTools.syncChromeProfile()` runs at startup and from a 3-second watcher
 (`RATTLE_DISABLE_CHROME_WATCH=1` disables the watcher; `chromeSyncEnabled: false` pauses it).
 The watcher first compares a stat signature (`chromeProfileWatchSignature()`) of Chrome's
 bookmark/preference/favicon files and profiles, and skips the sync entirely when nothing
@@ -628,7 +636,7 @@ local extension record keeps a device-local `runtimeId` alongside the stable Chr
 `id`; `loadExtension` returns the loaded runtime ID, and remove/toggle operations use it.
 `restorePersistedExtensions()` refreshes `runtimeId` at startup as well.
 
-Triggers: startup, the 2-second watcher, the Settings toggle (`chromeSyncEnabled`), and the
+Triggers: startup, the 3-second watcher, the Settings toggle (`chromeSyncEnabled`), and the
 Settings **Sync now** button (`sync.run`). `profile.json` records the account in `account`
 and bookmarks/extensions plus `syncTombstones`. Chrome mirror state lives in
 `<userData>/chrome-sync-state.json`. History, settings, passwords, open tabs and other profile
