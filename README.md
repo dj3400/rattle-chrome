@@ -147,6 +147,14 @@ Read this before anything else in this repository.
     for the packaged build before the second pass (same page/machine) — about 3.1x faster
     first-page startup. Numbers depend on installed extensions, disk cache and network, and
     the live profile/extensions affect startup time.
+    A third speed/polish pass (this build) removes the cached-Widevine wait from startup
+    (only a first-time CDM install is awaited, capped at 15 s), lazy-loads feature modules on
+    first use, caches the direct-connection registry check for 30 minutes, measures only the
+    bookmark-bar chips that fit instead of every bookmark, waits for the New Tab page's first
+    painted frame before showing the Restore prompt overlay, and flushes cookies/storage on quit.
+    In the same local benchmark the real-profile copy launch dropped from 607 ms (previous
+    build) to 470 ms median (~1.29x faster); fresh-profile median is 419 ms. Numbers depend on
+    machine, disk cache, network and extensions.
   - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
     Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
     at startup so Chromium's component updater installs/updates Google's Widevine CDM. This
@@ -281,8 +289,11 @@ app. The end-to-end smoke test also writes screenshots of the running app to
   continue bypass; `will-navigate` and server redirects are checked too.
 - Find in page (`Ctrl+F`): overlay with match count, next/previous, `Enter`/`Shift+Enter`/`F3`,
   `Escape` to close.
-- Bookmarks, history, session restore ("Continue where you left off" or open New Tab at
-  startup), closed-tab stack (last 25), and a JSON profile that survives restarts.
+- Bookmarks, history, Chrome-style startup (default **Open the New Tab page**; "Continue where
+  you left off" restores up to 24 tabs), a Chrome-style top-right **Restore pages?** prompt when
+  a previous session is available after a default New Tab startup (Restore / dismiss, with
+  legacy "Continue" profiles migrated once while keeping their saved tabs for Restore), closed-tab
+  stack (last 25), and a JSON profile that survives restarts.
 - Print, Save page as, View source, View page source in the context menu, detached DevTools,
   full screen, zoom (25 %–500 %, persisted per site), page context menu, copy link, "Search
   Google for …", and "Search image with Google Lens" on images.
@@ -518,7 +529,10 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
   shortcuts, the favicon cache (`data:` image URLs keyed by host), per-site zoom levels, AI
   provider/endpoint/model (no key), and the last session (tabs, active index, up to 25 closed
   tabs). Cookies, cache and site storage live in Chromium's partition inside the same
-  user-data directory. `profile.json` itself is not encrypted. Passwords live separately in
+  user-data directory; cookie/storage writes are flushed promptly after cookie changes and
+  awaited during app quit so sign-in sessions (Netflix, Google, etc.) survive restarts, and
+  the package/sign/relaunch script closes the app gracefully before signing. `profile.json`
+  itself is not encrypted. Passwords live separately in
   `<userData>/passwords.enc` and the AI API key in `<userData>/ai-key.enc`, both encrypted with
   Electron `safeStorage` when OS encryption is available (Windows DPAPI here); the vault falls
   back with a visible warning if encryption is unavailable. The Safe Browsing feed cache is

@@ -992,6 +992,59 @@ async function main() {
     assert(!aiKeyRaw.includes(Buffer.from('smoke-key-12345')), 'AI key file does not contain the plaintext key');
     ok('profile.json persists favicon cache and AI config; vault + AI key files contain no plaintext secrets');
 
+    // ------------------------------------------------------------------
+    console.log('15. Chrome default startup and Restore tabs prompt');
+    const restorableSaved = profile.session.tabs.filter((tab) => !/^rattle:\/\/(newtab|unknown)/i.test(tab.url || '')).length;
+    const cdpPort2 = await freePort();
+    const child2 = spawn(ELECTRON, [APP_DIR, `--remote-debugging-port=${cdpPort2}`, `--user-data-dir=${PROFILE_DIR}`], {
+      env,
+      stdio: ['ignore', outFd, errFd],
+      windowsHide: false,
+    });
+    let child2Exited = false;
+    child2.on('exit', () => { child2Exited = true; });
+    try {
+      const shellTarget2 = await findTarget(cdpPort2, isShell, { label: 'second shell window', timeout: 20000 });
+      const shell2 = track(await connectTarget(shellTarget2, 'shell restore'));
+      await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'single startup tab' });
+      await waitFor(async () => (await shell2.evaluate(`document.querySelector('#restorePrompt') && document.querySelector('#restorePrompt').hidden === false`)) === true, { label: 'restore prompt visible', timeout: 12000 });
+      const promptInfo = await shell2.evaluate(`(() => {
+        const prompt = document.querySelector('#restorePrompt');
+        const rect = prompt.getBoundingClientRect();
+        return {
+          title: document.querySelector('#restorePromptTitle').textContent,
+          text: prompt.textContent,
+          button: document.querySelector('#restoreTabsBtn').textContent,
+          right: Math.round(rect.right),
+          top: Math.round(rect.top),
+          activeTitle: document.querySelector('.tab.active .tab-title')?.textContent || '',
+        };
+      })()`);
+      assertEqual(promptInfo.title, 'Restore pages?', 'restore prompt title matches Chrome');
+      assert(promptInfo.text.includes("Chrome didn't shut down correctly."), 'restore prompt body matches Chrome');
+      assertEqual(promptInfo.button, 'Restore', 'restore button label matches Chrome');
+      assertEqual(promptInfo.activeTitle, 'New Tab', 'default startup opens the New Tab page');
+      assert(promptInfo.right <= 1280 && promptInfo.top > 80 && promptInfo.top < 180, 'restore prompt sits in the top-right corner');
+      const migratedProfile = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+      assertEqual(migratedProfile.settings.startup, 'newtab', 'legacy Continue startup migrated to New Tab');
+      assertEqual(migratedProfile.settings.restoreTabs, false, 'legacy auto-restore setting disabled');
+      await shell2.evaluate(`document.querySelector('#restoreTabsBtn').click(); true`);
+      await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'previous session restored', timeout: 10000 });
+      await waitFor(async () => (await shell2.evaluate(`document.querySelector('#restorePrompt').hidden`)) === true, { label: 'restore prompt hidden after restore' });
+      ok('default startup opens New Tab and the top-right Restore prompt restores previous tabs', `${restorableSaved} tabs restored`);
+      await shell2.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
+      await waitFor(async () => child2Exited, { label: 'second app exit', timeout: 8000 });
+      const afterRestore = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+      assert(afterRestore.session.tabs.length === restorableSaved, 'restored session persisted after exit');
+      ok('restored session persists after exit');
+    } finally {
+      if (!child2Exited) {
+        try { child2.kill(); } catch { /* ignore */ }
+        await delay(500);
+        try { if (!child2Exited) child2.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    }
+
     assertEqual(pageErrors.length, 0, `no uncaught renderer exceptions (${pageErrors.join(' | ')})`);
     console.log(`\nSmoke test passed: ${passed} checks.`);
     if (consoleErrors.length) {

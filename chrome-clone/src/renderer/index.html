@@ -192,6 +192,19 @@
       <div id="bookmarkOverflowMenu" class="bookmark-overflow-menu" role="menu" aria-label="More bookmarks" hidden></div>
     </header>
 
+    <div id="restorePrompt" class="restore-prompt" role="dialog" aria-modal="false" aria-labelledby="restorePromptTitle" hidden>
+      <div class="restore-prompt-head">
+        <div id="restorePromptTitle" class="restore-prompt-title">Restore pages?</div>
+        <button id="restorePromptClose" class="restore-prompt-close" type="button" title="Close" aria-label="Close">
+          <svg class="icon icon-16"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div class="restore-prompt-text">Chrome didn't shut down correctly.</div>
+      <div class="restore-prompt-actions">
+        <button id="restoreTabsBtn" class="restore-prompt-btn" type="button" aria-label="Restore tabs">Restore</button>
+      </div>
+    </div>
+
     <main id="content" class="content" aria-hidden="true">
       <div id="mockPage" class="mock-page" hidden>
         <div class="mock-search"><span>Search Google or type a URL</span></div>

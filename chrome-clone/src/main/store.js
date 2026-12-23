@@ -6,9 +6,9 @@ const crypto = require('node:crypto');
 
 const SEARCH_ENGINES = new Set(['google', 'bing', 'duckduckgo', 'yahoo', 'ecosia', 'brave']);
 const LANGUAGES = new Set(['en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh-CN', 'ko', 'ar', 'hi']);
-const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack'];
+const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs'];
 const BOOLEAN_DEFAULT_TRUE = [
-  'bookmarksBar', 'restoreTabs', 'chromeSyncEnabled', 'memorySaver',
+  'bookmarksBar', 'chromeSyncEnabled', 'memorySaver',
   'safeBrowsing', 'offerToTranslate', 'autofillPayments', 'autofillAddresses',
   'hardwareAcceleration',
 ];
@@ -221,6 +221,22 @@ class Store {
         bookmarks: restoreTombstones(parsedTombstones.bookmarks, (url) => /^(https?:|file:|rattle:|view-source:)/i.test(url)),
         extensions: restoreTombstones(parsedTombstones.extensions, (id) => /^[a-p]{32}$/.test(id)),
       };
+      // Older builds treated "Continue where you left off" as the automatic
+      // startup behavior and auto-opened every previous tab. Match desktop
+      // Chrome instead: open the Google New Tab page and keep the previous
+      // session behind the top-right Restore prompt. Explicit choices made
+      // after this migration (startupMigrated marker) are respected.
+      const savedSessionTabs = Array.isArray(this.data.session.tabs) ? this.data.session.tabs : [];
+      const hasRestorableTabs = savedSessionTabs.some((tab) => tab
+        && typeof tab.url === 'string'
+        && tab.url
+        && !/^rattle:\/\/newtab\/?$/i.test(tab.url));
+      if (parsed.startupMigrated !== true && hasRestorableTabs && settings.startup === 'continue') {
+        settings.startup = 'newtab';
+        settings.restoreTabs = false;
+        this.data.startupMigrated = true;
+        this._startupMigrated = true;
+      }
       // Real favicons cached from sites the user actually visited (or from the
       // site's own /favicon.ico). Only small image data URLs are accepted.
       if (parsed.favicons && typeof parsed.favicons === 'object' && !Array.isArray(parsed.favicons)) {
@@ -254,6 +270,10 @@ class Store {
     }
     this._resetHistoryIndex();
     this._resetBookmarkIndex();
+    if (this._startupMigrated) {
+      this._startupMigrated = false;
+      this.saveNow();
+    }
   }
 
   saveNow() {
@@ -646,6 +666,7 @@ class Store {
         url: normalizeSessionUrl(tab.url),
         title: tab.title || '',
         pinned: Boolean(tab.pinned),
+        favicon: typeof tab.favicon === 'string' && tab.favicon.length <= 32000 ? tab.favicon : '',
       })).filter((tab) => tab.url),
       activeIndex: Number.isInteger(session.activeIndex) ? session.activeIndex : 0,
       closed: (session.closed || []).slice(0, 25),

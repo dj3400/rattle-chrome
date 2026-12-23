@@ -98,7 +98,11 @@ data) is implemented in the files listed below.
    OpenPhish; disabled by `RATTLE_DISABLE_THREAT_FEED=1`). On Windows, a direct-connection
    registry check adds `--no-proxy-server` before `whenReady` unless an explicit proxy,
    `AutoConfigURL` (PAC) or proxy environment variable is present, avoiding Chromium's
-   ~0.9 s WPAD lookup before the first HTTP request. Extension restoration starts 60 ms after
+   ~0.9 s WPAD lookup before the first HTTP request; a direct result is cached for 30 minutes
+   in `<userData>/network-direct-cache.json` so repeated launches skip the `reg.exe` spawn.
+   Feature modules not needed for the first window (`translate`, `crx`, `update-service`,
+   `chrome-import`, `chrome-sync`, `extension-compat`) are `require`d lazily on first use.
+   Extension restoration starts 60 ms after
    the first window is created, so loading large extension folders does not delay the first
    page request.
 3. Decide the first window: `--incognito` forces an Incognito window; URL arguments (http,
@@ -110,11 +114,25 @@ data) is implemented in the files listed below.
    `ui:focus-omnibox`) are queued and flushed once the shell is ready, and the first
    `shell:state` is sent immediately. `bootstrapTabs()` either restores the saved session
    (when `startup === 'continue'` and `restoreTabs` is true, up to 24 tabs with pinned flags
-   and active index) or opens one `rattle://newtab/` tab focused on the omnibox. Restored tabs
-   are metadata-only (`fromSession: true`), and only the active restored tab mounts a
+   and active index) or opens one `rattle://newtab/` tab focused on the omnibox. In the default
+   New Tab case, if the previous session still has restorable http(s) tabs they are held in
+   `this.restorableSession` (up to 24, with favicons) and `shellState()` reports
+   `canRestoreTabs`/`restoreTabsCount`; the shell shows a top-right Chrome-style **Restore
+   pages?** card ("Chrome didn't shut down correctly." / Restore button). `session:restore`
+   replaces the untouched startup New Tab with metadata-only restored tabs, and
+   `session:restore-dismiss` discards the candidate. While the sole tab is the untouched
+   startup New Tab, `persistSessionNow()` does not overwrite the saved session, and
+   `session.closed` is still copied into the closed-tab stack. Legacy profiles with
+   `startup === 'continue'` are migrated once in `Store.load()` to default New Tab +
+   `restoreTabs: false` (`startupMigrated: true`) while keeping their saved session for the
+   prompt; an explicit later Continue choice still restores directly. Legacy Continue restored
+   tabs are metadata-only (`fromSession: true`), and only the active restored tab mounts a
    `WebContentsView` at startup; the rest stay lazy until clicked. The shell renderer uses
    `v8CacheOptions: 'bypassHeatCheck'`, and duplicate consecutive `shell:state` snapshots are
-   suppressed before sending.
+   suppressed before sending. When a shell popup such as the Restore prompt opens, the active
+   view is detached and replaced by a JPEG `capturePage()` snapshot; the snapshot is retried
+   for up to ~1.2 s so a freshly created New Tab page has painted its first frame before the
+   overlay is shown.
 5. The per-request Chrome identity header hook (`onBeforeSendHeaders`) is limited to
    `mainFrame`, `subFrame`, `stylesheet`, `script`, `xhr` and `webSocket` requests; images,
    fonts, media, pings, CSP reports and objects use the natively set User-Agent without a
@@ -132,9 +150,10 @@ component updater to download/update the Widevine Content Decryption Module into
 `<userData>/WidevineCdm/<version>`.
 
 - `ensureProtectedContentReady()` starts when `app.whenReady()` fires, overlapping other
-  startup work, and the first `BrowserWindow` is created only after it settles or a 15 s
-  timeout elapses. Installation/update failures and timeouts are logged as warnings and do
-  not block startup.
+  startup work. If a Widevine CDM version is already installed under `<userData>/WidevineCdm`
+  the first `BrowserWindow` is created without waiting for the component-updater check (which
+  continues in the background); only a first-time install waits up to 15 s. Installation/update
+  failures and timeouts are logged as warnings and do not block startup.
 - Set `RATTLE_DISABLE_WIDEVINE=1` to skip component initialization (the smoke test sets it
   so it stays offline and fast).
 - The CDM is not bundled in the repository; first launch needs network access to Google's
@@ -262,7 +281,8 @@ tab list (title, display URL, actual URL, favicon, loading, back/forward, pinned
 audible, zoom, error flags, internal/new-tab flags, bookmarked flag, active flag), bookmarks
 bar visibility, the six most recent downloads plus the active download count, settings, window
 flags (maximized, full screen, focused), find state, active zoom, version numbers and whether
-the core executable was found. `bookmarks` and `favicons` are included only when
+the core executable was found, plus `canRestoreTabs` / `restoreTabsCount` for the Restore
+prompt. `bookmarks` and `favicons` are included only when
 `store.collectionsVersion` changed since the window last received them; the shell's
 `applyState()` keeps its previous collections when those fields are omitted. The shell
 re-renders from this snapshot; it holds no persistent state of its own.
@@ -273,7 +293,15 @@ schedules one 16 ms delivery (`scheduleNotify()`), so bursts of events produce a
 snapshot. `focusShellOmnibox()` flushes a pending snapshot before sending
 `ui:focus-omnibox` so the shell knows the active tab/placeholder when focus lands.
 `persistSessionNow()` skips the profile write when the serialized session signature is
-unchanged.
+unchanged, or while a pending Restore-pages candidate exists and the sole tab is still the
+untouched startup New Tab (so the previous session is preserved until Restore or dismiss).
+`ensureSession()` debounces `ses.flushStorageData()` + `ses.cookies.flushStore()` for ~350 ms
+after any cookie change. On `before-quit`, all live sessions (persist partition, find session,
+default session and each live tab session) have storage and cookies flushed; `before-quit`
+prevents default once and re-quits only after those promises settle (3 s timeout), so freshly
+rotated login cookies such as Netflix's are on disk before the process exits. The EVS
+sign/relaunch script also asks the app to close gracefully and waits for exit before falling
+back to a force-kill.
 
 ## IPC channels
 
@@ -288,7 +316,7 @@ use the same string literals because they cannot `require` project files.
 | `shell:ready` | shell → main | `send` | Shell finished loading; main answers with a state snapshot. |
 | `shell:suggest` | shell → main | `invoke` | Immediate omnibox suggestions (history, bookmarks, typed search row). |
 | `shell:remote-suggest` | shell → main | `invoke` | Google Suggest rows fetched separately and merged into the open dropdown. |
-| `shell:overlay` | shell → main | `invoke` | `true` while a shell popup is visible → main detaches the active tab (and find) view and resolves with a PNG data URL of the page from `capturePage()`, or `null`; `false` re-attaches the views and re-runs layout. |
+| `shell:overlay` | shell → main | `invoke` | `true` while a shell popup is visible → main detaches the active tab (and find) view and resolves with a JPEG data URL of the page from `capturePage()` (retried briefly while a new tab paints), or `null`; `false` re-attaches the views and re-runs layout. |
 | `shell:permission-decision` | shell → main | `invoke` | `{id, allow}` answer to the in-browser permission chip. |
 | `shell:danger-decision` | shell → main | `invoke` | `{id, keep}` answer to the dangerous-download prompt. |
 | `internal:bootstrap` | internal page → main | `invoke` | Theme, Incognito flag, platform, profile data, version info, profile path, command line, core path. |

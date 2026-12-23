@@ -108,6 +108,8 @@ test('store: settings are sanitized and persisted', () => {
   const { store, file, dir } = makeStore();
   try {
     assert.equal(store.settings.theme, 'system');
+    assert.equal(store.settings.startup, 'newtab');
+    assert.equal(store.settings.restoreTabs, false);
     store.updateSettings({ theme: 'neon', startup: 'bogus', bookmarksBar: false });
     assert.equal(store.settings.theme, 'system');
     assert.equal(store.settings.startup, 'newtab');
@@ -117,6 +119,41 @@ test('store: settings are sanitized and persisted', () => {
     const reloaded = new Store(file);
     assert.equal(reloaded.settings.theme, 'dark');
     assert.equal(reloaded.settings.startup, 'continue');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store: legacy Continue startup migrates to New Tab while preserving the previous session', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-chrome-test-'));
+  const file = path.join(dir, 'profile.json');
+  try {
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      settings: { startup: 'continue', restoreTabs: true },
+      session: {
+        tabs: [
+          { url: 'https://www.netflix.com/browse', title: 'Netflix' },
+          { url: 'https://www.youtube.com/watch?v=abc', title: 'YouTube' },
+        ],
+        activeIndex: 1,
+        closed: [],
+      },
+    }));
+    const migrated = new Store(file);
+    assert.equal(migrated.settings.startup, 'newtab');
+    assert.equal(migrated.settings.restoreTabs, false);
+    assert.equal(migrated.data.startupMigrated, true);
+    assert.equal(migrated.data.session.tabs.length, 2);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(saved.settings.startup, 'newtab');
+    assert.equal(saved.session.tabs[0].url, 'https://www.netflix.com/browse');
+    // An explicit Continue choice after the one-time migration is respected.
+    migrated.updateSettings({ startup: 'continue', restoreTabs: true });
+    migrated.saveNow();
+    const explicit = new Store(file);
+    assert.equal(explicit.settings.startup, 'continue');
+    assert.equal(explicit.settings.restoreTabs, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

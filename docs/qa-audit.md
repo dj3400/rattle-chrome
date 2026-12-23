@@ -431,3 +431,40 @@ check.
   feed are user/env-configurable so tests never touch external hosts.
 - `passwords.enc` and `ai-key.enc` are written atomically; the password vault rolls back its
   in-memory state if the disk write fails.
+
+## Polish pass: Chrome default startup, Restore prompt, Netflix session persistence and speed
+
+- **Default startup / Restore pages:** New profiles default to `startup: 'newtab'` with
+  `restoreTabs: false`; launching without URL arguments opens one New Tab instead of replaying
+  every saved tab, but the previous session is kept as a restore candidate
+  (`canRestoreTabs` / `restoreTabsCount`). The shell shows a top-right Chrome-style
+  **Restore pages?** card ("Chrome didn't shut down correctly." / Restore button); Restore
+  recreates up to 24 saved tabs lazily (title, URL, favicon, pinned flag, active index),
+  dismiss discards the candidate, and an untouched startup New Tab does not overwrite the
+  saved session in `profile.json`. Legacy `startup: 'continue'` profiles migrate once to the
+  new default (`startupMigrated: true`) while keeping their saved session for the prompt, and
+  an explicit later Continue selection still restores directly. Covered by a store unit test
+  and smoke phase 15 (default New Tab, prompt geometry/strings, migration, Restore click,
+  persistence after exit).
+- **Netflix sign-out fix:** `ensureSession()` schedules a debounced `flushStorageData()` +
+  `cookies.flushStore()` (~350 ms) after cookie changes, and `before-quit` waits (3 s timeout)
+  for storage/cookie flush across the persistent partition, find session, default session and
+  all live tab sessions before allowing exit. `scripts/finish-evs-signup.py` now closes the
+  running app gracefully and waits for process exit before falling back to a force-kill, so
+  packaging/signing/relaunch does not discard freshly rotated login cookies. Verified with a
+  temporary-profile Electron run: a `netflix_probe` persistent cookie set 1.5 s before
+  `window:exit` was present in the SQLite Cookies DB after the process exited (and with a
+  real-profile migration backup taken before first launch).
+- **Speed/polish:** Cached Widevine CDM skips the startup component-updater wait; optional
+  feature modules are lazy-loaded; the direct-connection registry check is cached for 30
+  minutes; the bookmark bar measures only the chips that fit (instead of creating a DOM node
+  for every bookmark in large profiles); the Restore prompt overlay retries `capturePage()`
+  for up to ~1.2 s so the New Tab page paints behind it.
+
+**Polish-pass verification:** `npm.cmd test` passes **101 tests**; `npm.cmd run smoke` (with
+`RATTLE_DISABLE_WIDEVINE=1`) passes **51 checks** including smoke phase 15; local packaged
+startup benchmark medians: fresh profile **419 ms** and real-profile copy **470 ms** (same
+benchmark previous build **607 ms**, ~1.29x faster). The packaged build was repackaged,
+production-VMP signed with Castlabs EVS (1303 days remaining, verified), relaunched, and its
+real profile migrated to `startup: 'newtab'` / `restoreTabs: false` / `startupMigrated: true`
+while retaining the 2 saved session tabs for Restore.

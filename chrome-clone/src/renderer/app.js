@@ -15,6 +15,9 @@
   const tabstrip = $('tabstrip');
   const newTabBtn = $('newTabBtn');
   const tabSearchBtn = $('tabSearchBtn');
+  const restorePrompt = $('restorePrompt');
+  const restoreTabsBtn = $('restoreTabsBtn');
+  const restorePromptClose = $('restorePromptClose');
   const backBtn = $('backBtn');
   const forwardBtn = $('forwardBtn');
   const reloadBtn = $('reloadBtn');
@@ -115,6 +118,7 @@
   let dangerRequest = null;
   let translateOpen = false;
   let translateBusy = false;
+  let restorePromptDismissed = false;
   const TRANSLATE_LANGS = {
     en: 'English', es: 'Spanish', fr: 'French', de: 'German', it: 'Italian', pt: 'Portuguese',
     ru: 'Russian', ja: 'Japanese', ko: 'Korean', 'zh-CN': 'Chinese (Simplified)', ar: 'Arabic', hi: 'Hindi',
@@ -271,7 +275,8 @@
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
       || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !permissionPrompt.hidden
-      || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden;
+      || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
+      || Boolean(restorePrompt && !restorePrompt.hidden);
   }
 
   // ----- Translate bubble -----
@@ -315,6 +320,33 @@
     pageSnapshot.style.top = `${top}px`;
     if (permissionPrompt) permissionPrompt.style.top = `${top + 8}px`;
     if (dangerPrompt) dangerPrompt.style.top = `${top + 8}px`;
+    if (restorePrompt) restorePrompt.style.top = `${top + 8}px`;
+  }
+
+  function renderRestorePrompt() {
+    if (!restorePrompt) return;
+    const available = Boolean(state && !state.incognito && state.canRestoreTabs && Number(state.restoreTabsCount) > 0);
+    if (!available) {
+      restorePromptDismissed = false;
+      restorePrompt.hidden = true;
+      if (restoreTabsBtn) restoreTabsBtn.disabled = false;
+      return;
+    }
+    if (restorePromptDismissed) {
+      restorePrompt.hidden = true;
+      return;
+    }
+    if (restorePrompt.hidden && restoreTabsBtn) restoreTabsBtn.disabled = false;
+    restorePrompt.hidden = false;
+    updateSnapshotPosition();
+  }
+
+  function dismissRestorePrompt() {
+    if (isDemo || !restorePrompt || restorePrompt.hidden) return;
+    restorePromptDismissed = true;
+    restorePrompt.hidden = true;
+    if (restoreTabsBtn) restoreTabsBtn.disabled = false;
+    api.command({ type: 'session:restore-dismiss' });
   }
 
   // ----- Dangerous download confirmation (Safe Browsing) -----
@@ -434,6 +466,7 @@
     renderExtensionActions();
     renderAccount();
     updateSnapshotPosition();
+    renderRestorePrompt();
     if (translateOpen) resetTranslateForTab(activeTab());
 
     const active = activeTab();
@@ -1209,6 +1242,22 @@
   // Toolbar buttons
   // ---------------------------------------------------------------------
   newTabBtn.addEventListener('click', () => api.command({ type: 'tab:new' }));
+  if (restoreTabsBtn) {
+    restoreTabsBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!state || !state.canRestoreTabs || restoreTabsBtn.disabled) return;
+      restoreTabsBtn.disabled = true;
+      api.command({ type: 'session:restore' });
+    });
+  }
+  if (restorePromptClose) {
+    restorePromptClose.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissRestorePrompt();
+    });
+  }
   backBtn.addEventListener('click', () => api.command({ type: 'nav:back' }));
   forwardBtn.addEventListener('click', () => api.command({ type: 'nav:forward' }));
   reloadBtn.addEventListener('click', () => {
@@ -1538,35 +1587,52 @@
       return;
     }
 
-    const chips = barBookmarks.map(createBookmarkChip);
-    const measure = el('div', 'bookmarks-measure');
-    for (const chip of chips) measure.appendChild(chip);
-    document.body.appendChild(measure);
-    const widths = chips.map((chip) => Math.ceil(chip.getBoundingClientRect().width) || 28);
-    measure.remove();
-
     const gap = 2;
     const barStyle = getComputedStyle(bookmarksBar);
     const padding = (parseFloat(barStyle.paddingLeft) || 0) + (parseFloat(barStyle.paddingRight) || 0);
     const allWidth = Math.ceil(allBookmarksBtn.getBoundingClientRect().width) || 112;
     const fixedWidth = bookmarksAppsBtn.getBoundingClientRect().width + 4 + 12 + 12 + allWidth;
-    const totalWidth = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * gap;
-    const fitsAll = totalWidth <= bookmarksBar.clientWidth - padding - fixedWidth - 4;
-    let visibleCount = widths.length;
-    if (!fitsAll) {
-      const available = bookmarksBar.clientWidth - padding - fixedWidth - 30 - 8;
+    const maxAll = bookmarksBar.clientWidth - padding - fixedWidth - 4;
+    const overflowAvailable = bookmarksBar.clientWidth - padding - fixedWidth - 30 - 8;
+    // Measure only as many chips as can actually fit instead of building and
+    // laying out a DOM node for every bookmark in large profiles (hundreds of
+    // bookmarks otherwise cost a layout pass during startup).
+    const measure = el('div', 'bookmarks-measure');
+    document.body.appendChild(measure);
+    const chips = [];
+    const widths = [];
+    let totalWidth = 0;
+    let exceedsAll = false;
+    let cutoff = 0;
+    const computeCutoff = () => {
       let used = 0;
-      visibleCount = 0;
+      let count = 0;
       for (const width of widths) {
-        const add = width + (visibleCount ? gap : 0);
-        if (visibleCount === 0 || used + add <= available) {
+        const add = width + (count ? gap : 0);
+        if (count === 0 || used + add <= overflowAvailable) {
           used += add;
-          visibleCount += 1;
+          count += 1;
         } else {
           break;
         }
       }
+      return count;
+    };
+    for (const bookmark of barBookmarks) {
+      const chip = createBookmarkChip(bookmark);
+      measure.appendChild(chip);
+      chips.push(chip);
+      const width = Math.ceil(chip.getBoundingClientRect().width) || 28;
+      widths.push(width);
+      totalWidth += width + (widths.length > 1 ? gap : 0);
+      if (totalWidth > maxAll) exceedsAll = true;
+      if (exceedsAll) {
+        cutoff = computeCutoff();
+        if (cutoff < widths.length) break;
+      }
     }
+    measure.remove();
+    const visibleCount = exceedsAll ? Math.max(1, cutoff) : barBookmarks.length;
     for (let i = 0; i < visibleCount; i += 1) bookmarksItems.appendChild(chips[i]);
     overflowBookmarks = barBookmarks.slice(visibleCount);
     bookmarksOverflowBtn.hidden = overflowBookmarks.length === 0;
@@ -2284,6 +2350,9 @@
       translateOpen = false;
       translateBubble.hidden = true;
     }
+    if (restorePrompt && !restorePrompt.hidden && !restorePrompt.contains(target)) {
+      dismissRestorePrompt();
+    }
   }, true);
 
   window.addEventListener('resize', () => {
@@ -2378,7 +2447,9 @@
       favicons: {},
       downloads: [],
       activeDownloads: 0,
-      settings: { theme: 'system', bookmarksBar: true, homepage: 'chrome://newtab/', restoreTabs: true, startup: 'continue' },
+      canRestoreTabs: false,
+      restoreTabsCount: 0,
+      settings: { theme: 'system', bookmarksBar: true, homepage: 'chrome://newtab/', restoreTabs: false, startup: 'newtab' },
       window: { maximized: false, fullScreen: false, focused: true },
       find: { open: false, query: '', matches: 0, activeMatch: 0 },
       activeZoom: 1,
@@ -2411,8 +2482,8 @@
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu]) {
-    popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
+    if (node) popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
   api.onState((next) => applyState(next));
@@ -2434,6 +2505,7 @@
     } else if (message.type === 'ui:toast') {
       showToast(message.text);
     } else if (message.type === 'ui:close-popups') {
+      dismissRestorePrompt();
       closePopups();
       closeDropdown();
     } else if (message.type === 'ui:open-tab-search') {
@@ -2485,6 +2557,12 @@
 
   window.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
+    if (restorePrompt && !restorePrompt.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissRestorePrompt();
+      return;
+    }
     if (dangerRequest && !dangerPrompt.hidden) {
       event.preventDefault();
       event.stopPropagation();

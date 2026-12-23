@@ -211,6 +211,121 @@ html[data-theme="dark"] .app {
   background: var(--page);
 }
 
+/* Chrome 159 session-restore prompt: a compact top-right card shown when the
+   previous session was not auto-restored. */
+.restore-prompt {
+  position: absolute;
+  top: 94px;
+  right: 8px;
+  z-index: 600;
+  width: 328px;
+  max-width: calc(100vw - 16px);
+  padding: 16px 16px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--surface-border);
+  background: var(--menu-bg);
+  color: var(--text);
+  box-shadow: var(--shadow-menu);
+  font-family: var(--font);
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+.restore-prompt-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.restore-prompt-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+}
+
+.restore-prompt-close {
+  width: 28px;
+  height: 28px;
+  margin: -4px -6px 0 0;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--icon);
+  padding: 0;
+  cursor: pointer;
+}
+
+.restore-prompt-close:hover {
+  background: var(--hover);
+  color: var(--icon-hover);
+}
+
+.restore-prompt-close:active {
+  background: var(--hover-strong);
+}
+
+.restore-prompt-text {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--text-secondary);
+}
+
+.restore-prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+
+.restore-prompt-btn {
+  min-width: 78px;
+  height: 32px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 16px;
+  background: #0b57d0;
+  color: #ffffff;
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.1s linear, box-shadow 0.1s linear;
+}
+
+.restore-prompt-btn:hover {
+  background: #0b57d0;
+  box-shadow: 0 1px 3px rgba(11, 87, 208, 0.35);
+}
+
+.restore-prompt-btn:active {
+  background: #0842a0;
+}
+
+.restore-prompt-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+html[data-theme="dark"] .restore-prompt-btn {
+  background: #a8c7fa;
+  color: #062e6f;
+}
+
+html[data-theme="dark"] .restore-prompt-btn:hover {
+  background: #b8d3fb;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+
+html[data-theme="dark"] .restore-prompt-btn:active {
+  background: #94b8f0;
+}
+
 .icon {
   width: 20px;
   height: 20px;

@@ -26,16 +26,25 @@ const { Store } = require('./store');
 const urlTools = require('../shared/url');
 const { parseCoreOutput } = require('../shared/core-protocol');
 const IPC = require('../shared/protocol');
-const translateTools = require('./translate');
-const crxTools = require('./crx');
 const safetyTools = require('./safety');
 const { PasswordVault } = require('./password-vault');
 const aiTools = require('./ai-service');
-const updateTools = require('./update-service');
 const googleAccountTools = require('./google-account');
-const chromeImportTools = require('./chrome-import');
-const chromeSyncTools = require('./chrome-sync');
-const extensionCompat = require('./extension-compat');
+
+// Feature modules that are not needed to open the first window are loaded on
+// first use so startup does not parse/compile ~80 KB of optional code.
+let _translateTools = null;
+const getTranslateTools = () => _translateTools || (_translateTools = require('./translate'));
+let _crxTools = null;
+const getCrxTools = () => _crxTools || (_crxTools = require('./crx'));
+let _updateTools = null;
+const getUpdateTools = () => _updateTools || (_updateTools = require('./update-service'));
+let _chromeImportTools = null;
+const getChromeImportTools = () => _chromeImportTools || (_chromeImportTools = require('./chrome-import'));
+let _chromeSyncTools = null;
+const getChromeSyncTools = () => _chromeSyncTools || (_chromeSyncTools = require('./chrome-sync'));
+let _extensionCompat = null;
+const getExtensionCompat = () => _extensionCompat || (_extensionCompat = require('./extension-compat'));
 
 // ---------------------------------------------------------------------------
 // Constants and paths
@@ -675,6 +684,23 @@ function ensureSession(partition) {
     console.warn('[session] protocol registration failed:', error.message);
   }
   ses.setUserAgent(userAgentForSession(), 'en-US,en');
+  // Persist cookie rotations and site storage promptly. Netflix and other
+  // sites rotate session cookies while browsing; if the app is closed or
+  // restarted shortly afterwards, waiting for Chromium's periodic flush can
+  // leave stale tokens on disk and sign the user out.
+  if (partition === PERSIST_PARTITION) {
+    let cookieFlushTimer = null;
+    const schedulePersistentFlush = () => {
+      if (cookieFlushTimer) return;
+      cookieFlushTimer = setTimeout(() => {
+        cookieFlushTimer = null;
+        try { ses.flushStorageData(); } catch { /* ignore */ }
+        try { ses.cookies.flushStore().catch(() => {}); } catch { /* ignore */ }
+      }, 350);
+      if (cookieFlushTimer.unref) cookieFlushTimer.unref();
+    };
+    try { ses.cookies.on('changed', schedulePersistentFlush); } catch { /* ignore */ }
+  }
   // Electron's network stack can keep the fallback Electron/... User-Agent and
   // Chromium-only Client Hints even after setUserAgent(). Rewrite the headers
   // on every outgoing request so Google and other embedded-browser checks see
@@ -1337,7 +1363,7 @@ async function signOutGoogleAccount() {
 
 function syncPublicState() {
   const state = chromeSyncState || {};
-  const chromeProfileDir = path.join(chromeImportTools.defaultChromeUserDataDir(), 'Default');
+  const chromeProfileDir = path.join(getChromeImportTools().defaultChromeUserDataDir(), 'Default');
   return {
     enabled: store ? store.settings.chromeSyncEnabled !== false : true,
     signedIn: Boolean(store && store.data.account),
@@ -1358,7 +1384,7 @@ function syncPublicState() {
 function prepareExtensionForLoad(dir) {
   try {
     const managedRoot = path.resolve(app.getPath('userData'), 'extensions') + path.sep;
-    if (path.resolve(dir).startsWith(managedRoot)) extensionCompat.prepareExtension(dir);
+    if (path.resolve(dir).startsWith(managedRoot)) getExtensionCompat().prepareExtension(dir);
   } catch (error) {
     console.warn('[extensions] compatibility shim failed:', error && error.message ? error.message : error);
   }
@@ -1407,7 +1433,7 @@ function extensionShellList() {
   const list = extensions.map((ext) => {
     if (!ext) return ext;
     let manifest = null;
-    try { manifest = extensionCompat.readManifest(ext.path); } catch { /* ignore */ }
+    try { manifest = getExtensionCompat().readManifest(ext.path); } catch { /* ignore */ }
     const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
     const rawActionTitle = manifest && manifest.action && manifest.action.default_title ? manifest.action.default_title : '';
     // Manifests often use __MSG_*__ placeholders; show the extension's real
@@ -1513,7 +1539,7 @@ async function syncChromeProfileNow(options = {}) {
   const run = (async () => {
     let needsFinalBroadcast = showProgress;
     try {
-      const result = await chromeSyncTools.syncChromeProfile({
+      const result = await getChromeSyncTools().syncChromeProfile({
         store,
         userDataDir: app.getPath('userData'),
         loadExtension: syncExtensionRuntime.loadExtension,
@@ -1594,12 +1620,12 @@ function chromeProfileWatchSignature() {
     // Poll the active/default Chrome profile directly instead of reading the
     // whole User Data directory every 2 s. Fall back to profile discovery only
     // when there is no Default profile.
-    const root = chromeImportTools.defaultChromeUserDataDir();
+    const root = getChromeImportTools().defaultChromeUserDataDir();
     let profileDir = path.join(root, 'Default');
     let exists = false;
     try { exists = fs.statSync(profileDir).isDirectory(); } catch { exists = false; }
     if (!exists) {
-      const profiles = chromeImportTools.listChromeProfiles(root);
+      const profiles = getChromeImportTools().listChromeProfiles(root);
       if (!profiles.length) return '';
       profileDir = profiles[0].dir;
     }
@@ -1829,6 +1855,11 @@ function warmStartupNetworking(initialUrls, restore) {
   } catch { /* warming is optional */ }
 }
 
+function isRestorableSessionTab(tab) {
+  if (!tab || typeof tab.url !== 'string' || !tab.url) return false;
+  return !/^rattle:\/\/(?:newtab|unknown)\/?/i.test(tab.url);
+}
+
 function formatErrorUrl({ url, code, description }) {
   const params = new URLSearchParams({
     url: url || '',
@@ -1851,6 +1882,8 @@ class BrowserWindowController {
     this.activeTabId = null;
     this.tabSeq = 0;
     this.closedTabs = [];
+    this.restorableSession = null;
+    this._startupNewTabId = null;
     this.incognitoDownloads = [];
     this.closingWindow = false;
     this.findOpen = false;
@@ -2011,14 +2044,17 @@ class BrowserWindowController {
 
   bootstrapTabs(options) {
     if (this.tabs.size > 0) return;
+    const saved = store.data.session || {};
+    const savedTabs = Array.isArray(saved.tabs) ? saved.tabs.slice(0, 24) : [];
     if (!this.incognito && options.restore !== false) {
-      const saved = store.data.session || {};
-      const tabs = Array.isArray(saved.tabs) ? saved.tabs.slice(0, 24) : [];
+      // Keep Chrome's recently-closed stack available for Ctrl+Shift+T on
+      // every launch, including the default New Tab startup path.
+      this.closedTabs = Array.isArray(saved.closed) ? [...saved.closed] : [];
       const startup = store.settings.startup;
-      if (startup === 'continue' && store.settings.restoreTabs && tabs.length > 0) {
-        for (const savedTab of tabs) {
+      if (startup === 'continue' && store.settings.restoreTabs && savedTabs.length > 0) {
+        for (const savedTab of savedTabs) {
           this.createTab({
-            url: urlTools.normalizeTypedUrl(savedTab.url),
+            url: normalizeForLoad(savedTab.url),
             title: savedTab.title || '',
             favicon: typeof savedTab.favicon === 'string' ? savedTab.favicon : '',
             pinned: Boolean(savedTab.pinned),
@@ -2045,9 +2081,74 @@ class BrowserWindowController {
           return;
         }
       }
-      this.closedTabs = Array.isArray(saved.closed) ? [...saved.closed] : [];
+      // Default Chrome startup (and the migrated legacy setting): open the
+      // Google New Tab page instead of reopening every previous tab, while
+      // keeping the previous session one click away behind Chrome's Restore
+      // prompt in the top-right corner.
+      if (savedTabs.some(isRestorableSessionTab)) {
+        this.restorableSession = {
+          tabs: savedTabs,
+          activeIndex: Math.max(0, Number(saved.activeIndex) || 0),
+        };
+      }
     }
-    this.createTab({ url: 'rattle://newtab/', activate: true, focusOmnibox: true });
+    const tab = this.createTab({ url: 'rattle://newtab/', activate: true, focusOmnibox: true });
+    if (tab) this._startupNewTabId = tab.id;
+  }
+
+  restorableTabCount() {
+    if (this.incognito || !this.restorableSession || !Array.isArray(this.restorableSession.tabs)) return 0;
+    return this.restorableSession.tabs.filter(isRestorableSessionTab).length;
+  }
+
+  restoreSessionTabs() {
+    const candidate = this.restorableSession;
+    if (!candidate || !Array.isArray(candidate.tabs)) return;
+    const tabs = candidate.tabs.filter(isRestorableSessionTab).slice(0, 24);
+    this.restorableSession = null;
+    this._lastSessionSignature = '';
+    this.cancelOmniboxFocusReclaim();
+    if (!tabs.length) {
+      this.notifyState();
+      return;
+    }
+    const activeIndex = Math.max(0, Math.min(Number(candidate.activeIndex) || 0, tabs.length - 1));
+    // If the user has not touched the single startup New Tab page, replace it
+    // with the restored tabs just like Chrome's Restore button does.
+    const startupTab = this._startupNewTabId ? this.tabs.get(this._startupNewTabId) : null;
+    if (this.tabOrder.length === 1 && startupTab
+      && /^rattle:\/\/newtab\/?$/i.test(startupTab.actualUrl || startupTab.url || '')) {
+      this.closeTabSilently(startupTab.id);
+    }
+    this._startupNewTabId = null;
+    let activeId = null;
+    for (let i = 0; i < tabs.length; i += 1) {
+      const savedTab = tabs[i];
+      const created = this.createTab({
+        url: normalizeForLoad(savedTab.url),
+        title: savedTab.title || '',
+        favicon: typeof savedTab.favicon === 'string' ? savedTab.favicon : '',
+        pinned: Boolean(savedTab.pinned),
+        activate: false,
+        focusOmnibox: false,
+        fromSession: true,
+      });
+      if (created && i === activeIndex) activeId = created.id;
+    }
+    if (!activeId && this.tabOrder.length) {
+      activeId = this.tabOrder[Math.max(0, Math.min(activeIndex, this.tabOrder.length - 1))];
+    }
+    if (activeId) this.activateTab(activeId, { focusOmnibox: false });
+    this.notifyState();
+    this.scheduleSessionSave();
+  }
+
+  dismissRestoreTabs() {
+    if (!this.restorableSession) return;
+    this.restorableSession = null;
+    this._lastSessionSignature = '';
+    this.scheduleSessionSave();
+    this.notifyState();
   }
 
   chromeHeight() {
@@ -2245,28 +2346,31 @@ class BrowserWindowController {
     const token = ++this._overlayToken;
     this._overlayDesired = true;
     let dataUrl = null;
-    try {
-      if (!tab.wc) return null;
-      const image = await tab.wc.capturePage();
-      if (image && !image.isEmpty()) {
-        // JPEG keeps popup backdrop snapshots small (hundreds of KB instead of
-        // multi-MB PNG data URLs held in both processes while a popup is open).
-        const jpeg = image.toJPEG(82);
-        dataUrl = jpeg && jpeg.length
-          ? `data:image/jpeg;base64,${jpeg.toString('base64')}`
-          : image.toDataURL();
-      }
-    } catch { /* page may be navigating or gone */ }
+    // A freshly-created tab (especially at startup, when the window is still
+    // being shown and the Restore prompt appears over the New Tab page) may
+    // not have painted its first frame yet. Retry for up to ~1.2s before
+    // falling back to a blank page-colored backdrop.
+    const maxAttempts = 24;
+    for (let attempt = 0; attempt < maxAttempts && !dataUrl; attempt += 1) {
+      if (token !== this._overlayToken || !this._overlayDesired || !this.win || this.win.isDestroyed()) return null;
+      if (!tab.wc || tab.wc.isDestroyed()) return null;
+      try {
+        const image = await tab.wc.capturePage();
+        if (image && !image.isEmpty()) {
+          // JPEG keeps popup backdrop snapshots small (hundreds of KB instead of
+          // multi-MB PNG data URLs held in both processes while a popup is open).
+          const jpeg = image.toJPEG(82);
+          dataUrl = jpeg && jpeg.length
+            ? `data:image/jpeg;base64,${jpeg.toString('base64')}`
+            : image.toDataURL();
+        }
+      } catch { /* page may be navigating or gone */ }
+      if (!dataUrl && attempt < maxAttempts - 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     // A close request or tab switch may have happened while capturing.
     if (token !== this._overlayToken || !this._overlayDesired || !this.win || this.win.isDestroyed()) return null;
     const current = this.activeTab();
     if (!current || current.id !== tab.id) return null;
-    if (!dataUrl) {
-      // Nothing to show behind the popup: keep the live tab view attached
-      // rather than detaching it and leaving a blank area.
-      this._overlayDesired = false;
-      return null;
-    }
     this.overlayOpen = true;
     this._overlaySnapshot = dataUrl;
     this._overlayDetachedTabId = tab.id;
@@ -2966,7 +3070,7 @@ class BrowserWindowController {
   }
 
   async runTranslate(tab, lang) {
-    if (!tab || !translateTools.isSupportedLanguage(lang)) return;
+    if (!tab || !getTranslateTools().isSupportedLanguage(lang)) return;
     const url = this.currentUrlFor(tab);
     if (!/^https?:\/\//i.test(url) || !tab.wc) {
       this.sendToShell({ type: 'ui:translate-state', state: { status: 'error', message: 'This page can’t be translated.' } });
@@ -3008,7 +3112,7 @@ class BrowserWindowController {
       if (!Array.isArray(originals) || originals.length === 0) {
         throw new Error('No translatable text was found on this page.');
       }
-      const translated = await translateTools.translateTexts(originals, lang, {
+      const translated = await getTranslateTools().translateTexts(originals, lang, {
         concurrency: 6,
         timeoutMs: 10000,
         userAgent: userAgentForSession(),
@@ -3033,7 +3137,7 @@ class BrowserWindowController {
       tab.translatedLang = lang;
       this.sendToShell({
         type: 'ui:translate-state',
-        state: { status: 'translated', lang, language: translateTools.languageName(lang) },
+        state: { status: 'translated', lang, language: getTranslateTools().languageName(lang) },
       });
       this.notifyState();
     } catch (error) {
@@ -3838,6 +3942,17 @@ class BrowserWindowController {
         favicon: tab.favicon && tab.favicon.length <= 32000 ? tab.favicon : '',
       });
     }
+    // While the startup New Tab page is untouched and the Restore prompt is
+    // still available, keep the previous session in profile.json so closing
+    // and reopening the app does not lose the tabs the prompt offers.
+    if (this.restorableSession
+      && tabs.length === 1
+      && this._startupNewTabId
+      && this.tabOrder.length === 1
+      && this.tabOrder[0] === this._startupNewTabId
+      && /^rattle:\/\/newtab\/?$/i.test(tabs[0].url || '')) {
+      return;
+    }
     const payload = { tabs, activeIndex, closed: this.closedTabs };
     const signature = JSON.stringify(tabs) + `#${activeIndex}#${JSON.stringify(this.closedTabs)}`;
     // Tab switches/focus changes should not rewrite the whole profile (which
@@ -3891,6 +4006,8 @@ class BrowserWindowController {
       theme,
       activeTabId: this.activeTabId,
       tabs: this.tabOrder.map((id) => this.tabState(this.tabs.get(id))).filter(Boolean),
+      canRestoreTabs: this.restorableTabCount() > 0,
+      restoreTabsCount: this.restorableTabCount(),
       bookmarksBar: Boolean(store.settings.bookmarksBar),
       collectionsVersion: store.collectionsVersion,
       downloads: allDownloads.slice(0, 6),
@@ -4087,7 +4204,7 @@ class BrowserWindowController {
       case 'extensions.options': {
         const ext = (store.data.extensions || []).find((item) => item.id === payload.id);
         if (!ext || !ext.enabled) { actionError = 'Enable this extension first.'; break; }
-        const manifest = extensionCompat.readManifest(ext.path);
+        const manifest = getExtensionCompat().readManifest(ext.path);
         const page = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
         if (!page) { actionError = 'This extension has no options page.'; break; }
         const runtimeId = ext.runtimeId || ext.id;
@@ -4097,7 +4214,7 @@ class BrowserWindowController {
       case 'extensions.action': {
         const ext = (store.data.extensions || []).find((item) => item.id === payload.id);
         if (!ext || !ext.enabled) { actionError = 'Enable this extension first.'; break; }
-        const manifest = extensionCompat.readManifest(ext.path);
+        const manifest = getExtensionCompat().readManifest(ext.path);
         const action = (manifest && manifest.action) || {};
         const runtimeId = ext.runtimeId || ext.id;
         if (action.default_popup) {
@@ -4179,7 +4296,7 @@ class BrowserWindowController {
       case 'updates.check': {
         try {
           const feedUrl = process.env.RATTLE_UPDATE_FEED || store.settings.updateFeed || '';
-          actionResult = await updateTools.checkForUpdate({
+          actionResult = await getUpdateTools().checkForUpdate({
             feedUrl,
             currentVersion: app.getVersion(),
             fetchImpl: (url, init) => net.fetch(url, init),
@@ -4194,12 +4311,12 @@ class BrowserWindowController {
           const url = String(payload.url || '');
           const version = String(payload.version || 'update');
           const directory = store.settings.downloadDirectory || app.getPath('downloads');
-          let destPath = path.join(directory, updateTools.updateFileName(version, url));
+          let destPath = path.join(directory, getUpdateTools().updateFileName(version, url));
           if (fs.existsSync(destPath)) {
             const ext = path.extname(destPath);
             destPath = `${destPath.slice(0, destPath.length - ext.length)} (${Date.now()})${ext}`;
           }
-          actionResult = await updateTools.downloadUpdate({
+          actionResult = await getUpdateTools().downloadUpdate({
             url,
             sha256: typeof payload.sha256 === 'string' ? payload.sha256 : '',
             destPath,
@@ -4405,7 +4522,7 @@ class BrowserWindowController {
       case 'extensions.install-store': {
         // Download a Chrome Web Store CRX, strip its header, unpack it into the
         // profile and load it through Electron's extension runtime.
-        const extensionId = crxTools.parseExtensionId(payload.input);
+        const extensionId = getCrxTools().parseExtensionId(payload.input);
         if (!extensionId) {
           actionError = 'Enter a valid Chrome Web Store link or 32-character extension ID.';
           break;
@@ -4414,8 +4531,8 @@ class BrowserWindowController {
         const existing = store.data.extensions.find((ext) => ext.id === extensionId);
         const destDir = path.join(app.getPath('userData'), 'extensions', extensionId);
         try {
-          const { buffer } = await crxTools.downloadCrx(extensionId, { prodVersion: process.versions.chrome });
-          crxTools.installCrxBuffer(buffer, destDir);
+          const { buffer } = await getCrxTools().downloadCrx(extensionId, { prodVersion: process.versions.chrome });
+          getCrxTools().installCrxBuffer(buffer, destDir);
           const manifest = JSON.parse(fs.readFileSync(path.join(destDir, 'manifest.json'), 'utf8'));
           if (existing) {
             try { ses.removeExtension(existing.runtimeId || extensionId); } catch { /* not loaded yet */ }
@@ -4929,6 +5046,12 @@ class BrowserWindowController {
       case 'window:find':
         this.openFind();
         break;
+      case 'session:restore':
+        this.restoreSessionTabs();
+        break;
+      case 'session:restore-dismiss':
+        this.dismissRestoreTabs();
+        break;
       case 'window:exit':
         app.quit();
         break;
@@ -5311,6 +5434,19 @@ function systemNeedsProxyLookup() {
   for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
     if (String(process.env[key] || '').trim()) return true;
   }
+  // Cache the common direct-connection result in the profile so repeated
+  // launches skip the ~20ms reg.exe process spawn. Proxy configurations are
+  // re-checked on every launch.
+  let cacheFile = '';
+  try {
+    cacheFile = path.join(app.getPath('userData'), 'network-direct-cache.json');
+    const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    if (cached && cached.direct === true && Number(cached.checkedAt) > 0
+      && Date.now() - Number(cached.checkedAt) < 30 * 60 * 1000) {
+      return false;
+    }
+  } catch { /* no cache yet */ }
+  let needsLookup = true;
   try {
     const out = execFileSync(
       'reg.exe',
@@ -5320,13 +5456,21 @@ function systemNeedsProxyLookup() {
     const proxyEnable = /ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i.exec(out);
     const proxyServer = /ProxyServer\s+REG_SZ\s+([^\r\n]+)/i.exec(out);
     const autoConfig = /AutoConfigURL\s+REG_SZ\s+([^\r\n]+)/i.exec(out);
-    if (autoConfig && autoConfig[1].trim()) return true;
-    if (proxyEnable && parseInt(proxyEnable[1], 16) !== 0 && proxyServer && proxyServer[1].trim()) return true;
-    return false;
+    needsLookup = Boolean(
+      (autoConfig && autoConfig[1].trim())
+      || (proxyEnable && parseInt(proxyEnable[1], 16) !== 0 && proxyServer && proxyServer[1].trim()),
+    );
   } catch {
     // If the registry cannot be read, keep Chromium's default system behavior.
-    return true;
+    needsLookup = true;
   }
+  try {
+    if (cacheFile) {
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+      fs.writeFileSync(cacheFile, JSON.stringify({ direct: !needsLookup, checkedAt: Date.now() }));
+    }
+  } catch { /* cache is best effort */ }
+  return needsLookup;
 }
 const useDirectConnections = process.platform === 'win32' && !systemNeedsProxyLookup();
 if (useDirectConnections) app.commandLine.appendSwitch('no-proxy-server');
@@ -5507,21 +5651,11 @@ if (!gotLock) {
     // Widevine CDM is already cached on disk after the first run. Don't hold
     // the first window hostage while ECS re-validates it in the background;
     // only wait for the initial download/registration on a fresh profile.
+    // The components promise keeps running in the background, so DRM is ready
+    // by the time the user opens a streaming site or clicks play.
     let cdmInstalled = false;
     try { cdmInstalled = fs.existsSync(path.join(app.getPath('userData'), 'WidevineCdm')); } catch { /* ignore */ }
-    if (cdmInstalled) {
-      let shortTimer = null;
-      try {
-        await Promise.race([
-          protectedContentPromise,
-          new Promise((resolve) => { shortTimer = setTimeout(resolve, 100); if (shortTimer.unref) shortTimer.unref(); }),
-        ]);
-      } finally {
-        if (shortTimer) clearTimeout(shortTimer);
-      }
-    } else {
-      await protectedContentPromise;
-    }
+    if (!cdmInstalled) await protectedContentPromise;
     if (initialUrls.length > 0) {
       createBrowserWindowWithUrls(initialUrls, { incognito: forceIncognito, restore: false });
     } else {
@@ -5550,18 +5684,49 @@ if (!gotLock) {
     }
   });
 
-  app.on('before-quit', () => {
+  let quitFlushStarted = false;
+  let quitFlushFinished = false;
+  const flushSessionsForQuit = async () => {
+    const sessions = new Set();
+    try { sessions.add(session.fromPartition(PERSIST_PARTITION)); } catch { /* ignore */ }
+    try { sessions.add(session.fromPartition('persist:rattle-find')); } catch { /* ignore */ }
+    try { sessions.add(session.defaultSession); } catch { /* ignore */ }
+    for (const controller of controllers) {
+      for (const tab of controller.tabs.values()) {
+        try {
+          if (tab.wc && !tab.wc.isDestroyed()) sessions.add(tab.wc.session);
+        } catch { /* tab is gone */ }
+      }
+    }
+    await Promise.all([...sessions].map(async (ses) => {
+      try { ses.flushStorageData(); } catch { /* ignore */ }
+      try { await ses.cookies.flushStore(); } catch { /* ignore */ }
+    }));
+  };
+
+  app.on('before-quit', (event) => {
     if (chromeWatcherTimer) {
       clearInterval(chromeWatcherTimer);
       chromeWatcherTimer = null;
     }
     for (const controller of controllers) controller.persistSessionNow({ immediate: true });
     if (store) store.saveNow();
-    // Flush cookies/cache to disk so closing or signing/relaunching the app
-    // does not drop login sessions.
-    try {
-      session.fromPartition(PERSIST_PARTITION).cookies.flushStore().catch(() => {});
-    } catch { /* ignore */ }
+    // Flush cookies and DOM storage to disk and actually wait for Chromium's
+    // cookie store to finish writing before the process exits. Without this
+    // await, close/restart could drop freshly rotated login cookies (Netflix,
+    // Google, etc.) and sign the user out.
+    if (quitFlushFinished) return;
+    event.preventDefault();
+    if (quitFlushStarted) return;
+    quitFlushStarted = true;
+    const timeout = new Promise((resolve) => {
+      const timer = setTimeout(resolve, 3000);
+      if (timer.unref) timer.unref();
+    });
+    Promise.race([flushSessionsForQuit(), timeout]).catch(() => {}).finally(() => {
+      quitFlushFinished = true;
+      app.quit();
+    });
   });
 }
 

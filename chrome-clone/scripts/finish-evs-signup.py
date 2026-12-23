@@ -177,11 +177,28 @@ def main():
 
     print('Signature verified! Restarting Rattle Chrome...')
     # Ask the app to close first so it can flush cookies/session data, then
-    # clean up any leftover processes.
+    # wait for Chromium's cookie store to finish writing before relaunching.
+    # Only force-kill if a graceful close did not complete in time.
+    def app_running():
+        try:
+            out = subprocess.run(
+                ['tasklist', '/FI', 'IMAGENAME eq Rattle Chrome.exe', '/NH'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors='ignore',
+            ).stdout
+            return 'Rattle Chrome.exe' in out
+        except Exception:
+            return False
+
     subprocess.run(['taskkill', '/IM', 'Rattle Chrome.exe'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.5)
-    subprocess.run(['taskkill', '/IM', 'Rattle Chrome.exe', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(0.6)
+    deadline = time.time() + 10.0
+    while time.time() < deadline and app_running():
+        time.sleep(0.25)
+    if app_running():
+        subprocess.run(['taskkill', '/IM', 'Rattle Chrome.exe', '/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        force_deadline = time.time() + 3.0
+        while time.time() < force_deadline and app_running():
+            time.sleep(0.2)
+    time.sleep(0.5)
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
     # Never inherit ELECTRON_RUN_AS_NODE: if this helper is launched from a
     # shell that set it, the packaged browser would start as plain Node and

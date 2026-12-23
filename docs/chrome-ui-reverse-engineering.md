@@ -244,7 +244,7 @@ the product.
 | Error pages | Approximation | `rattle://error/` shows Chromium's error code/description with a Retry button; one generic layout instead of Chrome's per-error pages. Covers main-frame load failures and renderer crashes. |
 | Zoom | Implemented | Per-site zoom 25 %–500 % via `Ctrl` +/−/0, `Ctrl`+wheel and zoom chip; persisted per http/https origin (and `file://`) in `profile.json` `zoomLevels` and restored on navigation. Incognito keeps zoom in memory. |
 | Theme | Implemented | Light, dark, system, applied consistently to chrome, internal pages and native title-bar overlay. "Customize Chrome" does not change NTP background/theme colors. |
-| Session restore | Implemented | "Continue where you left off" restores up to 24 tabs (URL, title, pinned flag, active tab); closed-tab stack restored. Per-tab back/forward history is not restored. |
+| Session restore | Implemented | Default startup opens a single New Tab; if the previous session has web tabs, a Chrome-style top-right **Restore pages?** card ("Chrome didn't shut down correctly." / Restore, dismissible) restores them. "Continue where you left off" restores directly. Restore recreates up to 24 tabs (URL, title, cached favicon, pinned flag, active tab) lazily; closed-tab stack restored. Legacy Continue profiles migrate once to default New Tab while preserving the session for the prompt. Per-tab back/forward history is not restored. |
 | Google sign-in/sync, Cast, Reading list, QR code, Create shortcut, Tabs from other devices, Profile import | Partly implemented / absent | Google sign-in works through the real Google web flow with account detection and sign-out. Bookmarks and extensions sync directly with the installed Google Chrome profile (Chrome bookmark edits/moves/deletes and extension installs/toggles/updates/removals apply automatically; Rattle bookmark changes are written back to Chrome with a valid checksum once no Chrome window is open; Settings has a toggle and Sync now, and no OneDrive/shared folder). Extensions installed only in Rattle Chrome are not injected into Chrome. This is not Google's sync protocol/service. Cast device discovery/streaming, full Chrome profile migration and the other listed menus remain unimplemented. |
 
 ## 5. Keyboard shortcuts
@@ -521,7 +521,11 @@ Not covered by automated tests:
   bookmarks/history scoring by recency and frequency beyond simple substring matching and
   recency sort, no search-engine keywords, no "what you typed" URL heuristics beyond
   `looksLikeHost`, no rich entities.
-- Session restore stores URLs, titles and pinned state only, not per-tab navigation stacks.
+- Session restore stores URLs, titles, cached favicons and pinned state only, not per-tab
+  navigation stacks. The Restore pages card approximates Chrome's own (verified Chrome 159
+  strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
+  exposes `SessionRestoreInfobarController` internally rather than a standalone "Restore tabs"
+  title-bar button, so the prompt is placed at the top-right of the page below the chrome.
 - Print, save page, find-next (`Ctrl+G`), and clear-browsing-data behaviour differ from
   Chrome as listed in §4 and §5.
 - Settings are a small subset and are stored in one JSON file instead of Chrome's
