@@ -90,19 +90,35 @@ data) is implemented in the files listed below.
    load `PasswordVault` (`<userData>/passwords.enc`, Electron `safeStorage` crypto box), load
    AI settings/key (`ai-key.enc`), load the Safe Browsing list (`threat-list.json`), purge
    `<userData>/quarantine/`, locate the core executable (`getCoreExecutable`), register IPC
-   handlers, configure sessions (`ensureSession`), restore persisted extensions, subscribe to
-   `nativeTheme` changes, and schedule `prewarmFavicons()` (1.5 s) and
-   `refreshThreatListIfStale()` (2.5 s, OpenPhish; disabled by
-   `RATTLE_DISABLE_THREAT_FEED=1`).
+   handlers, configure sessions (`ensureSession`), decide startup URLs/restore mode,
+   warm networking (preconnect the active restored/CLI target and, when a system proxy/PAC
+   may be used, kick off `resolveProxy`), subscribe to `nativeTheme` changes, and schedule
+   `registerUserTasks` (1.2 s), Chrome sync + watcher + account refresh (2.6 s, after
+   extension restore), `prewarmFavicons()` (3.4 s) and `refreshThreatListIfStale()` (3.9 s,
+   OpenPhish; disabled by `RATTLE_DISABLE_THREAT_FEED=1`). On Windows, a direct-connection
+   registry check adds `--no-proxy-server` before `whenReady` unless an explicit proxy,
+   `AutoConfigURL` (PAC) or proxy environment variable is present, avoiding Chromium's
+   ~0.9 s WPAD lookup before the first HTTP request. Extension restoration starts 60 ms after
+   the first window is created, so loading large extension folders does not delay the first
+   page request.
 3. Decide the first window: `--incognito` forces an Incognito window; URL arguments (http,
    https, `chrome://`, `www.`) suppress session restore and become tabs; `--no-session-restore`
    suppresses restore.
-4. `BrowserWindowController` loads `index.html`. On its `did-finish-load`,
-   `bootstrapTabs()` either restores the saved session (when `startup === 'continue'` and
-   `restoreTabs` is true, up to 24 tabs with pinned flags and active index) or opens one
-   `rattle://newtab/` tab focused on the omnibox. Restored tabs are metadata-only
-   (`fromSession: true`), and only the active restored tab mounts a `WebContentsView` at
-   startup; the rest stay lazy until clicked.
+4. `BrowserWindowController` loads `index.html` and starts `bootstrapTabs()` in a microtask
+   at the same time, so the active tab/view and its navigation overlap shell HTML/CSS/JS
+   loading. Commands sent to the shell before `did-finish-load` (such as the initial
+   `ui:focus-omnibox`) are queued and flushed once the shell is ready, and the first
+   `shell:state` is sent immediately. `bootstrapTabs()` either restores the saved session
+   (when `startup === 'continue'` and `restoreTabs` is true, up to 24 tabs with pinned flags
+   and active index) or opens one `rattle://newtab/` tab focused on the omnibox. Restored tabs
+   are metadata-only (`fromSession: true`), and only the active restored tab mounts a
+   `WebContentsView` at startup; the rest stay lazy until clicked. The shell renderer uses
+   `v8CacheOptions: 'bypassHeatCheck'`, and duplicate consecutive `shell:state` snapshots are
+   suppressed before sending.
+5. The per-request Chrome identity header hook (`onBeforeSendHeaders`) is limited to
+   `mainFrame`, `subFrame`, `stylesheet`, `script`, `xhr` and `webSocket` requests; images,
+   fonts, media, pings, CSP reports and objects use the natively set User-Agent without a
+   main-process callback per resource.
 
 ## Protected content (Widevine DRM)
 
@@ -148,7 +164,7 @@ omnibox Enter / suggestion chosen
 handleCommand('nav:go') → navigateActiveInput(input)
         ▼
 resolveInput(text)                                  main.js
-   ├─ coreResolve(text): execFileSync(coreExe, ['resolve', text], {timeout: 1500})
+   ├─ synchronous JS twin + async verifyInputWithCore(text): execFile(coreExe, ['resolve', text], {timeout: 1500})
    │      parseCoreOutput() in src/shared/core-protocol.js decodes the 5-field TSV record
    │      → {kind, page, url, displayUrl, query}; only the trailing line break is stripped,
    │      the trailing empty query field is preserved, and \\ \t \n \r escapes are decoded
@@ -165,6 +181,11 @@ navigateTabResolved(tab, resolution) → navigateTab(tab, resolution.url, resolu
   pages), and the search `query`.
 - The exact overload rules are tabulated in [`rattle-core/README.md`](../rattle-core/README.md#what-the-core-does);
   the JS twin in `src/shared/url.js` is kept behaviourally identical and is the parity oracle.
+- `resolveInput(text)` answers synchronously from the JS twin (or a cached verified core result)
+  so navigation is never blocked; `verifyInputWithCore(text)` runs the Rattle-dialect core
+  asynchronously, caches successful results (up to 256 entries) and logs mismatches once per input.
+- Typing a URL-like or search query in the omnibox preconnects to the target/search-engine origin
+  (deduplicated for 60 s) so pressing Enter can reuse an already-warm connection.
 - **Suggestions** take a different path: the shell calls
   `browserAPI.suggest(text)` → `ipcMain.handle('shell:suggest')` → `controller.getSuggestions`.
   That returns local `store.searchHistory` (top 5), `store.searchBookmarks` (top 3) and the
@@ -402,8 +423,11 @@ warning page; `safety.continue` adds the URL to the controller's `safetyBypass` 
   `clients2.google.com/service/update2/crx?...&prodversion=<chrome>`, locates the ZIP payload
   after the CRX header, extracts it safely (`extractZip` rejects path traversal), loads it
   with `session.loadExtension` on `persist:rattle-chrome`, and records `source: 'store'`.
-  Startup `restorePersistedExtensions()` reloads enabled entries. CRX signatures are not
-  verified (see [`extensions-store.md`](extensions-store.md)).
+  Startup `restorePersistedExtensions()` reloads enabled entries 60 ms after the first window
+  is created (so extension I/O does not delay the first page request). `extension-compat`
+  writes its service-worker/content shims only when their content fingerprint marker is
+  missing or changed, so unchanged extensions are not rewritten on every launch. CRX
+  signatures are not verified (see [`extensions-store.md`](extensions-store.md)).
 - **Favicons.** `page-favicon-updated` → `cacheFaviconFromPage` → `net.fetch` the icon URL,
   accept image bytes ≤24 KB (checked via `content-length` and streamed with a hard cap, so an
   oversized or endless response is cancelled), build a `data:` URL and store it in

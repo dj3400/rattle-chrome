@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const SHIM_FILES = {
   'rattle-sw-shim.js': `/* Rattle extension compatibility shim */
@@ -426,9 +427,35 @@ const SHIM_FILES = {
 `,
 };
 
+const SHIM_MARKER = '.rattle-shim-version';
+const SHIM_FINGERPRINT = crypto.createHash('sha1')
+  .update(Object.keys(SHIM_FILES).sort().map((name) => `${name}\0${SHIM_FILES[name]}`).join('\0'))
+  .digest('hex');
+
 function writeShimFiles (dir) {
+  const marker = path.join(dir, SHIM_MARKER);
+  try {
+    if (fs.readFileSync(marker, 'utf8') === SHIM_FINGERPRINT) {
+      let present = true;
+      for (const name of Object.keys(SHIM_FILES)) {
+        if (!fs.existsSync(path.join(dir, name))) { present = false; break; }
+      }
+      if (present) return;
+    }
+  } catch { /* missing/unreadable marker: write the shims */ }
+  let ok = true;
   for (const [name, source] of Object.entries(SHIM_FILES)) {
-    try { fs.writeFileSync(path.join(dir, name), source, 'utf8'); } catch {}
+    try {
+      const file = path.join(dir, name);
+      let current = null;
+      try { current = fs.readFileSync(file, 'utf8'); } catch { /* missing */ }
+      if (current !== source) fs.writeFileSync(file, source, 'utf8');
+    } catch {
+      ok = false;
+    }
+  }
+  if (ok) {
+    try { fs.writeFileSync(marker, SHIM_FINGERPRINT, 'utf8'); } catch { /* best effort */ }
   }
 }
 

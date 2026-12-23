@@ -119,11 +119,34 @@ Read this before anything else in this repository.
     verifies new omnibox inputs asynchronously instead of blocking navigation with a synchronous
     helper process; and per-keystroke omnibox suggestions render local rows immediately while
     Google Suggest is merged in afterwards.
+    A second speed pass tightened startup and first-page latency further: on Windows the app
+    checks the Internet Settings registry for a direct connection and skips Chromium's
+    WPAD/system-proxy lookup (which previously blocked the first HTTP request for ~0.9 s even
+    when no proxy was configured), while explicit proxy/PAC setups keep system proxy handling
+    and start `resolveProxy` during startup; Chromium's spare renderer is enabled again so the
+    shell and first tab avoid a ~150 ms renderer-launch stall; the active tab is created and
+    navigated in parallel with shell HTML/CSS/JS loading, with focus/toast commands queued and
+    flushed once the shell is ready, and the first `shell:state` is sent immediately instead of
+    waiting for the coalescing timer; DNS/TCP/TLS preconnect runs for restored/CLI targets,
+    typed URLs and searches, new windows/tabs and navigations; the Chrome identity Client Hints
+    hook is limited to document/script/XHR/stylesheet/WebSocket requests so image, font, media,
+    ping and CSP-report subresources no longer make a main-process round-trip; extension
+    restoration starts just after the first navigation begins instead of competing with it,
+    and shim files are content-fingerprinted so unchanged extensions skip rewriting them on
+    every launch; the shell renderer enables V8 code caching; duplicate shell state snapshots
+    are not resent; the bookmarks-bar filtered/sorted list is cached until collections change;
+    startup shifts initial Sync to 2.6 s, favicon prewarm to 3.4 s, threat refresh to 3.9 s and
+    Windows taskbar jump-list registration to 1.2 s; and the Chrome-window check for bookmark
+    sync uses a fast `tasklist` pre-check plus a short cache around the PowerShell window test.
     In local measurements on this machine with the real 8-tab saved session and 9 extensions
     loaded, the packaged build restored the session with only the active tab renderer live at
     ~971 MB working set / 436 MB private, compared with ~1.52 GB working set / 548 MB private for
     the old eager 8-tab build; Memory Saver keeps background tab memory bounded afterwards.
-    Numbers depend on installed extensions and the pages open.
+    On a local test page the packaged build reached ready median ~447 ms with a fresh profile
+    and ~480 ms with the real 9-extension profile (CDP target ready), compared with ~1380 ms
+    for the packaged build before the second pass (same page/machine) — about 3.1x faster
+    first-page startup. Numbers depend on installed extensions, disk cache and network, and
+    the live profile/extensions affect startup time.
   - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
     Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
     at startup so Chromium's component updater installs/updates Google's Widevine CDM. This

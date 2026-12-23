@@ -102,6 +102,10 @@
   let extensionActionsSignature = null;
   let mediaBubbleSignature = null;
   let bookmarksSignature = null;
+  let bookmarkBarCacheRef = null;
+  let bookmarkBarCacheVersion = -1;
+  let bookmarkBarCacheList = [];
+  let bookmarkBarSigBase = '';
   let toastTimer = null;
   let lastActiveTabId = null;
   let lastActiveUrl = null;
@@ -1492,24 +1496,36 @@
       return;
     }
 
-    const folderOf = (item) => String(item.folder || 'Bookmarks bar').replace(/\\/g, '/').trim() || 'Bookmarks bar';
-    const barBookmarks = state.bookmarks
-      .filter((item) => folderOf(item) === 'Bookmarks bar')
-      .sort((a, b) => {
-        const ap = bookmarkOrderValue(a);
-        const bp = bookmarkOrderValue(b);
-        if (ap !== null && bp !== null) return ap - bp;
-        if (ap !== null) return -1;
-        if (bp !== null) return 1;
-        return (Number(b.dateAdded) || 0) - (Number(a.dateAdded) || 0);
-      });
+    // Bookmark data only changes when collectionsVersion bumps, so avoid
+    // filtering/sorting the whole bookmark list on every tab/title/loading
+    // state update (profiles can hold thousands of bookmarks).
+    let barBookmarks;
+    if (bookmarkBarCacheRef === state.bookmarks && bookmarkBarCacheVersion === state.collectionsVersion) {
+      barBookmarks = bookmarkBarCacheList;
+    } else {
+      const folderOf = (item) => String(item.folder || 'Bookmarks bar').replace(/\\/g, '/').trim() || 'Bookmarks bar';
+      barBookmarks = state.bookmarks
+        .filter((item) => folderOf(item) === 'Bookmarks bar')
+        .sort((a, b) => {
+          const ap = bookmarkOrderValue(a);
+          const bp = bookmarkOrderValue(b);
+          if (ap !== null && bp !== null) return ap - bp;
+          if (ap !== null) return -1;
+          if (bp !== null) return 1;
+          return (Number(b.dateAdded) || 0) - (Number(a.dateAdded) || 0);
+        });
+      bookmarkBarCacheRef = state.bookmarks;
+      bookmarkBarCacheVersion = state.collectionsVersion;
+      bookmarkBarCacheList = barBookmarks;
+      bookmarkBarSigBase = barBookmarks.map((item) => `${item.id}~${item.title}~${item.url}~${item.folder}`).join('|');
+    }
     const faviconSig = Number.isFinite(state.collectionsVersion)
       ? `v${state.collectionsVersion}`
       : Object.keys(state.favicons || {})
         .sort()
         .map((key) => `${key}:${String(state.favicons[key] || '').length}`)
         .join(',');
-    const signature = `${barBookmarks.map((item) => `${item.id}~${item.title}~${item.url}~${item.folder}`).join('|')}#${faviconSig}`;
+    const signature = `${bookmarkBarSigBase}#${faviconSig}`;
     if (!force && signature === bookmarksSignature) return;
     bookmarksSignature = signature;
     if (bookmarkOverflowOpen) hideBookmarkOverflow();

@@ -20,7 +20,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const https = require('node:https');
-const { execFile } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 
 const { Store } = require('./store');
 const urlTools = require('../shared/url');
@@ -703,7 +703,15 @@ function ensureSession(partition) {
     ['sec-ch-ua-form-factors', '"Desktop"'],
   ];
   try {
-    ses.webRequest.onBeforeSendHeaders((details, callback) => {
+    // User-Agent itself is already set natively via setUserAgent(); this hook
+    // only corrects the Client Hints brand list. It is needed for documents
+    // and script/XHR requests (where sign-in and site code inspect it), but
+    // skipping image/font/media/CSS subresources avoids a main-process
+    // callback round-trip for the bulk of requests on image/media-heavy pages.
+    ses.webRequest.onBeforeSendHeaders({
+      urls: ['http://*/*', 'https://*/*'],
+      types: ['mainFrame', 'subFrame', 'stylesheet', 'script', 'xhr', 'webSocket'],
+    }, (details, callback) => {
       try {
         const headers = details.requestHeaders || {};
         let lowerKeys = null;
@@ -1439,20 +1447,41 @@ const syncExtensionRuntime = {
   },
 };
 
+let chromeWindowCheckCache = { at: 0, promise: null };
 function isChromeWindowOpen() {
   if (process.platform !== 'win32') return Promise.resolve(false);
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        'powershell.exe',
-        ['-NoProfile', '-Command', "if (Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }) { '1' } else { '0' }"],
-        { encoding: 'utf8', timeout: 3000, windowsHide: true },
-        (error, stdout) => resolve(!error && String(stdout || '').trim() === '1'),
-      );
-    } catch {
-      resolve(false);
-    }
+  const now = Date.now();
+  if (chromeWindowCheckCache.promise && now - chromeWindowCheckCache.at < 4000) {
+    return chromeWindowCheckCache.promise;
+  }
+  const check = new Promise((resolve) => {
+    // Cheapest check first: if Chrome is not running at all, no PowerShell
+    // process is needed. Only when chrome.exe exists do we ask for a main
+    // window handle (background Chrome processes do not block bookmark writes).
+    execFile(
+      'tasklist.exe',
+      ['/FI', 'IMAGENAME eq chrome.exe', '/FO', 'CSV', '/NH'],
+      { encoding: 'utf8', timeout: 1500, windowsHide: true },
+      (_taskError, taskOut) => {
+        if (!/chrome\.exe/i.test(String(taskOut || ''))) {
+          resolve(false);
+          return;
+        }
+        try {
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', "if (Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }) { '1' } else { '0' }"],
+            { encoding: 'utf8', timeout: 3000, windowsHide: true },
+            (error, stdout) => resolve(!error && String(stdout || '').trim() === '1'),
+          );
+        } catch {
+          resolve(false);
+        }
+      },
+    );
   });
+  chromeWindowCheckCache = { at: now, promise: check };
+  return check;
 }
 
 let chromeSyncInFlight = null;
@@ -1753,6 +1782,53 @@ function googleSuggest(query) {
   });
 }
 
+// Warm DNS/TCP/TLS before a navigation is committed. The first connection to
+// a site is often the slowest part of opening a page; starting it while the
+// window/shell is still loading hides most of that latency.
+const preconnectedOrigins = new Map();
+function preconnectForUrl(rawUrl, partition = PERSIST_PARTITION) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    if (!/^https?:$/.test(parsed.protocol)) return;
+    const now = Date.now();
+    const key = `${partition}|${parsed.origin}`;
+    const last = preconnectedOrigins.get(key) || 0;
+    if (now - last < 60000) return;
+    if (preconnectedOrigins.size >= 128) preconnectedOrigins.clear();
+    preconnectedOrigins.set(key, now);
+    session.fromPartition(partition).preconnect({ url: parsed.href, numSockets: 2 });
+  } catch { /* preconnect is best effort */ }
+}
+
+function warmStartupNetworking(initialUrls, restore) {
+  try {
+    const ses = session.fromPartition(PERSIST_PARTITION);
+    let warmUrl = '';
+    if (initialUrls.length > 0) {
+      const first = urlTools.resolveInput(initialUrls[0]);
+      if (first && first.kind === 'url') warmUrl = first.url;
+      else if (first && first.kind === 'search') warmUrl = SEARCH_ENGINE_TEMPLATES.google;
+    } else if (restore && store) {
+      const settings = store.settings || {};
+      const saved = store.data.session || {};
+      const tabs = Array.isArray(saved.tabs) ? saved.tabs : [];
+      if (settings.startup === 'continue' && settings.restoreTabs && tabs.length > 0) {
+        const index = Math.max(0, Math.min(Number(saved.activeIndex) || 0, tabs.length - 1));
+        const active = tabs[index];
+        if (active) warmUrl = urlTools.normalizeTypedUrl(active.url);
+      } else if (settings.startup === 'pages' && Array.isArray(settings.startupPages) && settings.startupPages.length > 0) {
+        warmUrl = settings.startupPages[0];
+      }
+    }
+    if (warmUrl) preconnectForUrl(warmUrl);
+    if (!useDirectConnections) {
+      // Resolve/cache the system proxy while the window is still rendering so
+      // the first page request does not pay the full lookup latency.
+      ses.resolveProxy(warmUrl || 'https://www.google.com').catch(() => {});
+    }
+  } catch { /* warming is optional */ }
+}
+
 function formatErrorUrl({ url, code, description }) {
   const params = new URLSearchParams({
     url: url || '',
@@ -1787,6 +1863,9 @@ class BrowserWindowController {
     this._notifyTimer = null;
     this._lastSessionSignature = '';
     this._sentCollectionsVersion = -1;
+    this._lastShellStateJson = '';
+    this._pendingShellCommands = [];
+    this._omniboxFocusWanted = false;
     this._omniboxReclaimTimer = null;
     this._omniboxReclaimGen = 0;
     this._memoryTimer = null;
@@ -1825,6 +1904,9 @@ class BrowserWindowController {
         nodeIntegration: false,
         spellcheck: false,
         backgroundThrottling: false,
+        // Cache compiled shell JS so later windows and launches skip V8
+        // parsing/compilation of the 100 KB renderer on every open.
+        v8CacheOptions: 'bypassHeatCheck',
       },
     });
 
@@ -1835,7 +1917,9 @@ class BrowserWindowController {
     this.win.once('ready-to-show', () => {
       if (!this.win.isDestroyed()) {
         this.win.show();
-        if (this.activeTabId) this.focusActive();
+        const pendingFocus = this._omniboxFocusWanted
+          || (Array.isArray(this._pendingShellCommands) && this._pendingShellCommands.some((item) => item && item.type === 'ui:focus-omnibox'));
+        if (this.activeTabId && !pendingFocus) this.focusActive();
       }
     });
 
@@ -1892,8 +1976,29 @@ class BrowserWindowController {
       if (this.shellReady) return;
       this.shellReady = true;
       this.bootstrapTabs(options);
+      if (this._notifyTimer) {
+        clearTimeout(this._notifyTimer);
+        this._notifyTimer = null;
+      }
+      // Send the first state immediately instead of waiting for the 16 ms
+      // coalescing timer, then release any focus/toast commands queued while
+      // the shell was loading.
+      this.flushNotifyState();
+      this.flushPendingShellCommands();
     });
     this.win.loadFile(path.join(RENDERER_DIR, 'index.html'));
+    // Start creating/loading the active tab in parallel with the shell HTML,
+    // CSS and JS instead of waiting for did-finish-load. queueMicrotask lets
+    // createBrowserWindow()/createBrowserWindowWithUrls() install their
+    // bootstrap overrides first.
+    queueMicrotask(() => {
+      if (this.win.isDestroyed() || this.tabs.size > 0) return;
+      try {
+        this.bootstrapTabs(options);
+      } catch (error) {
+        console.warn('[startup] early tab bootstrap failed:', error && error.message ? error.message : error);
+      }
+    });
 
     applyTitleBarColors(this);
     this._memoryTimer = setInterval(() => {
@@ -2025,9 +2130,10 @@ class BrowserWindowController {
 
   focusShellOmnibox(select = true, query = null, reclaim = false) {
     if (!this.win || this.win.isDestroyed()) return;
+    this._omniboxFocusWanted = true;
     // Flush any coalesced state first so the shell knows which tab is active
     // (and which New Tab placeholder to show) before its omnibox gets focus.
-    if (this._notifyTimer) {
+    if (this.shellReady && this._notifyTimer) {
       clearTimeout(this._notifyTimer);
       this._notifyTimer = null;
       this.flushNotifyState();
@@ -2035,7 +2141,9 @@ class BrowserWindowController {
     // Native focus must move to the shell webContents, otherwise keyboard input
     // keeps going to the active tab's WebContentsView even though the renderer
     // gave its input DOM focus.
-    try { this.win.webContents.focus(); } catch { /* ignore */ }
+    if (this.shellReady) {
+      try { this.win.webContents.focus(); } catch { /* ignore */ }
+    }
     this.sendToShell({ type: 'ui:focus-omnibox', select, query, reclaim });
   }
 
@@ -2210,6 +2318,7 @@ class BrowserWindowController {
 
     const id = `t${++this.tabSeq}`;
     const target = normalizeForLoad(url);
+    if (!fromSession && !this.incognito && /^https?:\/\//i.test(target)) preconnectForUrl(target);
     // Restored tabs are lazy/discarded, so the page never fires
     // page-favicon-updated until the tab is activated. Reuse the session's
     // saved icon or the profile's favicon cache so inactive tabs show their
@@ -2522,6 +2631,8 @@ class BrowserWindowController {
       // later, so verify shortly afterwards and take focus back if the user has
       // not started interacting with the page.
       this.scheduleOmniboxFocusReclaim(id);
+    } else {
+      this._omniboxFocusWanted = false;
     }
     this.scheduleSessionSave();
   }
@@ -2677,6 +2788,7 @@ class BrowserWindowController {
     // the shell still believes its input is focused.
     this.sendToShell({ type: 'ui:blur-omnibox' });
     const target = normalizeForLoad(targetUrl);
+    if (/^https?:\/\//i.test(target) && !this.incognito) preconnectForUrl(target);
     if (/^https?:\/\//i.test(target) && !this.safetyBypass.has(target)) {
       const threat = safetyThreatFor(target);
       if (threat) {
@@ -3582,8 +3694,32 @@ class BrowserWindowController {
   }
 
   sendToShell(payload) {
-    if (this.win && !this.win.isDestroyed() && this.shellReady) {
-      this.win.webContents.send(IPC.SHELL_COMMAND, payload);
+    if (!this.win || this.win.isDestroyed()) return;
+    if (!this.shellReady) {
+      if (!Array.isArray(this._pendingShellCommands)) this._pendingShellCommands = [];
+      if (payload && payload.type === 'ui:focus-omnibox') {
+        // Coalesce repeated focus/reclaim messages into the latest one.
+        const existing = this._pendingShellCommands.findIndex((item) => item && item.type === 'ui:focus-omnibox');
+        if (existing >= 0) this._pendingShellCommands[existing] = payload;
+        else if (this._pendingShellCommands.length < 32) this._pendingShellCommands.push(payload);
+      } else if (this._pendingShellCommands.length < 32) {
+        this._pendingShellCommands.push(payload);
+      }
+      return;
+    }
+    this.win.webContents.send(IPC.SHELL_COMMAND, payload);
+  }
+
+  flushPendingShellCommands() {
+    if (!this.win || this.win.isDestroyed() || !this.shellReady) return;
+    const pending = Array.isArray(this._pendingShellCommands) ? this._pendingShellCommands : [];
+    if (!pending.length) return;
+    this._pendingShellCommands = [];
+    if (pending.some((item) => item && item.type === 'ui:focus-omnibox')) {
+      try { this.win.webContents.focus(); } catch { /* ignore */ }
+    }
+    for (const payload of pending) {
+      try { this.win.webContents.send(IPC.SHELL_COMMAND, payload); } catch { break; }
     }
   }
 
@@ -3805,8 +3941,17 @@ class BrowserWindowController {
 
   flushNotifyState() {
     if (!this.win || this.win.isDestroyed() || !this.shellReady) return;
+    let state = null;
+    let serialized = '';
     try {
-      this.win.webContents.send(IPC.SHELL_STATE, this.shellState());
+      state = this.shellState();
+      serialized = JSON.stringify(state);
+      if (serialized === this._lastShellStateJson) {
+        if (this.findOpen) this.sendToFindView({ type: 'ui:find-theme', theme: currentTheme(this) });
+        return;
+      }
+      this._lastShellStateJson = serialized;
+      this.win.webContents.send(IPC.SHELL_STATE, state);
     } catch { /* window is going away */ }
     if (this.findOpen) {
       this.sendToFindView({ type: 'ui:find-theme', theme: currentTheme(this) });
@@ -3828,6 +3973,12 @@ class BrowserWindowController {
     // remote Google suggestions separately so a slow network never delays the
     // dropdown while typing.
     const resolution = urlTools.resolveInput(q);
+    if (resolution.kind === 'url' && q.length >= 3) {
+      preconnectForUrl(resolution.url);
+    } else if (resolution.kind === 'search' && q.length >= 2) {
+      const engine = (store.settings && store.settings.searchEngine) || 'google';
+      preconnectForUrl(SEARCH_ENGINE_TEMPLATES[engine] || SEARCH_ENGINE_TEMPLATES.google);
+    }
     const searches = resolution.kind === 'search' ? [q] : [];
     return { history, bookmarks, searches };
   }
@@ -4813,6 +4964,12 @@ class BrowserWindowController {
 // ---------------------------------------------------------------------------
 
 function createBrowserWindow(options = {}) {
+  if (options.initialUrl && !options.incognito) {
+    try {
+      const first = urlTools.resolveInput(String(options.initialUrl));
+      if (first && first.kind === 'url') preconnectForUrl(first.url);
+    } catch { /* preconnect is best effort */ }
+  }
   const controller = new BrowserWindowController(options);
   if (options.initialUrl) {
     const originalBootstrap = controller.bootstrapTabs.bind(controller);
@@ -4826,8 +4983,14 @@ function createBrowserWindow(options = {}) {
 }
 
 function createBrowserWindowWithUrls(urls, options = {}) {
-  const controller = createBrowserWindow({ ...options, restore: false });
   const list = (urls || []).filter(Boolean);
+  if (!options.incognito && list.length) {
+    try {
+      const first = urlTools.resolveInput(String(list[0]));
+      if (first && first.kind === 'url') preconnectForUrl(first.url);
+    } catch { /* preconnect is best effort */ }
+  }
+  const controller = createBrowserWindow({ ...options, restore: false });
   if (list.length) {
     const originalBootstrap = controller.bootstrapTabs.bind(controller);
     controller.bootstrapTabs = (opts) => {
@@ -4973,7 +5136,10 @@ function registerIpc() {
 
   ipcMain.on(IPC.SHELL_READY, (event) => {
     const controller = controllerByShell.get(event.sender.id);
-    if (controller) controller.notifyState();
+    if (controller) {
+      controller.notifyState();
+      controller.flushPendingShellCommands();
+    }
   });
 
   ipcMain.handle(IPC.SHELL_SUGGEST, async (event, text) => {
@@ -5079,6 +5245,7 @@ function registerIpc() {
       // Once the user clicks or types in the newly opened tab, it becomes a
       // normal user-activated tab (same as Chrome's sticky activation).
       if (entry.tab) entry.tab.blockAudibleAutoplay = false;
+      entry.controller._omniboxFocusWanted = false;
       const hadReclaim = entry.controller.cancelOmniboxFocusReclaim();
       // The user chose the page over the omnibox: release any guarded focus
       // state in the shell now that the reclaim loop has stopped.
@@ -5115,7 +5282,6 @@ app.commandLine.appendSwitch('disable-features', [
   'HardwareMediaKeyHandling',
   'MediaRouter',
   'GlobalMediaControls',
-  'SpareRendererForSitePerProcess',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
   // Keep occluded/minimized windows painting so Discord/window screen shares
@@ -5134,6 +5300,36 @@ app.commandLine.appendSwitch('enable-features', [
 ].join(','));
 app.commandLine.appendSwitch('disk-cache-size', String(512 * 1024 * 1024));
 app.commandLine.appendSwitch('media-cache-size', String(128 * 1024 * 1024));
+
+// On Windows, Chromium's system proxy lookup (WPAD/auto-detect) can block the
+// very first HTTP request for close to a second even when no proxy is
+// configured. Detect the common direct-connection case up front and skip the
+// lookup entirely; machines with an explicit proxy or PAC URL keep the normal
+// system proxy path (which is warmed during startup instead).
+function systemNeedsProxyLookup() {
+  if (process.platform !== 'win32') return false;
+  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+    if (String(process.env[key] || '').trim()) return true;
+  }
+  try {
+    const out = execFileSync(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 700, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const proxyEnable = /ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i.exec(out);
+    const proxyServer = /ProxyServer\s+REG_SZ\s+([^\r\n]+)/i.exec(out);
+    const autoConfig = /AutoConfigURL\s+REG_SZ\s+([^\r\n]+)/i.exec(out);
+    if (autoConfig && autoConfig[1].trim()) return true;
+    if (proxyEnable && parseInt(proxyEnable[1], 16) !== 0 && proxyServer && proxyServer[1].trim()) return true;
+    return false;
+  } catch {
+    // If the registry cannot be read, keep Chromium's default system behavior.
+    return true;
+  }
+}
+const useDirectConnections = process.platform === 'win32' && !systemNeedsProxyLookup();
+if (useDirectConnections) app.commandLine.appendSwitch('no-proxy-server');
 // Mirror Chrome's audible-autoplay policy at the page level in tab-preload:
 // muted video may always autoplay; audible media needs a user gesture on the
 // page or a media-engaged site (tracked from the profile's browsing history).
@@ -5233,9 +5429,11 @@ if (!gotLock) {
     coreExecutable = getCoreExecutable();
     registerIpc();
     // Windows taskbar right-click tasks, matching Chrome's New window /
-    // New Incognito window entries.
-    try {
-      app.setUserTasks([
+    // New Incognito window entries. Registering them talks to the Windows
+    // shell, so do it after the first window has been created.
+    const registerUserTasks = () => {
+      try {
+        app.setUserTasks([
         {
           program: process.execPath,
           arguments: '--new-window',
@@ -5260,14 +5458,29 @@ if (!gotLock) {
           title: 'New tab',
           description: 'Open a new tab in the current window',
         },
-      ]);
-    } catch { /* taskbar tasks unavailable */ }
+        ]);
+      } catch { /* taskbar tasks unavailable */ }
+    };
     ensureSession(PERSIST_PARTITION);
     ensureSession('persist:rattle-find');
-    // Reload enabled extensions (including Chrome Web Store installs) from the
-    // profile so they survive restarts.
-    const restoreExtensionsPromise = restorePersistedExtensions()
-      .catch((error) => console.warn('[extensions] restore failed:', error.message));
+    const launchArgs = process.argv.map((arg) => String(arg).toLowerCase());
+    const restore = !launchArgs.includes('--no-session-restore') && !launchArgs.includes('--new-window');
+    const forceIncognito = launchArgs.includes('--incognito');
+    const initialUrls = process.argv.slice(1).filter((arg) => /^(https?:|chrome:\/\/|www\.)/i.test(arg));
+    warmStartupNetworking(initialUrls, restore);
+    // Reload enabled extensions from the profile after the first window and
+    // its initial navigation have started, so reading dozens/hundreds of MB of
+    // extension files does not delay the first page request.
+    let resolveRestoreExtensions;
+    const restoreExtensionsPromise = new Promise((resolve) => { resolveRestoreExtensions = resolve; });
+    let restoreExtensionsStarted = false;
+    const beginRestoreExtensions = () => {
+      if (restoreExtensionsStarted) return;
+      restoreExtensionsStarted = true;
+      restorePersistedExtensions()
+        .catch((error) => console.warn('[extensions] restore failed:', error.message))
+        .finally(() => resolveRestoreExtensions());
+    };
     nativeTheme.on('updated', () => {
       for (const controller of controllers) {
         applyTitleBarColors(controller);
@@ -5281,14 +5494,15 @@ if (!gotLock) {
     // recent history rows that have no cached favicon yet.
     // Defer background network/disk work until after the first window and its
     // first page have had a chance to load without competing for CPU/network.
-    setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 3000);
-    setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 3500);
+    setTimeout(registerUserTasks, 1200);
+    setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 3400);
+    setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 3900);
     setTimeout(async () => {
       try { await restoreExtensionsPromise; } catch { /* ignore */ }
       try { await syncChromeProfileNow(); } catch { /* ignore */ }
       startChromeWatcher();
       try { await refreshGoogleAccount(); } catch { /* ignore */ }
-    }, 1500);
+    }, 2600);
 
     // Widevine CDM is already cached on disk after the first run. Don't hold
     // the first window hostage while ECS re-validates it in the background;
@@ -5308,15 +5522,12 @@ if (!gotLock) {
     } else {
       await protectedContentPromise;
     }
-    const launchArgs = process.argv.map((arg) => String(arg).toLowerCase());
-    const restore = !launchArgs.includes('--no-session-restore') && !launchArgs.includes('--new-window');
-    const forceIncognito = launchArgs.includes('--incognito');
-    const initialUrls = process.argv.slice(1).filter((arg) => /^(https?:|chrome:\/\/|www\.)/i.test(arg));
     if (initialUrls.length > 0) {
       createBrowserWindowWithUrls(initialUrls, { incognito: forceIncognito, restore: false });
     } else {
       createBrowserWindow({ incognito: forceIncognito, restore });
     }
+    setTimeout(beginRestoreExtensions, 60);
 
     app.on('activate', () => {
       if (controllers.size === 0) createBrowserWindow({ restore });
