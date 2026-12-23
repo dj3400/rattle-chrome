@@ -19,6 +19,11 @@ if (/^https?:$/.test(window.location.protocol)) {
       contextBridge.executeInMainWorld({
         func: () => {
           let unlocked = false;
+          const hasActivation = () => unlocked || Boolean(
+            typeof navigator !== 'undefined'
+            && navigator.userActivation
+            && navigator.userActivation.isActive
+          );
           const unlock = () => {
             unlocked = true;
             for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
@@ -31,22 +36,23 @@ if (/^https?:$/.test(window.location.protocol)) {
           try {
             const nativePlay = HTMLMediaElement.prototype.play;
             HTMLMediaElement.prototype.play = function patchedPlay(...args) {
-              if (!unlocked) {
+              if (!hasActivation()) {
                 try { this.pause(); } catch { /* ignore */ }
                 return Promise.reject(new DOMException('play() blocked until the user interacts with the page', 'NotAllowedError'));
               }
+              if (!unlocked) unlock();
               return nativePlay.apply(this, args);
             };
           } catch { /* prototype frozen */ }
           const stopMedia = (event) => {
             const media = event.target;
-            if (unlocked || !media || typeof media.pause !== 'function') return;
+            if (hasActivation() || !media || typeof media.pause !== 'function') return;
             try { media.pause(); } catch { /* ignore */ }
           };
           document.addEventListener('play', stopMedia, true);
           document.addEventListener('playing', stopMedia, true);
           document.addEventListener('DOMContentLoaded', () => {
-            if (unlocked) return;
+            if (hasActivation()) return;
             for (const media of document.querySelectorAll('video,audio')) {
               try { media.pause(); } catch { /* ignore */ }
             }
@@ -151,10 +157,19 @@ if (/^https?:$/.test(window.location.protocol)) {
 
 // Let main know when the user actually interacts with the page (mouse or
 // keyboard) so it can cancel a pending "focus the omnibox" reclaim after a new
-// tab opens. The message carries no data and is mapped to a controller via the
-// sender's webContents id in main.
+// tab opens. The first gesture also synchronously unlocks media so the click
+// that follows presses play on the first try. The messages carry no data and
+// are mapped to a controller via the sender's webContents id in main.
+let sentMediaUnlock = false;
+function reportPageInput() {
+  if (!sentMediaUnlock) {
+    sentMediaUnlock = true;
+    try { ipcRenderer.sendSync('tab:media-unlock'); } catch { /* ignore */ }
+  }
+  ipcRenderer.send('tab:user-input');
+}
 for (const type of ['pointerdown', 'keydown']) {
-  window.addEventListener(type, () => ipcRenderer.send('tab:user-input'), { capture: true, passive: true });
+  window.addEventListener(type, reportPageInput, { capture: true, passive: true });
 }
 
 if (window.location.protocol === 'rattle:') {

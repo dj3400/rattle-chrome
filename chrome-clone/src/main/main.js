@@ -817,7 +817,8 @@ function handleWillDownload(ses, event, item, webContents) {
     const safeExt = path.extname(originalFilename).replace(/[^a-z0-9.]/gi, '') || '.bin';
     savePath = path.join(quarantineDir, `${Date.now()}-${Math.random().toString(16).slice(2, 10)}${safeExt}`);
   }
-  const promptSave = !danger && store.settings.askWhereToSave === true;
+  const forcePrompt = Boolean(controller && controller.forceSaveDialogUrls && controller.forceSaveDialogUrls.delete(item.getURL()));
+  const promptSave = !danger && (store.settings.askWhereToSave === true || forcePrompt);
   let chosenPath = savePath;
   if (promptSave) {
     try {
@@ -1686,6 +1687,7 @@ class BrowserWindowController {
     this.dangerQueue = [];
     this.activeDangerousDownload = null;
     this.safetyBypass = new Set();
+    this.forceSaveDialogUrls = new Set();
 
     const theme = currentTheme(this);
     const palette = chromePalette(theme, this.incognito);
@@ -2108,10 +2110,12 @@ class BrowserWindowController {
       error: null,
       showingError: false,
       discarded: Boolean(fromSession),
-      // New and restored web tabs stay paused and silent until the user
-      // actually interacts with the page, so opening a new tab or restoring a
-      // session never starts video/audio by itself.
-      mediaLocked: Boolean(fromSession) || /^(https?:|file:)/i.test(target),
+      // Restored, startup and background web tabs stay paused and silent
+      // until the user actually interacts with the page. Foreground tabs that
+      // the user opened deliberately (links, bookmarks, address bar) are not
+      // locked, so YouTube and similar sites behave like Chrome and start
+      // playback on the user's click/navigation.
+      mediaLocked: Boolean(fromSession) || Boolean(background) || (!activate && /^(https?:|file:)/i.test(target)),
       lastActiveAt: Date.now(),
     };
 
@@ -3093,16 +3097,33 @@ class BrowserWindowController {
 
     wc.on('media-started-playing', () => {
       if (tab.mediaLocked) {
-        // A restored tab tried to start media before the user touched it.
-        // Pause it immediately and keep it silent until the first page input.
+        // A restored/startup tab tried to start media before the user touched
+        // it. Keep it muted and pause it once any in-flight user input has had
+        // a chance to unlock the tab; pausing synchronously here raced the
+        // pointerdown IPC and swallowed the first click on YouTube's play
+        // button, forcing the user to press play a second time.
         tab.isAudible = false;
-        try {
-          wc.executeJavaScript(
-            `(() => { for (const media of document.querySelectorAll('video,audio')) { try { media.pause(); } catch {} } return true; })()`,
-            true,
-          ).catch(() => {});
-        } catch { /* page is navigating */ }
-        this.notifyState();
+        const lockedWcId = wc.id;
+        setTimeout(() => {
+          if (!this.tabs.has(tab.id) || !tab.mediaLocked) {
+            if (this.tabs.has(tab.id) && tab.wc && !tab.wc.isDestroyed() && tab.wc.id === lockedWcId) {
+              try {
+                tab.isAudible = typeof tab.wc.isCurrentlyAudible === 'function' ? tab.wc.isCurrentlyAudible() : tab.isAudible;
+              } catch { /* ignore */ }
+              this.notifyState();
+            }
+            return;
+          }
+          if (!tab.wc || tab.wc.isDestroyed() || tab.wc.id !== lockedWcId) return;
+          tab.isAudible = false;
+          try {
+            tab.wc.executeJavaScript(
+              `(() => { for (const media of document.querySelectorAll('video,audio')) { try { media.pause(); } catch {} } return true; })()`,
+              true,
+            ).catch(() => {});
+          } catch { /* page is navigating */ }
+          this.notifyState();
+        }, 180);
         return;
       }
       tab.isAudible = true;
@@ -3191,6 +3212,17 @@ class BrowserWindowController {
     store.addHistory(url, title);
   }
 
+  downloadUrlWithPrompt(tab, url) {
+    const target = String(url || '');
+    if (!tab || !tab.wc || tab.wc.isDestroyed() || !/^https?:\/\//i.test(target)) return;
+    this.forceSaveDialogUrls.add(target);
+    try {
+      tab.wc.downloadURL(target);
+    } catch {
+      this.forceSaveDialogUrls.delete(target);
+    }
+  }
+
   showPageContextMenu(tab, params) {
     const template = [];
     const hasLink = Boolean(params.linkURL);
@@ -3198,15 +3230,30 @@ class BrowserWindowController {
     // allowlist as window.open and will-navigate before opening a tab/window.
     const linkAllowed = hasLink && isAllowedUrlFrom(tab.actualUrl, params.linkURL);
     const hasSelection = Boolean(params.selectionText && params.selectionText.trim());
-    if (params.mediaType === 'image' && params.srcURL && /^https?:\/\//i.test(params.srcURL)) {
-      const imageAllowed = isAllowedUrlFrom(tab.actualUrl, params.srcURL);
+    const srcUrl = String(params.srcURL || '');
+    const srcAllowed = /^https?:\/\//i.test(srcUrl) && isAllowedUrlFrom(tab.actualUrl, srcUrl);
+    const isImage = params.mediaType === 'image' && srcAllowed;
+    const isAudio = params.mediaType === 'audio' && srcAllowed;
+    const isVideo = params.mediaType === 'video' && srcAllowed;
+    if (isImage) {
+      // Chrome's image menu also includes Save image as… and Copy image.
       template.push(
-        { label: 'Open image in new tab', enabled: imageAllowed, click: () => { if (imageAllowed) this.createTab({ url: params.srcURL, activate: false, background: true }); } },
-        { label: 'Copy image address', click: () => clipboard.writeText(params.srcURL) },
+        { label: 'Open image in new tab', enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true }); } },
+        { label: 'Save image as…', enabled: srcAllowed, click: () => this.downloadUrlWithPrompt(tab, srcUrl) },
+        { label: 'Copy image', click: () => { try { if (tab.wc && !tab.wc.isDestroyed()) tab.wc.copyImageAt(params.x, params.y); } catch { /* ignore */ } } },
+        { label: 'Copy image address', click: () => clipboard.writeText(srcUrl) },
         {
           label: 'Search image with Google Lens',
-          click: () => this.createTab({ url: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(params.srcURL)}`, activate: true }),
+          click: () => this.createTab({ url: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(srcUrl)}`, activate: true }),
         },
+        { type: 'separator' },
+      );
+    } else if (isVideo || isAudio) {
+      const kind = isAudio ? 'audio' : 'video';
+      template.push(
+        { label: `Open ${kind} in new tab`, enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true }); } },
+        { label: `Save ${kind} as…`, enabled: srcAllowed, click: () => this.downloadUrlWithPrompt(tab, srcUrl) },
+        { label: `Copy ${kind} address`, click: () => clipboard.writeText(srcUrl) },
         { type: 'separator' },
       );
     }
@@ -3214,6 +3261,12 @@ class BrowserWindowController {
       template.push(
         { label: 'Open link in new tab', enabled: linkAllowed, click: () => { if (linkAllowed) this.createTab({ url: params.linkURL, activate: false, background: true }); } },
         { label: 'Open link in new window', enabled: linkAllowed, click: () => { if (linkAllowed) createBrowserWindow({ incognito: this.incognito, initialUrl: params.linkURL }); } },
+        {
+          label: 'Open link in Incognito window',
+          enabled: linkAllowed,
+          click: () => { if (linkAllowed) createBrowserWindow({ incognito: true, initialUrl: params.linkURL }); },
+        },
+        { label: 'Save link as…', enabled: linkAllowed, click: () => this.downloadUrlWithPrompt(tab, params.linkURL) },
         { label: 'Copy link address', click: () => clipboard.writeText(params.linkURL) },
         { type: 'separator' },
       );
@@ -3226,6 +3279,8 @@ class BrowserWindowController {
         { role: 'cut', enabled: params.editFlags.canCut },
         { role: 'copy', enabled: params.editFlags.canCopy },
         { role: 'paste', enabled: params.editFlags.canPaste },
+        { role: 'pasteAndMatchStyle', enabled: params.editFlags.canPaste },
+        { role: 'delete', enabled: params.editFlags.canDelete !== false },
         { role: 'selectAll', enabled: params.editFlags.canSelectAll },
         { type: 'separator' },
       );
@@ -4701,6 +4756,28 @@ function registerIpc() {
     event.returnValue = Boolean(entry && entry.tab && entry.tab.mediaLocked);
   });
 
+  // Synchronous unlock sent by the preload on the first real pointer/key
+  // gesture. Because it is synchronous, the main process clears mediaLocked
+  // and unmutes the tab before the page's click handler calls play(), so the
+  // first press of a video's play button works immediately.
+  ipcMain.on('tab:media-unlock', (event) => {
+    const entry = tabRegistry.get(event.sender.id);
+    if (entry && entry.tab) {
+      const { tab, controller } = entry;
+      if (tab.mediaLocked) {
+        tab.mediaLocked = false;
+        if (tab.wc && !tab.wc.isDestroyed()) {
+          try {
+            tab.wc.setAudioMuted(Boolean(tab.muted));
+            tab.isAudible = typeof tab.wc.isCurrentlyAudible === 'function' ? tab.wc.isCurrentlyAudible() : tab.isAudible;
+          } catch { /* ignore */ }
+        }
+        controller.notifyState();
+      }
+    }
+    event.returnValue = true;
+  });
+
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {
     // The tab preload reports real pointer/key input so a pending Ctrl+T focus
     // reclaim stops once the user starts interacting with the page.
@@ -4710,7 +4787,10 @@ function registerIpc() {
       if (tab.mediaLocked) {
         tab.mediaLocked = false;
         if (tab.wc && !tab.wc.isDestroyed()) {
-          try { tab.wc.setAudioMuted(Boolean(tab.muted)); } catch { /* ignore */ }
+          try {
+            tab.wc.setAudioMuted(Boolean(tab.muted));
+            tab.isAudible = typeof tab.wc.isCurrentlyAudible === 'function' ? tab.wc.isCurrentlyAudible() : tab.isAudible;
+          } catch { /* ignore */ }
         }
         controller.notifyState();
       }
@@ -4753,11 +4833,6 @@ app.commandLine.appendSwitch('disable-features', [
   'SpareRendererForSitePerProcess',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
-  // Chrome lets sites with a high Media Engagement Index (for example YouTube)
-  // bypass the user-gesture autoplay rule. Restored tabs should stay silent and
-  // paused until the user interacts, so disable that bypass as well.
-  'MediaEngagementBypassAutoplayPolicies',
-  'PreloadMediaEngagementData',
   // Keep occluded/minimized windows painting so Discord/window screen shares
   // do not go black when the user switches away from Rattle Chrome.
   'CalculateNativeWinOcclusion',
