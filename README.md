@@ -590,6 +590,38 @@ relay overhead.
   `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left),
   app reopened. Running after relaunch: 6 processes / ~825 MB working set on the real profile.
 
+### Optimization pass 11 — stop Amazon passkey prompts, one-click official code sign-in
+
+| Issue found | Evidence | Fix in pass 11 |
+|---|---|---|
+| Windows Security "Sign in with a passkey" QR dialog still opened on Amazon sign-in | Pass 10 only rejected `mediation: 'conditional'`. Amazon can call WebAuthn without conditional mediation (or after network/account passkey-first logic), which reached the OS credential dialog and blocked password/code options. | On Amazon/Prime hosts only, `navigator.credentials.get` now rejects every request that carries `publicKey`, `conditional`, or `required` mediation with `NotAllowedError`; `navigator.credentials.create` rejects `publicKey`; non-passkey credential calls pass through. `PublicKeyCredential.isConditionalMediationAvailable` and `isUserVerifyingPlatformAuthenticatorAvailable` report `false`, and `getClientCapabilities()` reports `conditionalGet`, `passkeyPlatformAuthenticator`, `hybridTransport`, and `userVerifyingPlatformAuthenticator` as `false`. Other sites keep native Chrome WebAuthn behavior. |
+| User reached "Your password is incorrect" instead of the code screen | After the helper opened Amazon's regular `usflex` flow, the user still had to click Continue on the prefilled email and then find the native shopping-app button; the passkey dialog covered the page. | Helper flow now continues Amazon's official form automatically once (only when the prefilled email matches the email saved from Prime Video), then automatically clicks Amazon's own server-rendered `Sign in with Amazon shopping app` button once, landing directly on `/ap/cvf/transactionapproval` with `Enter security code / Verify / Resend code`. One-shot flags reset when the helper button is clicked again; if the user goes back, the hint + native button remain available for manual choice. No fake code page or password handling is implemented. |
+
+#### Honest remaining limits after pass 11
+
+- Passkeys are intentionally disabled on Amazon and Prime Video hosts to stop the OS prompt; passkey
+  buttons there will not work inside Rattle. Native Chrome behavior is unchanged on all other sites.
+- Completing the code step still requires a real Amazon account and approval in the Amazon
+  Shopping app; automated probes stop before submitting a real code.
+- Amazon can change its sign-in DOM or endpoints; helper auto-continue/auto-click are one-shot and
+  best-effort, with the native button + hint as fallback.
+- No literal 10×/185×/8× claims are made.
+
+### Optimization pass 11 verification
+
+- Passkey guard probe on `www.amazon.com` and `www.primevideo.com`: `credentials.get`/`create`
+  patched; explicit public-key get, conditional get, and create all reject with
+  `NotAllowedError: Passkeys are disabled for Amazon sign-in`; conditional/platform availability
+  and capability flags report false.
+- Prime Video packaged probe: clicking the `Sign in with code (Amazon Shopping app)` helper now
+  lands directly on `amazon.com/ap/cvf/transactionapproval` showing `Open your Amazon shopping app`,
+  `Enter security code`, `Verify`, `Resend code`, with one-shot storage flags set
+  (`mshopAuto=1`, `continueAuto=1`); no password entry is needed.
+- `npm.cmd test`: **113/113 pass**; smoke test **54/54 checks pass**.
+- Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.09 MB**,
+  `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left),
+  app reopened (6 processes / ~846 MB working set on the real profile).
+
 ### Optimization pass 9 verification
 
 - `npm.cmd test`: **112/112 pass**.

@@ -231,15 +231,32 @@ if (/^https?:$/.test(window.location.protocol)) {
             try {
               const credProto = window.CredentialsContainer && window.CredentialsContainer.prototype;
               const nativeGet = credProto && credProto.get;
+              const nativeCreate = credProto && credProto.create;
+              const rejectPasskey = () => Promise.reject(new DOMException('Passkeys are disabled for Amazon sign-in', 'NotAllowedError'));
               if (credProto && typeof nativeGet === 'function') {
                 Object.defineProperty(credProto, 'get', {
                   configurable: true,
                   writable: true,
                   value: function patchedCredentialsGet(options) {
-                    if (options && options.mediation === 'conditional') {
-                      return Promise.reject(new DOMException('Conditional passkey autofill is disabled', 'NotAllowedError'));
+                    // Amazon's passkey-first sign-in can request WebAuthn without
+                    // conditional mediation and open the Windows Security QR dialog
+                    // before password / shopping-app code can be used. Block every
+                    // passkey request on Amazon/Prime hosts; non-passkey credential
+                    // requests still pass through untouched.
+                    if (options && (options.publicKey || options.mediation === 'conditional' || options.mediation === 'required')) {
+                      return rejectPasskey();
                     }
                     return nativeGet.apply(this, arguments);
+                  },
+                });
+              }
+              if (credProto && typeof nativeCreate === 'function') {
+                Object.defineProperty(credProto, 'create', {
+                  configurable: true,
+                  writable: true,
+                  value: function patchedCredentialsCreate(options) {
+                    if (options && options.publicKey) return rejectPasskey();
+                    return nativeCreate.apply(this, arguments);
                   },
                 });
               }
@@ -254,6 +271,15 @@ if (/^https?:$/.test(window.location.protocol)) {
               }
             } catch { /* keep native conditional mediation check */ }
             try {
+              if (typeof window.PublicKeyCredential !== 'undefined' && typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+                Object.defineProperty(window.PublicKeyCredential, 'isUserVerifyingPlatformAuthenticatorAvailable', {
+                  configurable: true,
+                  writable: true,
+                  value: () => Promise.resolve(false),
+                });
+              }
+            } catch { /* keep native platform authenticator check */ }
+            try {
               if (typeof window.PublicKeyCredential !== 'undefined' && typeof window.PublicKeyCredential.getClientCapabilities === 'function') {
                 const nativeCapabilities = window.PublicKeyCredential.getClientCapabilities;
                 Object.defineProperty(window.PublicKeyCredential, 'getClientCapabilities', {
@@ -262,9 +288,14 @@ if (/^https?:$/.test(window.location.protocol)) {
                   value: async function patchedClientCapabilities() {
                     try {
                       const caps = await nativeCapabilities.call(window.PublicKeyCredential);
-                      return Object.assign({}, caps || {}, { conditionalGet: false });
+                      return Object.assign({}, caps || {}, {
+                        conditionalGet: false,
+                        passkeyPlatformAuthenticator: false,
+                        hybridTransport: false,
+                        userVerifyingPlatformAuthenticator: false,
+                      });
                     } catch {
-                      return { conditionalGet: false };
+                      return { conditionalGet: false, passkeyPlatformAuthenticator: false, hybridTransport: false, userVerifyingPlatformAuthenticator: false };
                     }
                   },
                 });
@@ -344,6 +375,8 @@ function installAmazonCodeSigninHelper () {
     const RETURN_KEY = 'rattle.amazonCode.return';
     const EMAIL_KEY = 'rattle.amazonCode.email';
     const TIME_KEY = 'rattle.amazonCode.time';
+    const CONTINUE_AUTO_KEY = 'rattle.amazonCode.continueAuto';
+    const MSHOP_AUTO_KEY = 'rattle.amazonCode.mshopAuto';
     const MAX_AGE_MS = 15 * 60 * 1000;
     const read = (key) => { try { return window.sessionStorage.getItem(key) || ''; } catch { return ''; } };
     const write = (key, value) => { try { window.sessionStorage.setItem(key, String(value)); } catch { /* ignore */ } };
@@ -352,6 +385,8 @@ function installAmazonCodeSigninHelper () {
         window.sessionStorage.removeItem(RETURN_KEY);
         window.sessionStorage.removeItem(EMAIL_KEY);
         window.sessionStorage.removeItem(TIME_KEY);
+        window.sessionStorage.removeItem(CONTINUE_AUTO_KEY);
+        window.sessionStorage.removeItem(MSHOP_AUTO_KEY);
       } catch { /* ignore */ }
     };
     const safeReturnUrl = (raw) => {
@@ -455,6 +490,8 @@ function installAmazonCodeSigninHelper () {
           if (email) write(EMAIL_KEY, email);
           write(RETURN_KEY, window.location.href);
           write(TIME_KEY, Date.now());
+          read(CONTINUE_AUTO_KEY) && window.sessionStorage.removeItem(CONTINUE_AUTO_KEY);
+          read(MSHOP_AUTO_KEY) && window.sessionStorage.removeItem(MSHOP_AUTO_KEY);
           window.location.href = regularSigninUrl();
         } catch { /* ignore */ }
       });
@@ -497,8 +534,27 @@ function installAmazonCodeSigninHelper () {
             emailInput.dispatchEvent(new Event('change', { bubbles: true }));
           } catch { /* ignore */ }
         }
+        const mshop = document.querySelector('#auth-signin-via-mshop-section');
+        const emailValue = emailInput ? String(emailInput.value || '').trim() : '';
+        // Helper flow: the email came from the Prime Video sign-in page, so
+        // continue through Amazon's official form automatically once, then let
+        // Amazon's own shopping-app/security-code button send the code.
+        if (emailInput && savedEmail && emailValue === savedEmail && !mshop && !read(CONTINUE_AUTO_KEY)) {
+          const continueBtn = document.querySelector('#continue input[type="submit"], #continue button, input[type="submit"], button[type="submit"]');
+          if (continueBtn) {
+            write(CONTINUE_AUTO_KEY, '1');
+            setTimeout(() => { try { continueBtn.click(); } catch { /* ignore */ } }, 180);
+          }
+        }
         addMshopHint();
-        if (attempts < 20 && !document.querySelector('#auth-signin-via-mshop-section') && !emailInput) {
+        if (mshop && !read(MSHOP_AUTO_KEY)) {
+          const control = mshop.querySelector('input[type="submit"], button, a');
+          if (control) {
+            write(MSHOP_AUTO_KEY, '1');
+            setTimeout(() => { try { control.click(); } catch { /* ignore */ } }, 180);
+          }
+        }
+        if (attempts < 20 && !mshop && !emailInput) {
           setTimeout(scan, 250);
         }
       } else if (isSigninPage && !returnUrl) {

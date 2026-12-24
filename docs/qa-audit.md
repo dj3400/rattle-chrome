@@ -815,3 +815,19 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - Prime Video helper probe on the packaged build: `#rattle-code-signin` exists on Prime SSO email and password pages with button `Sign in with code (Amazon Shopping app)`; clicking navigates to `amazon.com/ap/signin?...openid.assoc_handle=usflex...`; email input `#ap_email_login` prefilled `jeff@amazon.com`; storage saved (`rattle.amazonCode.return`, `.email`, `.time`); Continue returns to `amazon.com/ax/claim...usflex` with native `Sign in with Amazon shopping app` + hint. Real code approval needs a real account/Shopping app and is not automated.
 - Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.08 MB**, `Rattle Chrome.exe` **239.47 MB**; production VMP signature verified (1301 days); app reopened; 6 processes / ~825 MB working set after relaunch.
 - Remaining limits: helper relies on Amazon endpoints/DOM (best-effort); no fabricated code UI; AdGuard filtering-log stream not bridged; `modifyHeaders` response application is limited to document/sub-frame responses; no literal 10×/185×/8× claims.
+
+## Optimization pass 11 — Amazon passkey prompt suppression and one-click code flow
+
+**Scope:** user reported the Windows Security "Sign in with a passkey" QR dialog still appeared on Amazon sign-in and hit a "Your password is incorrect" screen instead of Amazon video code sign-in; requested stopping the passkey prompt and mirroring the official Amazon flow.
+
+| Area | Evidence | Fix |
+|---|---|---|
+| OS passkey QR dialog | Pass-10 patch only rejected `mediation === 'conditional'`. Amazon can call WebAuthn public-key requests without conditional mediation, reaching the Windows Security passkey/passkey-phone UI. | In `tab-preload.js` Amazon/Prime branch: reject all `CredentialsContainer.prototype.get` calls with `publicKey` (or conditional/required mediation) and all `create` calls with `publicKey` via `NotAllowedError`; leave non-passkey credential calls native. Force `isConditionalMediationAvailable` / `isUserVerifyingPlatformAuthenticatorAvailable` → false; override `getClientCapabilities()` flags `conditionalGet`, `passkeyPlatformAuthenticator`, `hybridTransport`, `userVerifyingPlatformAuthenticator` to false. Scoped only to `amazon.*` and `primevideo.com`. |
+| Password error / extra clicks | Helper opened regular Amazon email page; user still had to click Continue and locate the native shopping-app section, while passkey dialog covered the page. | Helper flow auto-submits Amazon's prefilled email form once when the visible email matches the saved Prime email (`continueAuto`), and auto-clicks Amazon's native `#auth-signin-via-mshop-section` control once (`mshopAuto`), landing on `/ap/cvf/transactionapproval`. Flags reset when helper clicked; hint + native button remain as fallback. No password entry, no fake code page. |
+
+### Verification
+
+- `probe-webauthn-guard.mjs` on `www.amazon.com` and `www.primevideo.com`: get/create patched; explicit publicKey get → `NotAllowedError: Passkeys are disabled for Amazon sign-in`; conditional get → same; `condAvail`/`platformAvail` false; caps `conditionalGet/passkeyPlatformAuthenticator/hybridTransport/userVerifyingPlatformAuthenticator` false.
+- Dev + packaged `probe-prime-code.mjs ... helper`: helper visible on Prime SSO email/password; click → `https://www.amazon.com/ap/cvf/transactionapproval?...usflex...` with `Open your Amazon shopping app / Enter the security code... / Enter security code / Verify / Resend code`; storage has return/email/time + `mshopAuto=1` + `continueAuto=1`.
+- `npm.cmd test` 113/113; smoke 54/54.
+- Packaged: 310.8 MB / 21 files, app.asar 1.09 MB, exe 239.47 MB; VMP signed (1301 days); reopened. Real code submission still requires actual Amazon account/Shopping-app approval.

@@ -1115,3 +1115,44 @@ window.
 - Prime Video helper verified on packaged build (visible panel, click → official `usflex` flow,
   prefilled email, native shopping-app button + hint).
 - Packaged: 310.8 MB / 21 files, app.asar 1.08 MB, exe 239.47 MB, VMP signed (1301 days), app reopened.
+
+## Optimization pass 11 — Amazon WebAuthn suppression and one-click code routing
+
+### WebAuthn suppression (`src/preload/tab-preload.js`)
+
+- `amazon.*` and `primevideo.com` main-world shim now wraps both
+  `CredentialsContainer.prototype.get` and `.create`. On Amazon hosts:
+  - `get({ publicKey })`, `get({ mediation: 'conditional' })`, and `get({ mediation: 'required' })`
+    reject with `DOMException(..., 'NotAllowedError')` before Chromium can launch the native
+    Windows Security passkey/QR dialog.
+  - `create({ publicKey })` is rejected the same way.
+  - Non-public-key credential requests fall through to the native implementation.
+- `PublicKeyCredential.isConditionalMediationAvailable` and
+  `isUserVerifyingPlatformAuthenticatorAvailable` resolve false; `getClientCapabilities()` keeps
+  native values but forces `conditionalGet`, `passkeyPlatformAuthenticator`, `hybridTransport`,
+  and `userVerifyingPlatformAuthenticator` to false. Other hosts are untouched.
+- Verified in `probe-webauthn-guard.mjs` on amazon.com and primevideo.com (explicit get,
+  conditional get, create all reject; capability probes false).
+
+### Helper auto-routing (`installAmazonCodeSigninHelper`)
+
+- New per-attempt `sessionStorage` flags: `rattle.amazonCode.continueAuto` and
+  `rattle.amazonCode.mshopAuto`, cleared on sign-in completion and when helper button is clicked.
+- On saved-return sign-in page (`returnUrl && isSigninPage`):
+  - Prefills `#ap_email_login` / `#ap_email` from saved email as before.
+  - If email input value equals saved email, no native mshop section yet, and `continueAuto` unset,
+    sets flag and clicks `#continue` submit once after 180 ms.
+  - If native `#auth-signin-via-mshop-section` exists and `mshopAuto` unset, sets flag and clicks
+    its submit/button/link once after 180 ms; the Rattle hint stays above it for manual fallback.
+- Result: Prime SSO email page → helper click → regular Amazon `usflex` email page (auto Continue)
+  → password page with native shopping-app section (auto click) → official
+  `/ap/cvf/transactionapproval` code screen. After code verification, signed-in detection returns
+  the tab to the saved Prime Video SSO URL. No password is entered or scraped.
+
+### Verified outcomes
+
+- Packaged helper probe lands directly on the transactionapproval code screen with storage flags
+  `mshopAuto=1` / `continueAuto=1`; dev probe identical.
+- Passkey guard probe confirms no Amazon/Prime WebAuthn request can reach native UI.
+- `npm.cmd test` 113/113; smoke 54/54; packaged 310.8 MB / 21 files, app.asar 1.09 MB, exe 239.47 MB,
+  VMP signed 1301 days, app reopened.
