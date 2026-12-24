@@ -102,6 +102,7 @@ class DnrEngine {
     this.workerStateByRuntime = new Map();
     this.workerWaiters = new Map();
     this.ipcBound = false;
+    this.webContentsHookBound = false;
     this.rulesetState = null;
     this.rulesetStateDirty = false;
     this.rulesetStateTimer = null;
@@ -197,6 +198,19 @@ class DnrEngine {
     this.installedSessions.add(session);
     this.session = session;
     this.bindIpc();
+    if (!this.webContentsHookBound && app && typeof app.on === 'function') {
+      this.webContentsHookBound = true;
+      try {
+        app.on('web-contents-created', (_event, wc) => {
+          try {
+            if (wc && typeof wc.once === 'function') {
+              const wcId = wc.id;
+              wc.once('destroyed', () => this.forgetWebContents(wcId));
+            }
+          } catch { /* ignore */ }
+        });
+      } catch { /* ignore */ }
+    }
     // Expose the DNR bridge to extension service workers without creating extra
     // hidden renderer windows. The preload only runs code in the SW's isolated
     // preload scope and exposes a small contextBridge API to the SW itself.
@@ -278,6 +292,7 @@ class DnrEngine {
     if (!worker) return null;
     const existing = this.workersByVersion.get(versionId);
     if (existing && existing.worker === worker) return existing;
+    if (existing) this.detachWorker(existing.versionId, { resolveWaiters: false });
     const scope = String(worker.scope || '');
     const match = /^chrome-extension:\/\/([^/]+)\//.exec(scope);
     if (!match) return null;
@@ -286,6 +301,10 @@ class DnrEngine {
     if (!ext) {
       debugLog('worker running for unregistered extension', runtimeId);
       return null;
+    }
+    const previousRuntimeState = this.workerStateByRuntime.get(runtimeId);
+    if (previousRuntimeState && previousRuntimeState !== existing) {
+      this.detachWorker(previousRuntimeState.versionId, { resolveWaiters: false });
     }
     debugLog('attached worker', runtimeId, versionId);
     ext.workerBroken = false;
@@ -297,18 +316,19 @@ class DnrEngine {
       pending: new Map(),
       nextId: 1,
       registered: false,
+      ipcListeners: [],
     };
     this.workersByVersion.set(versionId, state);
     this.workerStateByRuntime.set(runtimeId, state);
     ext.workerState = state;
     try {
-      worker.ipc.on('rattle-dnr-registered', () => {
+      const onRegistered = () => {
         state.registered = true;
         const current = this.extensions.get(runtimeId);
         if (current) this.scheduleRefresh(current, 30);
         this.resolveWorkerWaiters(runtimeId, state);
-      });
-      worker.ipc.on('rattle-dnr-changed', (_event, kind, detail) => {
+      };
+      const onChanged = (_event, kind, detail) => {
         const current = this.extensions.get(runtimeId);
         if (!current) return;
         if (kind === 'enabled-changed') {
@@ -318,15 +338,23 @@ class DnrEngine {
           }
         }
         this.scheduleRefresh(current, 60);
-      });
-      worker.ipc.on('rattle-dnr-response', (_event, message) => {
+      };
+      const onResponse = (_event, message) => {
         if (!message) return;
         const id = message.id;
         const pending = state.pending.get(id);
         if (!pending) return;
         state.pending.delete(id);
         pending(message.result);
-      });
+      };
+      worker.ipc.on('rattle-dnr-registered', onRegistered);
+      worker.ipc.on('rattle-dnr-changed', onChanged);
+      worker.ipc.on('rattle-dnr-response', onResponse);
+      state.ipcListeners.push(
+        ['rattle-dnr-registered', onRegistered],
+        ['rattle-dnr-changed', onChanged],
+        ['rattle-dnr-response', onResponse],
+      );
     } catch (error) {
       console.warn('[adblock] could not listen to extension worker:', error && error.message ? error.message : error);
     }
@@ -335,10 +363,16 @@ class DnrEngine {
     return state;
   }
 
-  detachWorker(versionId) {
+  detachWorker(versionId, options = {}) {
     const state = this.workersByVersion.get(versionId);
     if (!state) return;
     this.workersByVersion.delete(versionId);
+    if (Array.isArray(state.ipcListeners)) {
+      for (const [eventName, listener] of state.ipcListeners) {
+        try { state.worker.ipc.removeListener(eventName, listener); } catch { /* ignore */ }
+      }
+      state.ipcListeners.length = 0;
+    }
     for (const [, resolve] of state.pending) {
       try { resolve(null); } catch { /* ignore */ }
     }
@@ -348,6 +382,7 @@ class DnrEngine {
     }
     const ext = this.extensions.get(state.runtimeId);
     if (ext && ext.workerState === state) ext.workerState = null;
+    if (options.resolveWaiters !== false) this.resolveWorkerWaiters(state.runtimeId, null);
   }
 
   resolveWorkerWaiters(runtimeId, state) {
@@ -542,16 +577,15 @@ class DnrEngine {
       ext.refreshTimer = null;
     }
     try { if (ext.bridge && !ext.bridge.isDestroyed()) ext.bridge.destroy(); } catch { /* ignore */ }
+    if (ext.bridge) ext.bridge = null;
+    ext.bridgeReady = null;
     if (ext.bridgeWebContentsId) this.bridgeByWebContents.delete(ext.bridgeWebContentsId);
-    const workerState = this.workerStateByRuntime.get(runtimeId);
-    if (workerState) {
-      this.workersByVersion.delete(workerState.versionId);
-      this.workerStateByRuntime.delete(runtimeId);
-      for (const [, resolve] of workerState.pending) {
-        try { resolve(null); } catch { /* ignore */ }
-      }
-      workerState.pending.clear();
+    ext.bridgeWebContentsId = 0;
+    for (const [vid, st] of [...this.workersByVersion]) {
+      if (st.runtimeId === runtimeId) this.detachWorker(vid, { resolveWaiters: false });
     }
+    const workerState = this.workerStateByRuntime.get(runtimeId);
+    if (workerState) this.detachWorker(workerState.versionId, { resolveWaiters: false });
     const waiters = this.workerWaiters.get(runtimeId);
     if (waiters) {
       this.workerWaiters.delete(runtimeId);
@@ -562,6 +596,35 @@ class DnrEngine {
     this.extensions.delete(runtimeId);
     for (const [key, entry] of [...this.allowAll]) {
       if (key.startsWith(`${runtimeId}:`) || (entry && entry.extensionId === ext.id)) this.allowAll.delete(key);
+    }
+    const rulesetState = this.rulesetState;
+    if (rulesetState && (rulesetState[runtimeId] || (ext.id && rulesetState[ext.id]))) {
+      delete rulesetState[runtimeId];
+      if (ext.id) delete rulesetState[ext.id];
+      this.persistRulesetState();
+    }
+  }
+
+  clearAllowAllForWebContents(wcId) {
+    if (!wcId || this.allowAll.size === 0) return;
+    const suffix = `:${wcId}`;
+    for (const key of [...this.allowAll.keys()]) {
+      if (key.endsWith(suffix)) this.allowAll.delete(key);
+    }
+  }
+
+  forgetWebContents(wcId) {
+    this.clearAllowAllForWebContents(wcId);
+    for (const ext of this.extensions.values()) {
+      const bridgeId = ext.bridgeWebContentsId;
+      if (bridgeId && bridgeId === wcId) {
+        ext.bridge = null;
+        ext.bridgeReady = null;
+        ext.bridgeWebContentsId = 0;
+      }
+    }
+    for (const [key, entry] of [...this.bridgeByWebContents]) {
+      if (key === wcId || !entry) this.bridgeByWebContents.delete(key);
     }
   }
 
@@ -594,8 +657,33 @@ class DnrEngine {
     if (ext.bridge && !ext.bridge.isDestroyed()) return ext.bridge;
     if (!ext.page) return null;
     if (ext.bridgeReady) return ext.bridgeReady;
-    ext.bridgeReady = new Promise((resolve) => {
-      let win;
+    let readyPromise = null;
+    let settled = false;
+    let timeout = null;
+    let win = null;
+    let wc = null;
+    let wcId = 0;
+    readyPromise = new Promise((resolve) => {
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timeout) {
+          clearTimeout(timeout);
+          timeout = null;
+        }
+        if (!value) {
+          if (ext.bridge === win) ext.bridge = null;
+          if (ext.bridgeReady === readyPromise) ext.bridgeReady = null;
+          if (wcId) {
+            this.bridgeByWebContents.delete(wcId);
+            if (ext.bridgeWebContentsId === wcId) ext.bridgeWebContentsId = 0;
+          }
+          if (win) {
+            try { if (!win.isDestroyed()) win.destroy(); } catch { /* ignore */ }
+          }
+        }
+        resolve(value);
+      };
       try {
         win = new BrowserWindow({
           show: false,
@@ -612,19 +700,14 @@ class DnrEngine {
         });
       } catch (error) {
         console.warn('[adblock] bridge window unavailable:', error && error.message ? error.message : error);
-        resolve(null);
+        finish(null);
         return;
       }
       ext.bridge = win;
-      const wc = win.webContents;
-      ext.bridgeWebContentsId = wc.id;
-      this.bridgeByWebContents.set(wc.id, { runtimeId: ext.runtimeId });
-      let settled = false;
-      const finish = (value) => {
-        if (settled) return;
-        settled = true;
-        resolve(value);
-      };
+      wc = win.webContents;
+      wcId = wc.id;
+      ext.bridgeWebContentsId = wcId;
+      this.bridgeByWebContents.set(wcId, { runtimeId: ext.runtimeId });
       wc.on('did-finish-load', async () => {
         try {
           await wc.executeJavaScript(`(() => {
@@ -648,16 +731,19 @@ class DnrEngine {
       wc.on('did-fail-load', () => finish(null));
       wc.on('destroyed', () => {
         if (ext.bridge === win) ext.bridge = null;
-        ext.bridgeReady = null;
-        if (ext.bridgeWebContentsId) this.bridgeByWebContents.delete(ext.bridgeWebContentsId);
-        ext.bridgeWebContentsId = 0;
+        if (ext.bridgeReady === readyPromise) ext.bridgeReady = null;
+        if (wcId) {
+          this.bridgeByWebContents.delete(wcId);
+          if (ext.bridgeWebContentsId === wcId) ext.bridgeWebContentsId = 0;
+        }
         finish(null);
       });
       win.loadURL(pageUrlFor(ext.runtimeId, ext.page)).catch(() => finish(null));
-      const timeout = setTimeout(() => finish(ext.bridge && !ext.bridge.isDestroyed() ? ext.bridge : null), 4000);
+      timeout = setTimeout(() => finish(null), 4000);
       if (timeout.unref) timeout.unref();
     });
-    return ext.bridgeReady;
+    ext.bridgeReady = settled && !ext.bridge ? null : readyPromise;
+    return readyPromise;
   }
 
   async queryExtensionState(ext) {
@@ -899,11 +985,9 @@ class DnrEngine {
     const allowAllKey = wcId || 0;
     // A fresh top-level navigation ends any previous page's allowAllRequests.
     if (ctx.resourceType === 'mainFrame' && this.allowAll.size > 0) {
-      const suffix = `:${allowAllKey}`;
-      for (const key of [...this.allowAll.keys()]) {
-        if (key.endsWith(suffix)) this.allowAll.delete(key);
-      }
+      this.clearAllowAllForWebContents(allowAllKey);
     }
+    const hasAllowAll = this.allowAll.size > 0;
     let best = null;
     for (const ext of this.extensions.values()) {
       if (!ext.activeRuleSets || ext.activeRuleSets.length === 0) continue;
@@ -911,9 +995,11 @@ class DnrEngine {
         const rule = set.match(ctx);
         if (rule) best = DnrEngine.betterRule(best, rule);
       }
-      const activeAllow = this.allowAll.get(`${ext.runtimeId}:${allowAllKey}`);
-      if (activeAllow && !isFrameRequest) {
-        best = DnrEngine.betterRule(best, activeAllow.rule);
+      if (hasAllowAll) {
+        const activeAllow = this.allowAll.get(`${ext.runtimeId}:${allowAllKey}`);
+        if (activeAllow && !isFrameRequest) {
+          best = DnrEngine.betterRule(best, activeAllow.rule);
+        }
       }
     }
     if (!best) return null;

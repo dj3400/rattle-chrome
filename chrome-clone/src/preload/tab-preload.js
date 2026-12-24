@@ -156,20 +156,33 @@ if (/^https?:$/.test(window.location.protocol)) {
     || (uaVersionMatch && uaVersionMatch[1])
     || '156.0.8078.109';
   const chromeMajorVersion = String(chromeFullVersion).split('.')[0] || '156';
-  const chromePlatformVersion = '15.0.0';
+  let chromePlatformVersion = '15.0.0';
+  try {
+    const passed = (process.argv || []).find((arg) => /^--rattle-platform-version=/.test(String(arg)));
+    if (passed) {
+      chromePlatformVersion = String(passed).split('=')[1] || chromePlatformVersion;
+    } else if (process.platform === 'win32' && typeof process.getSystemVersion === 'function') {
+      const build = Number(String(process.getSystemVersion() || '').split('.')[2] || 0);
+      if (build >= 26100) chromePlatformVersion = '19.0.0';
+      else if (build >= 22000) chromePlatformVersion = '15.0.0';
+      else if (build > 0) chromePlatformVersion = '10.0.0';
+    }
+  } catch { /* keep default */ }
   try {
     contextBridge.executeInMainWorld({
       func: (uaFullVersion, uaMajorVersion, platformVersion) => {
         try {
+          // Keep in sync with CHROME_COMPAT_BRANDS in main.js and the GREASE
+          // brand the bundled Chromium runtime emits natively ("Not:A-Brand";v="8").
           const brands = [
             { brand: 'Google Chrome', version: uaMajorVersion },
+            { brand: 'Not:A-Brand', version: '8' },
             { brand: 'Chromium', version: uaMajorVersion },
-            { brand: 'Not_A Brand', version: '24' },
           ];
           const fullVersionList = [
             { brand: 'Google Chrome', version: uaFullVersion },
+            { brand: 'Not:A-Brand', version: '8.0.0.0' },
             { brand: 'Chromium', version: uaFullVersion },
-            { brand: 'Not_A Brand', version: '24.0.0.0' },
           ];
           const platform = 'Windows';
           const data = {
@@ -196,6 +209,12 @@ if (/^https?:$/.test(window.location.protocol)) {
             configurable: true,
             enumerable: true,
             get() { return data; },
+          });
+          const languages = Object.freeze(['en-US', 'en']);
+          Object.defineProperty(Navigator.prototype, 'languages', {
+            configurable: true,
+            enumerable: true,
+            get() { return languages; },
           });
           const chrome = window.chrome || {};
           if (!chrome.app) {
@@ -243,8 +262,14 @@ if (/^https?:$/.test(window.location.protocol)) {
 // keyboard) so it can cancel a pending "focus the omnibox" reclaim after a new
 // tab opens. The message carries no data and is mapped to a controller via the
 // sender's webContents id in main.
+let userInputReported = false;
+const reportUserInput = () => {
+  if (userInputReported) return;
+  userInputReported = true;
+  try { ipcRenderer.send('tab:user-input'); } catch { /* ignore */ }
+};
 for (const type of ['pointerdown', 'keydown']) {
-  window.addEventListener(type, () => ipcRenderer.send('tab:user-input'), { capture: true, passive: true });
+  window.addEventListener(type, reportUserInput, { capture: true, passive: true });
 }
 
 if (window.location.protocol === 'rattle:') {

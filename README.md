@@ -39,10 +39,21 @@ Read this before anything else in this repository.
   the parity oracle.
 - **What this update adds** (each is implemented and covered by tests, with the caveats
   right below):
+  - **Optimization, leak-hardening and storage pass (this build)** — bounded runtime/DNR
+    memory, disposable profile-cache cleanup, release-package pruning, hot-path allocation
+    cuts, and lifecycle cleanup for tabs, permissions, downloads, DNR workers/bridges and
+    preload IPC. Measured before/after numbers and the honest limits of the "10x" goal are in
+    [Optimization pass 5 — measured results and "10x" honesty](#optimization-pass-5--measured-results-and-10x-honesty)
+    below.
   - **Chrome-compatible identity and Google sign-in** — network `User-Agent`,
     `sec-ch-ua*` Client Hints, `navigator.userAgentData` and `window.chrome` now present
     Chrome 159's identity instead of Electron's (injected in the tab preload before page
-    scripts run). Google sign-in no longer stops at "This browser or app may not be secure":
+    scripts run). The identity is now consistent on every resource type and high-entropy
+    Client Hints (full version list, OS platform version, device memory) are emitted after
+    `Accept-CH` exactly as Chrome does; the User-Agent is reduced (`156.0.0.0`), the GREASE
+    brand/order matches the bundled Chromium, and `navigator.languages` is `['en-US', 'en']`.
+    These were the remaining fingerprint contradictions that could make sites such as Amazon
+    treat Rattle Chrome as an embedded browser. Google sign-in no longer stops at "This browser or app may not be secure":
     Settings → Sign in opens the real Google account page, the signed-in account is detected
     through Google's ListAccounts endpoint and shown in the profile avatar and Settings, and
     Sign out clears Google cookies.
@@ -127,8 +138,9 @@ Read this before anything else in this repository.
     Chrome identity header hook mutates headers in place with precomputed values instead of
     cloning every request's headers and building a `Map`; history and bookmark lookups use
     incrementally maintained indexes and a cached sorted history for omnibox search;
-    media-engagement checks use a versioned cache instead of re-parsing every history URL in the
-    renderer's blocking preload IPC; the Chrome identity script runs once from the preload instead
+    media-engagement base-domain counts are maintained incrementally by the Store so the
+    renderer's blocking preload IPC is an O(1) lookup instead of re-parsing every history URL;
+    the Chrome identity script runs once from the preload instead
     of being re-injected on every tab's `dom-ready`; internal-page broadcasts are coalesced and
     signature-filtered per page so a download progress tick no longer re-renders History, New Tab
     or Settings; extension toolbar metadata/icons are cached until an extension changes;
@@ -146,9 +158,7 @@ Read this before anything else in this repository.
     navigated in parallel with shell HTML/CSS/JS loading, with focus/toast commands queued and
     flushed once the shell is ready, and the first `shell:state` is sent immediately instead of
     waiting for the coalescing timer; DNS/TCP/TLS preconnect runs for restored/CLI targets,
-    typed URLs and searches, new windows/tabs and navigations; the Chrome identity Client Hints
-    hook is limited to document/script/XHR/stylesheet/WebSocket requests so image, font, media,
-    ping and CSP-report subresources no longer make a main-process round-trip; extension
+    typed URLs and searches, new windows/tabs and navigations; extension
     restoration starts just after the first navigation begins instead of competing with it,
     and shim files are content-fingerprinted so unchanged extensions skip rewriting them on
     every launch; the shell renderer enables V8 code caching; duplicate shell state snapshots
@@ -231,6 +241,100 @@ Read this before anything else in this repository.
   imitate Chrome's layout; they are not Chrome's own pages.
 - Rattle Chrome is not affiliated with or endorsed by Google. Chrome is a trademark of
   Google LLC.
+
+### Optimization pass 5 — measured results and "10x" honesty
+
+Measured on this machine (Windows 11 build 26300, Castlabs Electron 45.5.0+wvcus /
+Chromium 156.0.8078.109, same profile/fixture and 9-extension set where applicable). Before
+values are the pass-4 build; after values are this build.
+
+| Area | Before | After | Change |
+|---|---|---|---|
+| Release download/install folder | 550.1 MB, 75 files | **310.8 MB, 20 files** | **-43.5%** (1.77x smaller) |
+| `resources/app.asar` (app code/assets) | 192.1 MB | **1.04 MB** | **-99.5%** (185x smaller) |
+| Bundled locale packs | 48.8 MB (55 files) | **0.6 MB (1 file: `en-US.pak`)** | **-98.8%** (81x smaller) |
+| Real user profile on disk | 1,539.6 MB | **704.8 MB** after startup cleanup | **-54.2%** (freed 834.8 MB) |
+| Real profile `Partitions/rattle-chrome` | 1,197.7 MB | **367.4 MB** | **-69.3%** |
+| Disposable Chromium caches (real profile) | Cache 564.6 MB + Code Cache 301.5 MB | **Cache 29.8 MB + Code Cache 0 MB + GPUCache 9.1 MB** | old cache/code-cache cleared; caps enforced |
+| DNR engine retained heap (AdGuard + Ghost, 4 rulesets) | 86.2 MB | **51.4 MB** | **-40.4%** (saved 34.7 MB) |
+| Fresh-fixture shell ready (median probe) | 475 ms | **297 ms** | **-37.5%** |
+| Fresh-fixture idle memory (6 procs, ~90 s) | 573.5 MB private / 851 MB WS | **542.4 MB private / 812 MB WS** | **-5.4% private / -4.6% WS** |
+| Real-profile idle after relaunch (6 procs) | — | **567.5 MB private / 842.2 MB WS** | measured after extension workers idle-exit |
+
+What changed in this pass:
+
+- **DNR memory:** compact Aho–Corasick automaton with pre-merged output lists and a root
+  transition table; trimmed compiled-rule shape (no unused regex strings/substitutions);
+  allocation-free matching/rule-choice helpers; and a flat open-addressed host/initiator
+  domain index (`Uint32Array`/`Int32Array`) replacing V8 `Map`s, with bounded suffix
+  caches and a read-only Map-like facade for compatibility. Rule checks remain sub-millisecond
+  in normal browsing (20k-query × 4-ruleset microbenchmark ~3.4 s, ~0.17 ms/query across all
+  four sets).
+- **Storage:** Chromium disk cache cap 512 → **128 MB** and media cache 128 → **32 MB**;
+  before sessions open, startup clears only disposable `Cache` (>128 MB), `Code Cache`
+  (>192 MB) and `GPUCache` (>32 MB) directories under `Partitions/rattle-chrome` (never
+  cookies, local storage, IndexedDB, service-worker data, extensions, history or profile
+  JSON); `RATTLE_DISABLE_CACHE_CLEANUP=1` opts out.
+- **Release package:** excluded the accidental 191 MB `.tmp-ext-test` directory from asar
+  packaging, added `scripts/prune-dist.cjs` after packaging to keep only `en-US.pak`
+  (English UI), and removed the working `.tmp-ext-test` directory.
+- **Leak/stability fixes:** DNR `allowAll` entries and per-`webContents` state are removed on
+  `destroyed`; extension service-worker IPC listeners are detached on reload/removal and
+  worker waiters resolve on detach; failed/timed-out DNR bridges destroy their hidden window
+  and clear references; ruleset state is pruned and persisted on unregister; per-tab
+  permission prompts are cancelled when a tab closes silently; the "save as" download URL
+  marker expires after 15 s; stale find-view `did-finish-load` callbacks are ignored; page
+  `user-input` IPC is sent once per document; extension `DOMContentLoaded`+`load` completion
+  is deduplicated; media engagement uses incremental Store counts; internal-page broadcasts
+  reuse versioned history/bookmark/favicon/download slices and a downloads version instead of
+  re-cloning/re-serializing on every tick.
+- **Identity consistency:** `User-Agent` uses Chrome's reduced `major.0.0.0` form; the
+  `sec-ch-ua` brand list/GREASE order matches the bundled Chromium runtime and is applied to
+  every request type; `Accept-CH` high-entropy hints (full version list, platform version,
+  device memory) are remembered per origin and emitted on subsequent requests;
+  `navigator.languages` mirrors `Accept-Language`; Windows platform version is derived from
+  the OS build (19.0.0 on 24H2/25H2, 15.0.0 on earlier Windows 11, 10.0.0 on Windows 10) and
+  shared with the preload via an additional renderer argument.
+
+### Honest limits of the "10x" optimization goal
+
+- **10x lower total RAM is not reached.** Rattle Chrome runs on the same Chromium/Electron
+  engine; the fixed browser-process/GPU/network/renderer floor dominates. This pass reduces
+  measured DNR heap by 40% and fresh-fixture idle private memory by ~5% (bundled runtime
+  floor, V8, GPU and Chromium services account for the rest). Removing or replacing Chromium
+  would be required for a literal 10x RAM reduction and is out of scope.
+- **10x smaller total download is not reached** because the signed Electron runtime
+  executable alone is 239.5 MB plus ~69 MB of required Chromium/GPU/media/data files. The
+  *app payload* (`app.asar`) is 185x smaller and locale data is 81x smaller; total
+  download/install size is 1.77x smaller (550.1 → 310.8 MB).
+- **10x lower storage is not reached.** Real profile storage is 2.18x smaller after removing
+  disposable caches; the remainder is user data the browser must not delete (extensions
+  277.7 MB, service-worker/cache storage 233.4 MB, IndexedDB/site data, DNR rule state,
+  profile JSON). Further reduction would require deleting user/site data.
+- **10x faster wall-clock page loads is not claimed.** Shell-ready improved 475 → 297 ms on
+  the probe, but page rendering/network remain bounded by Chromium, disk cache and the live
+  network. The pass prioritizes eliminating leaks, avoiding repeated synchronous work and
+  keeping the runtime footprint bounded without destabilizing sign-in/DRM behavior.
+- **Not a formal leak-proof certification.** The fixes above close the audited lifecycle
+  leaks, and 54 smoke checks plus 111 unit tests pass, but long-duration soak testing across
+  every site/extension combination was not automated.
+
+### Site compatibility notes (Amazon sign-in)
+
+- Amazon's sign-in page is server-rendered and account/risk-gated. Fresh-profile probes
+  against installed Chrome 159 show Rattle now sends the same shape of identity on documents
+  and subresources: reduced Chrome UA, consistent `sec-ch-ua` brand list/order on all request
+  types, high-entropy hints after `Accept-CH` (`full-version-list`, `platform-version`,
+  `device-memory`), matching `navigator.userAgentData`, `navigator.languages` and
+  `window.chrome`. This removes the embedded-browser fingerprint mismatches that let Amazon
+  serve Rattle a different sign-in flow.
+- **"Sign in with code" is controlled by Amazon's server.** If Amazon's page offers the
+  one-time-code/passwordless option for an account, it is part of Amazon's own HTML/scripts
+  (the scripts contain the `#unified-otp-form` flow); Rattle cannot safely synthesize that
+  option when Amazon does not serve it. Probes with a test account that does not qualify for
+  code sign-in show the same password page DOM in Chrome and Rattle. Sign-in through the page
+  remains functional with the corrected identity; users whose account is passwordless should
+  receive Amazon's normal code flow after entering their email.
 
 ## Screenshots
 
@@ -476,6 +580,9 @@ find, persistence) are described in [`docs/architecture.md`](docs/architecture.m
 - The Rattle core still uses `rustc` as a stand-in and Chromium is provided through Electron, as documented.
 
 The same list is shown in the app on `chrome://version/` under **Honest remaining limits**.
+Per-pass measurements and the explicit limits of the **"10x" optimization goal** are documented
+in [Optimization pass 5 — measured results and "10x" honesty](#optimization-pass-5--measured-results-and-10x-honesty)
+and [Site compatibility notes (Amazon sign-in)](#site-compatibility-notes-amazon-sign-in) above.
 
 **Rattle**
 

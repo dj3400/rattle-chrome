@@ -9,7 +9,7 @@
     "start": "electron .",
     "test": "node --test test/unit.test.js test/rattle-parity.test.js test/crx.test.js test/password-vault.test.js test/translate.test.js test/safety.test.js test/update-service.test.js test/ai-service.test.js test/chrome-import.test.js test/chrome-sync.test.js test/dnr.test.js",
     "smoke": "node test/smoke.mjs",
-    "package": "electron-packager . \"Rattle Chrome\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=assets/icon.ico --extra-resource=../rattle-core/bin/rattle-browser-core.exe --electron-version=45.5.0+wvcus --electron-zip-dir=./vendor/ecs --ignore=\"^/(test|test-output|dist|vendor)(/|$)\" --ignore=\"^/scripts(/|$)\"",
+    "package": "electron-packager . \"Rattle Chrome\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=assets/icon.ico --extra-resource=../rattle-core/bin/rattle-browser-core.exe --electron-version=45.5.0+wvcus --electron-zip-dir=./vendor/ecs --ignore=\"^/(test|test-output|dist|vendor)(/|$)\" --ignore=\"^/scripts(/|$)\" --ignore=\"^/.tmp\" && node scripts/prune-dist.cjs",
     "sign": "node scripts/evs-sign.mjs",
     "postinstall": "node scripts/use-ecs-runtime.mjs",
     "sync-rattle": "node scripts/sync-rattle.mjs"

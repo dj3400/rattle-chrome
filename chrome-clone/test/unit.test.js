@@ -186,6 +186,38 @@ test('store: history deduplicates, orders by recency, searches and removes', () 
   }
 });
 
+test('store: media engagement counts base domains incrementally', () => {
+  const { store, dir, file } = makeStore();
+  try {
+    assert.equal(store.isMediaEngagedBase('example.com'), false);
+    store.addHistory('https://www.example.com/one', 'One');
+    store.addHistory('https://example.com/two', 'Two');
+    store.addHistory('https://www.example.com/one', 'One again');
+    assert.equal(store.isMediaEngagedBase('example.com'), false, 'repeat visits do not inflate unique-URL engagement');
+    store.addHistory('https://example.com/three', 'Three');
+    assert.equal(store.isMediaEngagedBase('example.com'), true);
+    const removed = store.data.history.find((entry) => entry.url === 'https://example.com/three');
+    store.removeHistory([removed.id]);
+    assert.equal(store.isMediaEngagedBase('example.com'), false);
+    store.addHistory('https://example.com/three', 'Three again');
+    assert.equal(store.isMediaEngagedBase('example.com'), true);
+    store.clearHistory();
+    assert.equal(store.isMediaEngagedBase('example.com'), false);
+    // Reloading rebuilds the same engagement counts from persisted history.
+    store.addHistory('https://video.example/a', 'A');
+    store.addHistory('https://video.example/b', 'B');
+    store.addHistory('https://video.example/c', 'C');
+    store.saveNow();
+    const reloaded = new Store(file);
+    assert.equal(reloaded.isMediaEngagedBase('video.example'), true);
+    const removedReloaded = reloaded.data.history.find((entry) => entry.url === 'https://video.example/c');
+    reloaded.removeHistory([removedReloaded.id]);
+    assert.equal(reloaded.isMediaEngagedBase('video.example'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('store: bookmarks add, deduplicate, update, search and remove', () => {
   const { store, dir } = makeStore();
   try {

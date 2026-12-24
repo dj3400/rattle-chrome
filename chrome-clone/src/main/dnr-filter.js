@@ -344,29 +344,33 @@ function compileRule(raw) {
   if (condition.responseHeaders || condition.excludedResponseHeaders || condition.tabIds || condition.excludedTabIds) return null;
   // Chrome requires requestMethods only with certain resource types (e.g. not
   // main_frame); our matcher simply honours the field when present.
+  // Only attach optional fields when present. The previous fixed 18-property
+  // shape cost ~150 bytes for every compiled rule; simple-domain/host rules
+  // (the vast majority of ad-block rules) now carry only the fields they use.
   const compiled = {
     id: raw.id,
     priority: Number.isFinite(raw.priority) ? raw.priority : 1,
     action,
     rtMask: ALL_RESOURCE_MASK,
-    methods: normalizeMethods(condition.requestMethods),
-    excludedMethods: normalizeMethods(condition.excludedRequestMethods),
-    reqDomains: normalizeDomainList(condition.requestDomains),
-    excludedReqDomains: normalizeDomainList(condition.excludedRequestDomains),
-    initDomains: normalizeDomainList(condition.initiatorDomains),
-    excludedInitDomains: normalizeDomainList(condition.excludedInitiatorDomains),
-    domainType: condition.domainType === 'firstParty' ? 1 : condition.domainType === 'thirdParty' ? 2 : 0,
     kind: 'noUrl',
-    regex: null,
-    literal: null,
-    hostKey: null,
-    redirect: null,
-    regexSource: null,
-    regexSubstitution: null,
     runtimeId: '',
     stamp: 0,
   };
-  if (condition.domainType && !compiled.domainType) return null;
+  const methods = normalizeMethods(condition.requestMethods);
+  if (methods) compiled.methods = methods;
+  const excludedMethods = normalizeMethods(condition.excludedRequestMethods);
+  if (excludedMethods) compiled.excludedMethods = excludedMethods;
+  const reqDomains = normalizeDomainList(condition.requestDomains);
+  if (reqDomains) compiled.reqDomains = reqDomains;
+  const excludedReqDomains = normalizeDomainList(condition.excludedRequestDomains);
+  if (excludedReqDomains) compiled.excludedReqDomains = excludedReqDomains;
+  const initDomains = normalizeDomainList(condition.initiatorDomains);
+  if (initDomains) compiled.initDomains = initDomains;
+  const excludedInitDomains = normalizeDomainList(condition.excludedInitiatorDomains);
+  if (excludedInitDomains) compiled.excludedInitDomains = excludedInitDomains;
+  const domainType = condition.domainType === 'firstParty' ? 1 : condition.domainType === 'thirdParty' ? 2 : 0;
+  if (condition.domainType && !domainType) return null;
+  if (domainType) compiled.domainType = domainType;
   if (Array.isArray(condition.resourceTypes)) {
     compiled.rtMask = resourceMask(condition.resourceTypes);
     if (!compiled.rtMask) return null;
@@ -377,8 +381,9 @@ function compileRule(raw) {
     if (!compiled.rtMask) return null;
   }
   if (action === 'redirect') {
-    compiled.redirect = compileRedirect(actionRaw);
-    if (!compiled.redirect) return null;
+    const redirect = compileRedirect(actionRaw);
+    if (!redirect) return null;
+    compiled.redirect = redirect;
   }
   const caseSensitive = condition.isUrlFilterCaseSensitive === true;
   if (typeof condition.regexFilter === 'string' && condition.regexFilter) {
@@ -386,10 +391,6 @@ function compileRule(raw) {
       compiled.regex = new RegExp(condition.regexFilter, caseSensitive ? '' : 'i');
     } catch {
       return null;
-    }
-    compiled.regexSource = condition.regexFilter;
-    if (compiled.redirect && compiled.redirect.regexSubstitution !== undefined) {
-      compiled.regexSubstitution = compiled.redirect.regexSubstitution;
     }
     const prefix = caseSensitive ? '' : regexLiteralPrefix(condition.regexFilter);
     if (prefix.length >= 4) {
@@ -418,6 +419,13 @@ function compileRule(raw) {
       return compiled;
     }
   }
+  if (!caseSensitive && !/[*^|]/.test(urlFilter)) {
+    // A plain substring rule is answered by the Aho-Corasick token scan; the
+    // full regex would never be consulted, so skip compiling/storing it.
+    compiled.kind = 'literal';
+    compiled.literal = urlFilter.toLowerCase();
+    return compiled;
+  }
   try {
     compiled.regex = compileUrlFilter(urlFilter, caseSensitive);
   } catch {
@@ -425,7 +433,6 @@ function compileRule(raw) {
   }
   if (caseSensitive) {
     compiled.kind = 'scanRegex';
-    compiled.regexSource = urlFilter;
     return compiled;
   }
   if (urlFilter.startsWith('||')) {
@@ -439,11 +446,6 @@ function compileRule(raw) {
       return compiled;
     }
   }
-  if (!/[*^|]/.test(urlFilter)) {
-    compiled.kind = 'literal';
-    compiled.literal = urlFilter.toLowerCase();
-    return compiled;
-  }
   const token = longestLiteralToken(urlFilter).toLowerCase();
   if (token.length >= 2) {
     compiled.kind = 'tokenRegex';
@@ -451,46 +453,69 @@ function compileRule(raw) {
     return compiled;
   }
   compiled.kind = 'scanRegex';
-  compiled.regexSource = urlFilter;
   return compiled;
 }
 
 function buildAhoCorasick(groups) {
+  // Compact trie/Aho-Corasick representation: the previous implementation
+  // allocated a JS Map per trie node (~95k Maps for AdGuard + Ghost), which
+  // cost ~30 MB in the main process. Adjacency lists in typed arrays keep the
+  // same lookup semantics in ~2 MB and avoid per-character Map allocations.
   // groups: [{ token, rules }]
-  const next = [new Map()];
+  const head = [-1]; // node -> first edge index (-1 = leaf)
   const fail = [0];
-  const out = [null];
+  const out = [null]; // node -> group index array (or null)
+  const edgeChar = []; // Uint16 code units
+  const edgeTo = [];
+  const edgeNext = [];
+  const findChild = (node, ch) => {
+    for (let e = head[node]; e !== -1; e = edgeNext[e]) {
+      if (edgeChar[e] === ch) return edgeTo[e];
+    }
+    return -1;
+  };
+  const addChild = (node, ch) => {
+    const child = fail.length;
+    fail.push(0);
+    out.push(null);
+    head.push(-1);
+    const edge = edgeChar.length;
+    edgeChar.push(ch);
+    edgeTo.push(child);
+    edgeNext.push(head[node]);
+    head[node] = edge;
+    return child;
+  };
   for (let g = 0; g < groups.length; g += 1) {
     const token = groups[g].token;
     let node = 0;
     for (let i = 0; i < token.length; i += 1) {
-      const ch = token[i];
-      let child = next[node].get(ch);
-      if (child === undefined) {
-        child = next.length;
-        next[node].set(ch, child);
-        next.push(new Map());
-        fail.push(0);
-        out.push(null);
-      }
+      const ch = token.charCodeAt(i);
+      let child = findChild(node, ch);
+      if (child < 0) child = addChild(node, ch);
       node = child;
     }
     if (!out[node]) out[node] = [];
     out[node].push(g);
   }
   const queue = [];
-  for (const child of next[0].values()) {
+  for (let e = head[0]; e !== -1; e = edgeNext[e]) {
+    const child = edgeTo[e];
     fail[child] = 0;
     queue.push(child);
   }
   for (let q = 0; q < queue.length; q += 1) {
     const node = queue[q];
-    const transitions = next[node];
-    for (const [ch, child] of transitions) {
+    for (let e = head[node]; e !== -1; e = edgeNext[e]) {
+      const ch = edgeChar[e];
+      const child = edgeTo[e];
       let f = fail[node];
-      while (f && !next[f].has(ch)) f = fail[f];
-      const candidate = next[f].get(ch);
-      fail[child] = candidate !== undefined && candidate !== child ? candidate : 0;
+      let candidate = findChild(f, ch);
+      while (f !== 0 && candidate < 0) {
+        f = fail[f];
+        candidate = findChild(f, ch);
+      }
+      fail[child] = candidate >= 0 && candidate !== child ? candidate : 0;
       if (out[fail[child]]) {
         if (!out[child]) out[child] = out[fail[child]].slice();
         else out[child] = out[child].concat(out[fail[child]]);
@@ -498,7 +523,30 @@ function buildAhoCorasick(groups) {
       queue.push(child);
     }
   }
-  return { next, fail, out, groups };
+  // Fast transition table for the root state (the state where most URL
+  // characters are consumed). Without it every non-matching character scans
+  // the root adjacency list linearly, which dominated match time.
+  const rootNext = new Uint32Array(128);
+  for (let e = head[0]; e !== -1; e = edgeNext[e]) {
+    if (edgeChar[e] < 128) rootNext[edgeChar[e]] = edgeTo[e];
+  }
+  return {
+    head: Int32Array.from(head),
+    fail: Int32Array.from(fail),
+    out,
+    edgeChar: Uint16Array.from(edgeChar),
+    edgeTo: Int32Array.from(edgeTo),
+    edgeNext: Int32Array.from(edgeNext),
+    rootNext,
+    groups,
+  };
+}
+
+function acNext(ac, state, ch) {
+  for (let e = ac.head[state]; e !== -1; e = ac.edgeNext[e]) {
+    if (ac.edgeChar[e] === ch) return ac.edgeTo[e];
+  }
+  return -1;
 }
 
 function matchesDomainList(host, list) {
@@ -538,77 +586,232 @@ function betterRule(current, candidate) {
   return current;
 }
 
+function considerRule(rule, ctx, stamp, best) {
+  if (!rule || rule.stamp === stamp) return best;
+  rule.stamp = stamp;
+  if (!ruleMatches(rule, ctx)) return best;
+  return betterRule(best, rule);
+}
+
+// Compact open-addressed domain index. A V8 Map of ~326k domain keys across
+// four ad-block rulesets retained ~55 MB because of per-entry table overhead
+// and duplicate string storage. Flat parallel arrays plus an Int32Array probe
+// table keep the same keys/values in roughly half the heap, and lookups hash
+// the domain suffix in place without allocating slice strings.
+function buildHostIndex(map) {
+  const size = map.size;
+  if (!size) return { size: 0, keys: null, values: null, table: null, mask: 0 };
+  let capacity = 4;
+  while (capacity < size * 2) capacity <<= 1;
+  const keys = new Array(size);
+  const values = new Array(size);
+  const table = new Int32Array(capacity);
+  table.fill(-1);
+  const mask = capacity - 1;
+  let index = 0;
+  for (const [key, value] of map) {
+    keys[index] = key;
+    values[index] = value;
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i += 1) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    let slot = (h >>> 0) & mask;
+    while (table[slot] !== -1) slot = (slot + 1) & mask;
+    table[slot] = index;
+    index += 1;
+  }
+  return { size, keys, values, table, mask };
+}
+
+function collectHostRules(index, domain) {
+  const out = [];
+  const { keys, values, table, mask } = index;
+  const domainLength = domain.length;
+  let start = 0;
+  for (;;) {
+    let h = 2166136261;
+    for (let i = start; i < domainLength; i += 1) {
+      h ^= domain.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    let slot = (h >>> 0) & mask;
+    const wantedLength = domainLength - start;
+    for (;;) {
+      const idx = table[slot];
+      if (idx === -1) break;
+      const key = keys[idx];
+      if (key.length === wantedLength) {
+        let same = true;
+        for (let j = 0; j < wantedLength; j += 1) {
+          if (key.charCodeAt(j) !== domain.charCodeAt(start + j)) { same = false; break; }
+        }
+        if (same) {
+          const entry = values[idx];
+          if (Array.isArray(entry)) {
+            for (let i = 0; i < entry.length; i += 1) out.push(entry[i]);
+          } else {
+            out.push(entry);
+          }
+          break;
+        }
+      }
+      slot = (slot + 1) & mask;
+    }
+    const dot = domain.indexOf('.', start);
+    if (dot < 0) break;
+    start = dot + 1;
+  }
+  return out;
+}
+
+function matchHostIndex(index, cache, domain, ctx, stamp, best) {
+  if (!index || index.size === 0 || !domain) return best;
+  let rules = cache.get(domain);
+  if (rules === undefined) {
+    rules = collectHostRules(index, domain);
+    // Bounded host-result cache: repeated resources on the same host (the
+    // common case for ad-heavy pages) skip all suffix hashing and probe work.
+    if (cache.size >= 4096) cache.clear();
+    cache.set(domain, rules);
+  }
+  for (let i = 0; i < rules.length; i += 1) best = considerRule(rules[i], ctx, stamp, best);
+  return best;
+}
+
+function lookupHostIndex(index, key) {
+  if (!index || !index.size || typeof key !== 'string' || !key) return undefined;
+  const { keys, values, table, mask } = index;
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  let slot = (h >>> 0) & mask;
+  for (;;) {
+    const idx = table[slot];
+    if (idx === -1) return undefined;
+    if (keys[idx] === key) return values[idx];
+    slot = (slot + 1) & mask;
+  }
+}
+
+// Small Map-like read-only facade so older diagnostics/tests that inspect
+// compiledRuleSet.hostMap keep working without retaining a real V8 Map.
+function hostIndexFacade(index) {
+  return {
+    get size() { return index.size; },
+    get(key) { return lookupHostIndex(index, key); },
+    has(key) { return lookupHostIndex(index, key) !== undefined; },
+    keys() { return (index.keys || [])[Symbol.iterator](); },
+    values() { return (index.values || [])[Symbol.iterator](); },
+    *entries() {
+      const keys = index.keys || [];
+      const values = index.values || [];
+      for (let i = 0; i < keys.length; i += 1) yield [keys[i], values[i]];
+    },
+  };
+}
+
 class CompiledRuleSet {
   constructor(options) {
     this.meta = options.meta || {};
-    this.hostMap = options.hostMap;
-    this.initiatorMap = options.initiatorMap || new Map();
+    this.hostIndex = options.hostIndex;
+    this.initiatorIndex = options.initiatorIndex;
+    this.hostMap = hostIndexFacade(this.hostIndex);
+    this.initiatorMap = hostIndexFacade(this.initiatorIndex);
     this.ac = options.ac;
     this.scanRules = options.scanRules;
     this.alwaysRules = options.alwaysRules;
     this.stats = options.stats;
     this._stamp = 0;
+    this._hostCache = new Map();
+    this._initiatorCache = new Map();
   }
 
   count() {
     return this.stats.compiled;
   }
 
+  // Allocation-free hot path: this runs for every network request against every
+  // active ruleset, so it must not create per-call closures or arrays.
   match(ctx) {
     if (!this.stats.compiled) return null;
     const stamp = ++this._stamp;
     let best = null;
-    const consider = (rule) => {
-      if (!rule || rule.stamp === stamp) return;
-      rule.stamp = stamp;
-      if (!ruleMatches(rule, ctx)) return;
-      best = betterRule(best, rule);
-    };
-
-    const host = ctx.host;
-    const considerDomainMap = (map, domain) => {
-      if (map.size === 0 || !domain) return;
-      let start = 0;
-      let key = domain;
-      for (;;) {
-        const entry = map.get(key);
-        if (entry) {
-          if (Array.isArray(entry)) {
-            for (let i = 0; i < entry.length; i += 1) consider(entry[i]);
-          } else {
-            consider(entry);
-          }
-        }
-        const dot = domain.indexOf('.', start);
-        if (dot < 0) break;
-        start = dot + 1;
-        key = domain.slice(start);
-      }
-    };
-    considerDomainMap(this.hostMap, host);
-    considerDomainMap(this.initiatorMap, ctx.initiatorHost);
+    best = matchHostIndex(this.hostIndex, this._hostCache, ctx.host, ctx, stamp, best);
+    if (this.initiatorIndex.size > 0) {
+      best = matchHostIndex(this.initiatorIndex, this._initiatorCache, ctx.initiatorHost, ctx, stamp, best);
+    }
 
     if (this.ac) {
       const text = ctx.urlLower;
       const ac = this.ac;
+      const head = ac.head;
+      const fail = ac.fail;
+      const edgeChar = ac.edgeChar;
+      const edgeTo = ac.edgeTo;
+      const edgeNext = ac.edgeNext;
+      const outputs = ac.out;
+      const groups = ac.groups;
+      const rootNext = ac.rootNext;
       let state = 0;
       for (let i = 0; i < text.length; i += 1) {
-        const ch = text[i];
-        while (state && !ac.next[state].has(ch)) state = ac.fail[state];
-        const nextState = ac.next[state].get(ch);
-        state = nextState === undefined ? 0 : nextState;
-        const output = ac.out[state];
+        const ch = text.charCodeAt(i);
+        let nextState = 0;
+        if (state === 0) {
+          if (ch < 128) nextState = rootNext[ch];
+          else {
+            let edge = head[0];
+            while (edge !== -1) {
+              if (edgeChar[edge] === ch) { nextState = edgeTo[edge]; break; }
+              edge = edgeNext[edge];
+            }
+          }
+        } else {
+          nextState = -1;
+          let edge = head[state];
+          while (edge !== -1) {
+            if (edgeChar[edge] === ch) { nextState = edgeTo[edge]; break; }
+            edge = edgeNext[edge];
+          }
+          while (state !== 0 && nextState < 0) {
+            state = fail[state];
+            if (state === 0) {
+              if (ch < 128) nextState = rootNext[ch] || -1;
+              else {
+                edge = head[0];
+                while (edge !== -1) {
+                  if (edgeChar[edge] === ch) { nextState = edgeTo[edge]; break; }
+                  edge = edgeNext[edge];
+                }
+              }
+              break;
+            }
+            edge = head[state];
+            while (edge !== -1) {
+              if (edgeChar[edge] === ch) { nextState = edgeTo[edge]; break; }
+              edge = edgeNext[edge];
+            }
+          }
+          if (nextState < 0) nextState = 0;
+        }
+        state = nextState;
+        const output = outputs[state];
         if (output) {
           for (let o = 0; o < output.length; o += 1) {
-            const rules = ac.groups[output[o]].rules;
-            for (let r = 0; r < rules.length; r += 1) consider(rules[r]);
+            const rules = groups[output[o]].rules;
+            for (let r = 0; r < rules.length; r += 1) best = considerRule(rules[r], ctx, stamp, best);
           }
         }
       }
     }
 
-    for (let i = 0; i < this.scanRules.length; i += 1) consider(this.scanRules[i]);
-    for (let i = 0; i < this.alwaysRules.length; i += 1) consider(this.alwaysRules[i]);
+    const scan = this.scanRules;
+    for (let i = 0; i < scan.length; i += 1) best = considerRule(scan[i], ctx, stamp, best);
+    const always = this.alwaysRules;
+    for (let i = 0; i < always.length; i += 1) best = considerRule(always[i], ctx, stamp, best);
     return best;
   }
 }
@@ -689,10 +892,14 @@ function addRuleToCompileState(state, rawRule) {
 function finishCompileState(state) {
   const groups = Array.from(state.tokenMap.values());
   const ac = groups.length ? buildAhoCorasick(groups) : null;
+  const hostIndex = buildHostIndex(state.hostMap);
+  const initiatorIndex = buildHostIndex(state.initiatorMap);
+  state.hostMap = null;
+  state.initiatorMap = null;
   return new CompiledRuleSet({
     meta: state.meta,
-    hostMap: state.hostMap,
-    initiatorMap: state.initiatorMap,
+    hostIndex,
+    initiatorIndex,
     ac,
     scanRules: state.scanRules,
     alwaysRules: state.alwaysRules,
@@ -851,6 +1058,20 @@ function resolveUpgrade(rule, ctx) {
   return null;
 }
 
+const initiatorHostCache = new Map();
+function parseInitiatorHost(raw) {
+  const cached = initiatorHostCache.get(raw);
+  if (cached !== undefined) return cached;
+  let host = '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.hostname) host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  } catch { /* no initiator */ }
+  if (initiatorHostCache.size > 4096) initiatorHostCache.clear();
+  initiatorHostCache.set(raw, host);
+  return host;
+}
+
 function createContext(details) {
   const url = String(details && details.url ? details.url : '');
   let parsed;
@@ -859,16 +1080,12 @@ function createContext(details) {
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+  const protocol = parsed.protocol;
+  if (protocol !== 'http:' && protocol !== 'https:' && protocol !== 'ws:' && protocol !== 'wss:') return null;
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   let initiatorHost = '';
   const rawInitiator = (details && (details.initiatorOrigin || details.referrer)) || '';
-  if (rawInitiator) {
-    try {
-      const parsedInitiator = new URL(rawInitiator);
-      if (parsedInitiator.hostname) initiatorHost = parsedInitiator.hostname.toLowerCase().replace(/\.+$/, '');
-    } catch { /* no initiator */ }
-  }
+  if (rawInitiator) initiatorHost = parseInitiatorHost(String(rawInitiator));
   const method = String((details && details.method) || 'GET').toUpperCase();
   const resourceType = (details && details.resourceType) || 'other';
   return {

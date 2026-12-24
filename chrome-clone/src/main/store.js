@@ -128,13 +128,52 @@ class Store {
     // Incremental history/bookmark indexes keep per-navigation and
     // per-keystroke work O(1)/O(log n) instead of scanning the whole profile.
     this.historyVersion = 0;
+    this.downloadsVersion = 0;
     this._historyNewest = 0;
     this._historyByUrl = null;
     this._historySorted = null;
     this._historySortedVersion = -1;
     this._bookmarkByUrl = null;
     this._bookmarkIndexVersion = -1;
+    // Incremental base-domain visit counts for media engagement (autoplay).
+    this._mediaEngagementCounts = null;
     this.load();
+  }
+
+  _mediaBaseForUrl(url) {
+    try {
+      const host = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+      return host.split('.').slice(-2).join('.');
+    } catch {
+      return '';
+    }
+  }
+
+  _ensureMediaEngagement() {
+    if (this._mediaEngagementCounts) return this._mediaEngagementCounts;
+    const counts = new Map();
+    for (const entry of this.data.history || []) {
+      const base = entry && typeof entry.url === 'string' ? this._mediaBaseForUrl(entry.url) : '';
+      if (!base) continue;
+      counts.set(base, (counts.get(base) || 0) + 1);
+    }
+    this._mediaEngagementCounts = counts;
+    return counts;
+  }
+
+  _adjustMediaEngagement(url, delta) {
+    const base = typeof url === 'string' ? this._mediaBaseForUrl(url) : '';
+    if (!base) return;
+    const counts = this._ensureMediaEngagement();
+    const next = (counts.get(base) || 0) + delta;
+    if (next > 0) counts.set(base, next);
+    else counts.delete(base);
+  }
+
+  isMediaEngagedBase(base) {
+    if (!base) return false;
+    const counts = this._ensureMediaEngagement();
+    return (counts.get(base) || 0) >= 3;
   }
 
   _resetHistoryIndex() {
@@ -270,6 +309,7 @@ class Store {
     }
     this._resetHistoryIndex();
     this._resetBookmarkIndex();
+    this._mediaEngagementCounts = null;
     if (this._startupMigrated) {
       this._startupMigrated = false;
       this.saveNow();
@@ -345,8 +385,10 @@ class Store {
     };
     this.data.history.unshift(entry);
     index.set(url, entry);
+    this._adjustMediaEngagement(url, 1);
     if (this.data.history.length > 5000) {
       const dropped = this.data.history.pop();
+      if (dropped) this._adjustMediaEngagement(dropped.url, -1);
       if (dropped && dropped.url !== url && index.get(dropped.url) === dropped) index.delete(dropped.url);
     }
     this._historyNewest = now;
@@ -372,6 +414,7 @@ class Store {
     this.data.history = this.data.history.filter((entry) => !set.has(entry.id));
     if (this.data.history.length !== before) {
       this._invalidateHistory();
+      this._mediaEngagementCounts = null;
       this._historyNewest = 0;
       this.save();
     }
@@ -381,6 +424,7 @@ class Store {
     if (!this.data.history.length) return;
     this.data.history = [];
     this._invalidateHistory();
+    this._mediaEngagementCounts = null;
     this._historyNewest = 0;
     this.save();
   }
@@ -550,6 +594,7 @@ class Store {
     };
     this.data.downloads.unshift(record);
     if (this.data.downloads.length > 200) this.data.downloads.length = 200;
+    this.downloadsVersion += 1;
     this.save();
     return record;
   }
@@ -558,6 +603,7 @@ class Store {
     const item = this.data.downloads.find((entry) => entry.id === id);
     if (!item) return null;
     Object.assign(item, patch);
+    this.downloadsVersion += 1;
     // Progress events arrive continuously; persist them at most every couple
     // of seconds (final states still write immediately) so a long download
     // does not rewrite the entire profile dozens of times per second.
@@ -574,12 +620,16 @@ class Store {
   }
 
   removeDownload(id) {
+    const before = this.data.downloads.length;
     this.data.downloads = this.data.downloads.filter((item) => item.id !== id);
+    if (this.data.downloads.length !== before) this.downloadsVersion += 1;
     this.save();
   }
 
   clearDownloads() {
+    const before = this.data.downloads.length;
     this.data.downloads = this.data.downloads.filter((item) => item.state === 'progressing');
+    if (this.data.downloads.length !== before) this.downloadsVersion += 1;
     this.save();
   }
 

@@ -586,3 +586,58 @@ and relaunched, and `main` was pushed.
   (verified, 1302 days remaining), relaunched, and the real profile's extension shims and
   `dnr-ruleset-state.json` were confirmed updated. README, architecture, and limitations
   sections now describe the DNR engine and its skipped rule types.
+
+## Optimization pass 5 — leak audit, storage, package and identity verification
+
+**Scope:** dynamic audit of runtime memory/storage growth, DNR retained heap, release
+packaging, hot IPC paths and browser-identity consistency; fixes applied and verified.
+
+### Leak / stability fixes applied
+
+| Area | Finding | Fix |
+|---|---|---|
+| DNR per-webContents state | `allowAll` entries persisted after tab close | track `app.on('web-contents-created')`, remove state in `forgetWebContents(wcId)` on `destroyed`; `decide()` skips allow lookup when map empty |
+| DNR extension workers | repeated worker attach added duplicate IPC listeners; detach left waiters hanging | remove tracked listeners in `detachWorker`; resolve `workerWaiters` unless `resolveWaiters:false`; detach stale worker for same runtime before replacing |
+| DNR bridge | failed/timed-out hidden bridge window leaked references/listeners | clear timeout, destroy window on failure/timeout, null `ext.bridge`/`bridgeReady`/`bridgeWebContentsId`, remove `bridgeByWebContents` entry; reset on `destroyed` |
+| DNR registration | `rulesetState[runtimeId]`/`[ext.id]` not pruned on unregister | delete state keys and persist when unregistering |
+| Tabs / permissions | pending permission prompts outlived a silently closed tab | `cancelPermissionRequests(req => req.wcId === tab.wc.id)` in `closeTabSilently` |
+| Downloads intent marker | `forceSaveDialogUrls` could retain a URL if dialog path not reached | 15 s unref'd expiry timer; cleared on synchronous failure |
+| Find view | stale `did-finish-load` from replaced view could set wrong readiness | guard `if (this.findView !== view) return` |
+| Autoplay preload IPC | full history URL rescan on every blocking `tab:autoplay-engaged` IPC | `Store` maintains incremental base-domain counts + `isMediaEngagedBase()` (O(1)); unit test added |
+| Preload input IPC | `tab:user-input` sent on every pointer/key event | deduplicated once per document |
+| Extension compat | `DOMContentLoaded` + `load` double completion | `completedReported` dedupe |
+| Internal page broadcasts | full clone of history/bookmarks/favicons/downloads per tick, downloads JSON stringify | version-cached slices; downloads signature uses `Store.downloadsVersion` |
+| Chromium caches | Code Cache/HTTP cache grew to 301 MB/565 MB; no cap for Code Cache/GPUCache | disk cache 128 MB, media cache 32 MB; startup cleanup removes disposable Cache/Code Cache/GPUCache over thresholds; `RATTLE_DISABLE_CACHE_CLEANUP=1` opt-out |
+
+### Performance / footprint measurements
+
+- **Package:** dist 550.1 MB / 75 files → **310.8 MB / 20 files**; `resources/app.asar`
+  192.1 MB → **1.04 MB** (`.tmp-ext-test` 191.1 MB excluded); locale packs 48.8 MB / 55 files
+  → **0.6 MB / 1 file** (`en-US.pak`). Signed Electron executable (239.5 MB) remains the
+  runtime floor; total size reduction 43.5%, app payload 185x, locales 81x (not 10x total).
+- **Storage:** real user profile 1,539.6 MB → **704.8 MB** after startup cleanup
+  (Partitions 1,197.7 → 367.4 MB; Cache 564.6 → 29.8 MB; Code Cache 301.5 → 0 MB; GPUCache
+  9.1 MB). Remaining data is user data (extensions 277.7 MB, Service Worker 233.4 MB,
+  IndexedDB 52.9 MB, DNR rules 22.9 MB, etc.). Reduction 54.2% (2.18x), not 10x without
+  deleting user data.
+- **DNR heap:** fixture retained heap 86.2 MB → **51.4 MB** (-40.4%) via compact AC,
+  trimmed rule shape, allocation-free matching and flat open-addressed host/initiator index.
+  20k-query × 4-ruleset microbenchmark ~3.4 s (~0.17 ms/query across all sets).
+- **Runtime memory:** fresh-fixture timeline (6 procs, ~90 s): 573.5 MB private / 851 MB WS
+  → **542.4 MB private / 812 MB WS** (-5.4% / -4.6%); real-profile idle after relaunch
+  (6 procs): **567.5 MB private / 842.2 MB WS**. Shell-ready probe 475 ms → **297 ms**
+  (-37.5%). A literal 10x RAM/page-speed improvement is not possible on the same Chromium
+  runtime floor; see README's honest limits.
+- **Tests:** `npm.cmd test` **111/111 pass** (new media-engagement unit test);
+  `node test\smoke.mjs` **54/54 checks pass** on dev runtime; DNR unit tests 9/9 pass.
+- **Amazon identity parity:** on Amazon sign-in requests Rattle now sends reduced
+  `Chrome/156.0.0.0`, consistent `sec-ch-ua` brand list on all request types, and high-entropy
+  hints after `Accept-CH` (`sec-ch-ua-full-version-list`, `sec-ch-ua-platform-version` 19.0.0,
+  `sec-ch-device-memory` 32); JS surface matches (`userAgentData` brands/fullVersionList/
+  platformVersion 19.0.0, `navigator.languages` `['en-US','en']`, `window.chrome`).
+  "Sign in with code" is server-rendered by Amazon for eligible/passwordless accounts; the
+  test account page DOM matches Chrome (no code option for that account), so the fix removes
+  the browser-identity mismatch and leaves Amazon's own code flow to render for accounts that
+  qualify. No client-side fake code option was injected.
+- **Packaging:** packaged build production-VMP signed with Castlabs EVS (verified, 1302 days
+  remaining) and relaunched; startup cache cleanup verified on the real profile.

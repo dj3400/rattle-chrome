@@ -66,16 +66,40 @@ const PERSIST_PARTITION = 'persist:rattle-chrome';
 // on Chrome 159).
 const CHROME_COMPAT_FULL = String(process.versions.chrome || '156.0.8078.109');
 const CHROME_COMPAT_MAJOR = CHROME_COMPAT_FULL.split('.')[0] || '156';
-const CHROME_COMPAT_PLATFORM_VERSION = '15.0.0';
+function detectWindowsPlatformVersion() {
+  if (process.platform !== 'win32') return '15.0.0';
+  try {
+    const parts = String(os.release() || '').split('.');
+    const build = Number(parts[2] || 0);
+    // Chromium's UA-CH platformVersion mapping for Windows.
+    if (build >= 26100) return '19.0.0'; // Windows 11 24H2/25H2
+    if (build >= 22000) return '15.0.0'; // Windows 11 21H2-23H2
+    if (build > 0) return '10.0.0'; // Windows 10
+  } catch { /* fall through */ }
+  return '15.0.0';
+}
+const CHROME_COMPAT_PLATFORM_VERSION = detectWindowsPlatformVersion();
+const CHROME_COMPAT_DEVICE_MEMORY = (() => {
+  let gb = os.totalmem() / (1024 * 1024 * 1024);
+  let bucket = 0.25;
+  while (bucket < gb && bucket < 32) bucket *= 2;
+  return String(bucket);
+})();
+// Brand list/order and GREASE brand must match what the bundled Chromium
+// runtime natively generates for this major version ("Not:A-Brand";v="8" on
+// Chromium 156). A stale "Not_A Brand";v="24" list made the spoofed Chrome
+// identity on documents/scripts contradict the native Chromium hints the same
+// browser sent on images, fonts and pings, which fingerprinting sites (e.g.
+// Amazon sign-in) can detect.
 const CHROME_COMPAT_BRANDS = [
   { brand: 'Google Chrome', version: CHROME_COMPAT_MAJOR },
+  { brand: 'Not:A-Brand', version: '8' },
   { brand: 'Chromium', version: CHROME_COMPAT_MAJOR },
-  { brand: 'Not_A Brand', version: '24' },
 ];
 const CHROME_COMPAT_FULL_BRANDS = [
   { brand: 'Google Chrome', version: CHROME_COMPAT_FULL },
+  { brand: 'Not:A-Brand', version: '8.0.0.0' },
   { brand: 'Chromium', version: CHROME_COMPAT_FULL },
-  { brand: 'Not_A Brand', version: '24.0.0.0' },
 ];
 const CHROME_COMPAT_SEC_CH_UA = CHROME_COMPAT_BRANDS.map((item) => `"${item.brand}";v="${item.version}"`).join(', ');
 const CHROME_COMPAT_SEC_CH_UA_FULL = CHROME_COMPAT_FULL_BRANDS.map((item) => `"${item.brand}";v="${item.version}"`).join(', ');
@@ -111,6 +135,12 @@ const CHROME_COMPAT_PAGE_SCRIPT = `(() => {
       configurable: true,
       enumerable: true,
       get() { return data; },
+    });
+    const languages = Object.freeze(['en-US', 'en']);
+    Object.defineProperty(Navigator.prototype, 'languages', {
+      configurable: true,
+      enumerable: true,
+      get() { return languages; },
     });
     const chrome = window.chrome || {};
     if (!chrome.app) {
@@ -586,6 +616,7 @@ function popupWindowOptions(controller, features) {
       spellcheck: false,
       partition,
       autoplayPolicy: 'no-user-gesture-required',
+      additionalArguments: [`--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`],
     },
   };
   if (controller.win && !controller.win.isDestroyed()) options.parent = controller.win;
@@ -619,7 +650,12 @@ function userAgentForSession() {
     : process.platform === 'darwin'
       ? 'Macintosh; Intel Mac OS X 10_15_7'
       : 'X11; Linux x86_64';
-  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_COMPAT_FULL} Safari/537.36`;
+  // Desktop Chrome sends a reduced User-Agent (major.0.0.0); the full build
+  // version is only exposed through the high-entropy Client Hints. Sending the
+  // full Chromium build in the UA contradicted navigator.userAgentData and
+  // real Chrome on the same machine.
+  const reducedVersion = `${CHROME_COMPAT_MAJOR}.0.0.0`;
+  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${reducedVersion} Safari/537.36`;
 }
 
 function injectChromeCompatIdentity(wc, options = {}) {
@@ -795,16 +831,61 @@ function ensureSession(partition) {
     ['sec-ch-ua-model', '""'],
     ['sec-ch-ua-wow64', '?0'],
     ['sec-ch-ua-form-factors', '"Desktop"'],
+    ['sec-ch-device-memory', CHROME_COMPAT_DEVICE_MEMORY],
   ];
+  // Electron's network stack does not persist Accept-CH opt-ins and therefore
+  // never sends high-entropy Client Hints, unlike Chrome. Track Accept-CH per
+  // origin and attach the requested values on subsequent requests so sites that
+  // inspect UA-CH (Amazon sign-in, bot checks) see the same Chrome identity as
+  // Chrome itself on documents, scripts and subresources.
+  const clientHintOrigins = new Map();
+  const rememberClientHints = (url, requested) => {
+    let origin;
+    try { origin = new URL(url).origin; } catch { return; }
+    if (!origin || origin === 'null') return;
+    const hints = clientHintOrigins.get(origin) || new Set();
+    for (const hint of requested) hints.add(hint.toLowerCase());
+    if (clientHintOrigins.has(origin)) clientHintOrigins.delete(origin);
+    clientHintOrigins.set(origin, hints);
+    while (clientHintOrigins.size > 2048) {
+      const oldest = clientHintOrigins.keys().next();
+      if (oldest.done) break;
+      clientHintOrigins.delete(oldest.value);
+    }
+  };
+  try {
+    ses.webRequest.onHeadersReceived({
+      urls: ['http://*/*', 'https://*/*'],
+      types: ['mainFrame', 'subFrame'],
+    }, (details, callback) => {
+      try {
+        const responseHeaders = details.responseHeaders || {};
+        for (const key of Object.keys(responseHeaders)) {
+          if (key.toLowerCase() !== 'accept-ch') continue;
+          const values = Array.isArray(responseHeaders[key]) ? responseHeaders[key] : [responseHeaders[key]];
+          for (const raw of values) {
+            if (!raw) continue;
+            const hints = String(raw).split(',').map((item) => item.trim()).filter(Boolean);
+            if (hints.length) rememberClientHints(details.url, hints);
+          }
+        }
+      } catch { /* ignore malformed headers */ }
+      callback({});
+    });
+  } catch (error) {
+    console.warn('[session] client hints header hook failed:', error.message);
+  }
   try {
     // User-Agent itself is already set natively via setUserAgent(); this hook
-    // only corrects the Client Hints brand list. It is needed for documents
-    // and script/XHR requests (where sign-in and site code inspect it), but
-    // skipping image/font/media/CSS subresources avoids a main-process
-    // callback round-trip for the bulk of requests on image/media-heavy pages.
+    // corrects the Client Hints brand list on every request type and fills in
+    // high-entropy hints when the destination origin has opted in via Accept-CH.
     ses.webRequest.onBeforeSendHeaders({
       urls: ['http://*/*', 'https://*/*'],
-      types: ['mainFrame', 'subFrame', 'stylesheet', 'script', 'xhr', 'webSocket'],
+      // Omit `types` so every resource type (documents, scripts, XHRs, images,
+      // fonts, pings, media, etc.) receives the same Chrome Client Hints brand
+      // list. Leaving image/font/ping out made Chromium send its native
+      // Chromium-only sec-ch-ua on those requests while documents carried the
+      // spoofed Google Chrome list, which fingerprinting sites can detect.
     }, (details, callback) => {
       try {
         const headers = details.requestHeaders || {};
@@ -822,11 +903,20 @@ function ensureSession(partition) {
           const key = Object.prototype.hasOwnProperty.call(headers, name) ? name : findHeaderKey(name.toLowerCase());
           if (headers[key] !== value) headers[key] = value;
         }
-        // Only replace high-entropy Client Hints the site asked Chromium to
-        // send; never add hints the request did not already include.
+        // Correct high-entropy Client Hints the site asked Chromium to send;
+        // also add them for origins that sent Accept-CH, because Electron's
+        // network stack drops the opt-in state Chrome keeps.
+        let requestHints = null;
+        if (clientHintOrigins.size > 0) {
+          try {
+            const requestOrigin = new URL(details.url).origin;
+            requestHints = clientHintOrigins.get(requestOrigin) || null;
+          } catch { /* ignore opaque/invalid URLs */ }
+        }
         for (let i = 0; i < highEntropyIdentityHeaders.length; i += 1) {
           const name = highEntropyIdentityHeaders[i][0];
           const value = highEntropyIdentityHeaders[i][1];
+          const requestedBySite = requestHints ? requestHints.has(name) : false;
           let key = null;
           if (Object.prototype.hasOwnProperty.call(headers, name)) key = name;
           else if (lowerKeys && lowerKeys[name]) key = lowerKeys[name];
@@ -835,7 +925,11 @@ function ensureSession(partition) {
               if (existing.toLowerCase() === name) { key = existing; break; }
             }
           }
-          if (key && headers[key] !== value) headers[key] = value;
+          if (key) {
+            if (headers[key] !== value) headers[key] = value;
+          } else if (requestedBySite) {
+            headers[name] = value;
+          }
         }
         if (store && store.settings.doNotTrack === true) {
           const dntKey = Object.prototype.hasOwnProperty.call(headers, 'DNT') ? 'DNT' : findHeaderKey('dnt');
@@ -2609,6 +2703,7 @@ class BrowserWindowController {
         webSecurity: true,
         spellcheck: false,
         partition,
+        additionalArguments: [`--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`],
         // Chromium's native policy is relaxed here and the tab preload applies
         // Chrome's audible-autoplay rules (muted autoplay, user gesture, and
         // media-engaged sites allowed) in page context.
@@ -2945,6 +3040,7 @@ class BrowserWindowController {
       this.activeTabId = null;
     }
     if (tab.wc) {
+      cancelPermissionRequests((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
     }
   }
@@ -3637,10 +3733,15 @@ class BrowserWindowController {
     const target = String(url || '');
     if (!tab || !tab.wc || tab.wc.isDestroyed() || !/^https?:\/\//i.test(target)) return;
     this.forceSaveDialogUrls.add(target);
+    // will-download normally consumes the marker immediately; expire it so a
+    // cancelled menu action or a navigation can never leave a URL behind.
+    const expire = setTimeout(() => this.forceSaveDialogUrls.delete(target), 15000);
+    if (expire.unref) expire.unref();
     try {
       tab.wc.downloadURL(target);
     } catch {
       this.forceSaveDialogUrls.delete(target);
+      clearTimeout(expire);
     }
   }
 
@@ -3756,6 +3857,7 @@ class BrowserWindowController {
     this.findView = view;
     this.findReady = false;
     view.webContents.on('did-finish-load', () => {
+      if (this.findView !== view) return;
       this.findReady = true;
       if (this.pendingFindOpen) {
         this.pendingFindOpen = false;
@@ -4228,14 +4330,36 @@ class BrowserWindowController {
   }
 
   internalData() {
+    // Large slices (history/bookmarks/favicons) are copied only when their
+    // Store version changes; download progress broadcasts reuse the cached
+    // arrays instead of re-cloning thousands of entries every tick.
+    if (internalSliceCache.historyVersion !== store.historyVersion) {
+      internalSliceCache.historyVersion = store.historyVersion;
+      internalSliceCache.history = [...store.data.history];
+    }
+    if (internalSliceCache.collectionsVersion !== store.collectionsVersion) {
+      internalSliceCache.collectionsVersion = store.collectionsVersion;
+      internalSliceCache.bookmarks = [...store.data.bookmarks];
+      internalSliceCache.favicons = store.faviconMap();
+    }
+    let downloads;
+    if (this.incognito) {
+      downloads = [...this.allDownloads()];
+    } else {
+      if (internalSliceCache.downloadsVersion !== store.downloadsVersion) {
+        internalSliceCache.downloadsVersion = store.downloadsVersion;
+        internalSliceCache.downloads = [...store.data.downloads];
+      }
+      downloads = internalSliceCache.downloads || [];
+    }
     return {
       settings: { ...store.settings },
-      bookmarks: [...store.data.bookmarks],
-      history: [...store.data.history],
-      downloads: [...this.allDownloads()],
+      bookmarks: internalSliceCache.bookmarks || [...store.data.bookmarks],
+      history: internalSliceCache.history || [...store.data.history],
+      downloads,
       extensions: extensionShellList(),
       shortcuts: [...store.data.shortcuts],
-      favicons: store.faviconMap(),
+      favicons: internalSliceCache.favicons || store.faviconMap(),
       zoomLevels: { ...store.data.zoomLevels },
       passwords: passwordVault ? passwordVault.list() : [],
       passwordVaultEncrypted: Boolean(passwordVault && passwordVault.isEncrypted()),
@@ -5233,30 +5357,18 @@ function broadcastState() {
   for (const controller of controllers) controller.notifyState();
 }
 
-// Cache the set of media-engaged base domains from profile history. This used
-// to parse every history URL synchronously in the renderer's blocking preload
-// IPC on every page load; with the cache (invalidated by Store.historyVersion)
-// each document start is a binary-search-free Set lookup.
-let mediaEngagementCache = { version: -1, bases: null };
-
-function mediaEngagedBases() {
-  const version = store ? store.historyVersion : 0;
-  if (mediaEngagementCache.bases && mediaEngagementCache.version === version) return mediaEngagementCache.bases;
-  const counts = new Map();
-  for (const entry of (store && store.data.history) || []) {
-    try {
-      const host = new URL(entry.url).hostname.toLowerCase().replace(/^www\./, '');
-      const base = host.split('.').slice(-2).join('.');
-      counts.set(base, (counts.get(base) || 0) + 1);
-    } catch { /* ignore malformed history url */ }
-  }
-  const bases = new Set();
-  for (const [base, count] of counts) {
-    if (count >= 3) bases.add(base);
-  }
-  mediaEngagementCache = { version, bases };
-  return bases;
-}
+// Media engagement is maintained incrementally by Store (base-domain visit
+// counts updated on history insert/drop) so the synchronous autoplay preload
+// query is an O(1) map lookup rather than a full-history rescan per page load.
+let internalSliceCache = {
+  historyVersion: -1,
+  collectionsVersion: -1,
+  downloadsVersion: -1,
+  history: null,
+  bookmarks: null,
+  favicons: null,
+  downloads: null,
+};
 
 let internalDataBroadcastTimer = null;
 let internalDataBroadcastAt = 0;
@@ -5273,7 +5385,7 @@ function internalPageHost(tab) {
 // Only the fields a given internal page reads contribute to its update
 // signature, so for example download progress updates do not force an open
 // History/New Tab/Settings page to re-render and reserialize the whole profile.
-function internalPageSignature(host, data) {
+function internalPageSignature(host, data, controller) {
   switch (host) {
     case 'history':
       return `h${store.historyVersion}:c${store.collectionsVersion}`;
@@ -5282,7 +5394,7 @@ function internalPageSignature(host, data) {
     case 'newtab':
       return `c${store.collectionsVersion}:${JSON.stringify(data.shortcuts)}`;
     case 'downloads':
-      return JSON.stringify(data.downloads);
+      return controller && controller.incognito ? `i${JSON.stringify(data.downloads)}` : `d${store.downloadsVersion}`;
     case 'extensions':
       return currentExtensionShellSignature;
     case 'passwords':
@@ -5317,7 +5429,7 @@ function broadcastInternalDataNow() {
         data = sharedNormalData;
       }
       const theme = currentTheme(controller);
-      const signature = `${theme}:${internalPageSignature(internalPageHost(tab), data)}`;
+      const signature = `${theme}:${internalPageSignature(internalPageHost(tab), data, controller)}`;
       if (internalPageSignatures.get(wc.id) === signature) continue;
       internalPageSignatures.set(wc.id, signature);
       liveIds.add(wc.id);
@@ -5468,7 +5580,7 @@ function registerIpc() {
         : (event.sender && !event.sender.isDestroyed() ? event.sender.getURL() : '');
       const host = new URL(senderUrl).hostname.toLowerCase().replace(/^www\./, '');
       const base = host.split('.').slice(-2).join('.');
-      engaged = mediaEngagedBases().has(base);
+      engaged = Boolean(store && store.isMediaEngagedBase(base));
     } catch { /* ignore */ }
     event.returnValue = { engaged, active };
   });
@@ -5500,6 +5612,50 @@ function registerIpc() {
 // ---------------------------------------------------------------------------
 // App lifecycle
 // ---------------------------------------------------------------------------
+
+// Bound on-disk profile caches. Chromium's HTTP/media caches are capped by
+// command-line flags, but V8's Code Cache and GPU shader caches have no simple
+// size cap exposed to Electron. Clear only those disposable cache directories
+// when they grow past their budget (never cookies, storage, extensions or
+// history). Runs before the persistent session/network service is opened.
+function directorySizeBytes(dir) {
+  try {
+    const stack = [dir];
+    let total = 0;
+    while (stack.length) {
+      const current = stack.pop();
+      let entries;
+      try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory() && !entry.isSymbolicLink()) stack.push(full);
+        else if (entry.isFile()) {
+          try { total += fs.statSync(full).size; } catch { /* ignore */ }
+        }
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+function cleanupProfileCaches() {
+  if (process.env.RATTLE_DISABLE_CACHE_CLEANUP === '1') return;
+  try {
+    const partitionDir = path.join(app.getPath('userData'), 'Partitions', 'rattle-chrome');
+    const targets = [
+      { name: 'Cache', maxBytes: 128 * 1024 * 1024 },
+      { name: 'Code Cache', maxBytes: 192 * 1024 * 1024 },
+      { name: 'GPUCache', maxBytes: 32 * 1024 * 1024 },
+    ];
+    for (const target of targets) {
+      const dir = path.join(partitionDir, target.name);
+      if (directorySizeBytes(dir) <= target.maxBytes) continue;
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }); } catch { /* ignore locked files */ }
+    }
+  } catch { /* cache cleanup is best effort */ }
+}
 
 app.setName('Rattle Chrome');
 app.setAppUserModelId('com.rattle.chrome');
@@ -5539,8 +5695,8 @@ app.commandLine.appendSwitch('enable-features', [
 // file:// browser shell window) share a process: new windows reuse the already
 // warm shell renderer (~3x faster) and repeated-site tabs use less RAM.
 app.commandLine.appendSwitch('process-per-site');
-app.commandLine.appendSwitch('disk-cache-size', String(512 * 1024 * 1024));
-app.commandLine.appendSwitch('media-cache-size', String(128 * 1024 * 1024));
+app.commandLine.appendSwitch('disk-cache-size', String(128 * 1024 * 1024));
+app.commandLine.appendSwitch('media-cache-size', String(32 * 1024 * 1024));
 
 // On Windows, Chromium's system proxy lookup (WPAD/auto-detect) can block the
 // very first HTTP request for close to a second even when no proxy is
@@ -5674,6 +5830,7 @@ if (!gotLock) {
   }
 
   app.whenReady().then(async () => {
+    cleanupProfileCaches();
     const protectedContentPromise = ensureProtectedContentReady();
     store = new Store(path.join(app.getPath('userData'), 'profile.json'));
     passwordVault = new PasswordVault({

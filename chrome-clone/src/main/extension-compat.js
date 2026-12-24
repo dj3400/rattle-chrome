@@ -478,7 +478,10 @@ const SHIM_FILES = {
 
   report('committed');
   emitLocal('committed');
+  let completedReported = false;
   const onReady = () => {
+    if (completedReported) return;
+    completedReported = true;
     report('completed');
     emitLocal('completed');
   };
@@ -487,10 +490,7 @@ const SHIM_FILES = {
   } else {
     setTimeout(onReady, 0);
   }
-  window.addEventListener('load', () => {
-    report('completed');
-    emitLocal('completed');
-  }, { once: true });
+  window.addEventListener('load', onReady, { once: true });
   window.addEventListener('popstate', () => {
     report('history');
     emitLocal('history');

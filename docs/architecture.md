@@ -731,3 +731,85 @@ The three sessions in use are `persist:rattle-chrome` (normal tabs, extensions),
 `persist:rattle-find` (find overlays, so the overlay gets the `rattle` protocol registered
 even though it loads a local file) and one ephemeral `incognito:<windowId>` per Incognito
 window.
+
+## Optimization pass 5 — footprint, leaks, storage and identity consistency
+
+### DNR memory layout (`src/main/dnr-filter.js`, `src/main/dnr-engine.js`)
+
+- **Compact Aho–Corasick:** the automaton stores flat `Uint32Array` transitions, pre-merged
+  output rule-id lists and a 128-entry root transition table. This removes millions of
+  per-node JS objects and avoids repeated output-array merges while scanning hosts/paths.
+- **Trimmed rule shape:** compiled rules only keep fields their action/condition needs
+  (plain case-insensitive literal filters skip regex compilation; unused
+  `regexSource`/`regexSubstitution` are dropped). Matching and rule-priority selection avoid
+  per-request allocations.
+- **Flat domain index:** host/initiator rules are stored in a flat open-addressed table
+  (`keys`, parallel `values`, `Int32Array` slots) built once during ruleset finalization,
+  replacing V8 `Map`s and suffix-walk temporary arrays. Lookups use a bounded per-ruleset
+  cache (cleared at 4096 entries) and a read-only Map-like facade is kept on
+  `CompiledRuleSet.hostMap`/`initiatorMap` for tests.
+- **Lifecycle cleanup:** `DNRWebRequestEngine.install()` watches
+  `app.on('web-contents-created')` and forgets per-webContents `allowAll`/hook state on
+  `destroyed`; extension worker IPC listeners are tracked and removed on reload/removal;
+  `detachWorker()` resolves pending waiters; failed/timed-out bridge windows are destroyed
+  and cleared; `unregisterById()` prunes ruleset state and persists it. Measured retained
+  heap on the real 9-extension fixture (AdGuard + Ghost, 4 rulesets): 86.2 MB → **51.4 MB**
+  (−40.4%).
+
+### Profile storage and startup cleanup (`src/main/main.js`)
+
+- Chromium switches: `disk-cache-size` 128 MB, `media-cache-size` 32 MB (previously 512/128).
+- Before the persistent session/network service opens, `cleanupProfileCaches()` inspects
+  `<userData>/Partitions/rattle-chrome/{Cache,Code Cache,GPUCache}` and removes only a
+  directory over its cap (128 MB / 192 MB / 32 MB). Cookies, Local Storage, IndexedDB,
+  Service Worker storage, extensions, history, bookmarks and `profile.json` are untouched.
+  `RATTLE_DISABLE_CACHE_CLEANUP=1` disables the cleanup.
+- Measured real profile: 1,539.6 MB → **704.8 MB** after first launch of this build
+  (Partitions 1,197.7 MB → 367.4 MB; Cache 564.6 MB → 29.8 MB; Code Cache 301.5 MB → 0 MB;
+  service-worker/site data and 277.7 MB extensions remain because they are user data).
+
+### Release package (`package.json`, `scripts/prune-dist.cjs`)
+
+- `--ignore="^/.tmp"` keeps the accidental `.tmp-ext-test` fixture out of `app.asar`;
+  `scripts/prune-dist.cjs` removes every `locales/*.pak` except `en-US.pak` after packaging
+  (English UI). Measured dist: 550.1 MB / 75 files → **310.8 MB / 20 files**; `app.asar`
+  192.1 MB → **1.04 MB**; locales 48.8 MB → **0.6 MB**. The signed Electron executable
+  (239.5 MB) plus required Chromium/GPU/media files remain the runtime floor.
+
+### Hot paths and leak/stability fixes
+
+- `internalData()` caches cloned history/bookmark/favicon/download slices keyed by Store
+  versions (`historyVersion`, `collectionsVersion`, `downloadsVersion`); the downloads page
+  signature is `d<downloadsVersion>` instead of `JSON.stringify(downloads)` on each progress
+  broadcast. `internalPageSignature(host, data, controller)` uses the Store version for
+  normal windows and a JSON signature only for Incognito downloads.
+- `Store` maintains media-engagement base-domain counts incrementally on history insert/drop
+  and exposes `isMediaEngagedBase(base)`; the blocking preload IPC `tab:autoplay-engaged` is
+  an O(1) lookup. `tab:user-input` is sent at most once per document; extension
+  `DOMContentLoaded`/`load` completion is deduplicated.
+- `closeTabSilently()` cancels pending permission requests for the closed tab;
+  `downloadUrlWithPrompt()` expires its forced-save marker after 15 s (unref'd timer);
+  `ensureFindView()` ignores `did-finish-load` from a stale view. The find overlay is reused
+  per window (bounded to one hidden view) rather than recreated on every Ctrl+F.
+- `Store.downloadsVersion` is bumped on add/update/remove/clear. Download progress still
+  persists at most every couple of seconds.
+
+### Chrome identity / Client Hints (`src/main/main.js`, `src/preload/tab-preload.js`)
+
+- `userAgentForSession()` emits Chrome's reduced `Chrome/<major>.0.0.0` UA token; full version
+  is exposed only through `uaFullVersion`/`fullVersionList` high-entropy hints.
+- Brand lists are ordered `Google Chrome`, GREASE (`Not:A-Brand` v8 for Chromium 156),
+  `Chromium` in both main and preload, matching the bundled runtime's native GREASE brand and
+  Chrome's header order.
+- `onBeforeSendHeaders` covers all request types (omitting `types` in the filter — note
+  `'other'` is not a valid `WebRequestFilter.types` value and including it caused Electron to
+  reject the listener). A new `onHeadersReceived` listener remembers `Accept-CH` per origin
+  (bounded to 2048 origins) and `onBeforeSendHeaders` adds the requested high-entropy hints
+  (`sec-ch-ua-full-version-list`, `sec-ch-ua-platform-version`, `sec-ch-device-memory`,
+  `sec-ch-ua-arch/bitness/model/wow64/form-factors`, `sec-ch-ua-full-version`) that Electron's
+  network stack otherwise does not persist. Verified on Amazon requests: reduced UA, one
+  consistent `sec-ch-ua` on all requests, high-entropy hints after the document response's
+  `Accept-CH`, and matching JS `navigator.userAgentData` / `navigator.languages`.
+- Windows platform version is derived from the OS build (19.0.0 for 24H2/25H2 build ≥ 26100,
+  15.0.0 for earlier Windows 11, 10.0.0 for Windows 10) and passed to the preload through
+  `additionalArguments: ['--rattle-platform-version=…']` so page JS and HTTP headers agree.
