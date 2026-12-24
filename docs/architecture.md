@@ -813,3 +813,85 @@ window.
 - Windows platform version is derived from the OS build (19.0.0 for 24H2/25H2 build ≥ 26100,
   15.0.0 for earlier Windows 11, 10.0.0 for Windows 10) and passed to the preload through
   `additionalArguments: ['--rattle-platform-version=…']` so page JS and HTTP headers agree.
+
+## Optimization pass 6 — context menu, Amazon passkey autofill, folder sync and memory
+
+### Page context menu (`src/main/main.js` `showPageContextMenu`)
+
+- Native menu popups are exclusive: the controller tracks the active `Menu`, calls
+  `closePopup(this.win)` before building a new one, and ignores a duplicate `context-menu`
+  event for the same tab + pixel within 160 ms. This prevents Chromium emitting a second
+  YouTube/video menu for one right-click.
+- Media entries mirror Chrome and are conditional on `mediaFlags`: `Open <kind> in new tab`,
+  `Save <kind> as…`, `Copy <kind> address`; when `canToggleControls`, `Show all controls` /
+  `Hide all controls`, `Loop` / `Unloop`, and (video) `Picture in picture`; when `hasAudio`,
+  `Mute` / `Unmute`. Actions run through `mediaElementAction()` (finds the video/audio under
+  the context coordinates and toggles `controls`, `loop`, `muted`, or Picture-in-Picture).
+  Link, editable, selection, Back/Forward/Reload, Save/Print, View source and Inspect items
+  remain in Chrome order; image menu label is `Search image with Google`.
+
+### Amazon passkey autofill suppression (`src/preload/tab-preload.js`)
+
+- Amazon's `auth-signin-passkey-autofill` controller checks
+  `PublicKeyCredential.isConditionalMediationAvailable()` and then calls conditional
+  `navigator.credentials.get` on page load, causing the OS passkey prompt before the user can
+  pick password/code. For `amazon.*` hosts only (computed in the preload and passed to the
+  main-world identity shim), the shim:
+  - defines `PublicKeyCredential.isConditionalMediationAvailable` to return
+    `Promise.resolve(false)`;
+  - wraps `PublicKeyCredential.getClientCapabilities` to report `conditionalGet: false`;
+  - wraps `CredentialsContainer.prototype.get` to reject `mediation: 'conditional'` requests
+    with `NotAllowedError`.
+- Explicit WebAuthn requests (`mediation` unset), `isUserVerifyingPlatformAuthenticatorAvailable`,
+  password, shopping-app and server-rendered OTP flows are untouched. Probe confirms
+  `condMed: false`, `uvpaa: true`, with the pass-5 Chrome identity/Client Hints unchanged.
+  Amazon's "Sign in with code" button remains server-rendered (`LoginWithOTPButton` comment
+  when the account is not eligible); no fake UI is injected.
+
+### Extension folder sync (`src/main/extension-files.js`)
+
+- `copyDirSafe()` walks once with `readdirSync({ withFileTypes: true })` (no per-file
+  `fs.cpSync` filter/`lstatSync`), skips symlinks, enforces the 25,000-file / 512 MB limits,
+  and copies via `fs.copyFileSync` (preserves mtime on Windows).
+- `replaceDirFromSource()` for an existing destination runs `syncDirectoryInPlace()`:
+  pre-scans and validates the source, scans the destination, creates missing directories,
+  deletes obsolete files/dirs, and copies only added/changed files (size + mtime comparison)
+  atomically per file via temp sibling + rename. Unchanged files are not rewritten. On any
+  in-place error it falls back to a full temp-folder copy + atomic swap. A destination that
+  does not exist is copied to a temp sibling then renamed.
+- Benchmarks on real Chrome extension folders: replacing existing AdGuard 161.2 MB / 272 files
+  689.8 → **35.9 ms** (19.2x); Ad Ghost 31 MB / 206 files 324.7 → **15.7 ms** (20.7x). Cold
+  first copy (destination absent) is 515.9 → 435.7 ms (1.18x) / 271.2 → 243.3 ms (1.11x).
+
+### Chrome metadata cache and omnibox search (`src/main/chrome-import.js`, `src/main/chrome-sync.js`, `src/main/store.js`)
+
+- `chrome-import.js` has a bounded 96-entry stat-keyed JSON LRU cache (`fileStamp` =
+  `mtimeMs:ctimeMs:size:ino`; writes invalidate automatically) used by `chrome-import` and
+  `chrome-sync` (sync state, bookmark files, prefs). `parseJsonFile(file, knownStamp)` lets
+  callers pass an already-fetched stat to avoid a second syscall.
+- `readChromeExtensionsForProfile()` caches the extracted extension metadata per
+  profile/name keyed by one `Secure Preferences` stat in the normal case (falling back to
+  `Preferences` stamp only if the secure file is absent/unreadable), returning shallow copies.
+  Measured 1000-call loop on the real profile: `readChromeExtensions` 1.7071 → **0.0191 ms/call**
+  (89.4x), `readChromeExtensionsForProfile` 1.7525 → **0.0189 ms/call** (92.7x),
+  `readBookmarksFile` 0.0834 → **0.0131 ms/call** (6.4x). Combined bookmark + extension
+  metadata lookup 1.8359 → **0.0320 ms/call** (57.4x). Not 185x; see README honest limits.
+- `Store` keeps precomputed lowercase history/bookmark arrays and a 64-entry query cache per
+  version; history search scans once into score buckets and stops when score-3 bucket is full;
+  bookmark search maintains a bounded top-K instead of sorting all matches. `updateHistoryTitle`
+  invalidates the history search cache without bumping `historyVersion`. Synthetic 5000-entry
+  history × 1000 queries: 1686.3 → **502.6 ms** (3.36x); 500 bookmarks: 50.1 → **27.0 ms** (1.86x).
+
+### Runtime memory (`src/main/main.js`)
+
+- `disable-features` now includes `SpareRendererForSitePerProcess`, removing Chromium's idle
+  spare renderer: same fixture at ~91 s dropped from 7 processes / 607.1 MB private / 1030.1 MB
+  WS to **6 processes / 544.0 MB private / 892.1 MB WS** (-10.4% private, -13.4% WS); at ~31 s
+  956.2 → **835.1 MB private** (-12.7%). Shell-ready stays in the same ~300–450 ms probe range.
+- `scheduleIdleMainGc()` lazily exposes V8 GC and runs it after DNR registration, extension
+  restore, and Chrome profile sync. A/B run with GC off: browser private at 16 s 325.7 → 307.3
+  MB (-18.4 MB transient startup heap); at steady state (~91 s) 206.5 vs 206.4 MB (no
+  difference). `RATTLE_DISABLE_MAIN_GC=1` disables it.
+- Remaining limit: extension service workers still create a temporary ~1.0–1.1 GB startup
+  peak for ~40–60 s before Chromium idles them out; Electron exposes no API to stop extension
+  service workers early. Literal 8x RAM reduction is not achievable on the Electron runtime.

@@ -235,6 +235,27 @@ const tabRegistry = new Map(); // webContents.id -> { controller, tab }
 const configuredSessions = new WeakSet();
 let dnrEngineInstance = null;
 
+let mainGcTimer = null;
+function requestMainGc() {
+  if (process.env.RATTLE_DISABLE_MAIN_GC === '1') return;
+  try {
+    const v8 = require('node:v8');
+    const vm = require('node:vm');
+    v8.setFlagsFromString('--expose_gc');
+    const gc = vm.runInNewContext('gc');
+    if (typeof gc === 'function') gc();
+  } catch { /* GC hook unavailable */ }
+}
+function scheduleIdleMainGc(delay = 900) {
+  if (process.env.RATTLE_DISABLE_MAIN_GC === '1') return;
+  if (mainGcTimer) clearTimeout(mainGcTimer);
+  mainGcTimer = setTimeout(() => {
+    mainGcTimer = null;
+    requestMainGc();
+  }, delay);
+  if (mainGcTimer.unref) mainGcTimer.unref();
+}
+
 function ensureDnrEngine() {
   if (!dnrEngineInstance) {
     const { DnrEngine } = require('./dnr-engine');
@@ -255,9 +276,11 @@ function dnrRegisterExtension(dir, loaded, meta) {
   try {
     const engine = ensureDnrEngine();
     engine.install(session.fromPartition(PERSIST_PARTITION));
-    engine.registerExtension(dir, loaded, meta).catch((error) => {
-      console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
-    });
+    engine.registerExtension(dir, loaded, meta)
+      .then(() => scheduleIdleMainGc())
+      .catch((error) => {
+        console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
+      });
   } catch (error) {
     console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
   }
@@ -1771,6 +1794,7 @@ async function syncChromeProfileNow(options = {}) {
       // always leaves the "Checking…" state and re-enables Sync now.
       chromeSyncInFlight = null;
       if (needsFinalBroadcast) broadcastInternalData();
+      scheduleIdleMainGc(1200);
     }
   })();
   chromeSyncInFlight = run;
@@ -3745,7 +3769,53 @@ class BrowserWindowController {
     }
   }
 
+  mediaElementAction(tab, params, action) {
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return;
+    const x = Number(params.x) || 0;
+    const y = Number(params.y) || 0;
+    const script = `(() => {
+      const x = ${JSON.stringify(x)};
+      const y = ${JSON.stringify(y)};
+      const media = [...document.querySelectorAll('video,audio')].find((el) => {
+        const r = el.getBoundingClientRect();
+        const inRect = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        return inRect || el === document.activeElement;
+      }) || document.querySelector('video,audio');
+      if (!media) return false;
+      const action = ${JSON.stringify(String(action || ''))};
+      if (action === 'toggle-controls') {
+        media.controls = !media.controls;
+      } else if (action === 'toggle-loop') {
+        media.loop = !media.loop;
+      } else if (action === 'toggle-mute') {
+        media.muted = !media.muted;
+      } else if (action === 'picture-in-picture' && typeof media.requestPictureInPicture === 'function') {
+        if (document.pictureInPictureElement === media) {
+          if (document.exitPictureInPicture) document.exitPictureInPicture().catch(() => {});
+        } else {
+          media.requestPictureInPicture().catch(() => {});
+        }
+      }
+      return true;
+    })()`;
+    try { tab.wc.executeJavaScript(script, true).catch(() => {}); } catch { /* ignore */ }
+  }
+
   showPageContextMenu(tab, params) {
+    // A native menu popup is exclusive in Chrome. Some Chromium surfaces can
+    // emit context-menu more than once for the same click (for example a
+    // <video> nested in a player overlay); always close any existing popup and
+    // ignore an identical duplicate event arriving in the same click.
+    const now = Date.now();
+    const menuKey = `${tab && tab.id}:${params.x}:${params.y}`;
+    if (this._pageContextMenuKey === menuKey && now - this._pageContextMenuAt < 160) return;
+    this._pageContextMenuAt = now;
+    this._pageContextMenuKey = menuKey;
+    try {
+      if (this._pageContextMenu) this._pageContextMenu.closePopup(this.win);
+    } catch { /* previous menu already closed */ }
+    this._pageContextMenu = null;
+
     const template = [];
     const hasLink = Boolean(params.linkURL);
     // params.linkURL comes from page content, so it must pass the same
@@ -3757,6 +3827,7 @@ class BrowserWindowController {
     const isImage = params.mediaType === 'image' && srcAllowed;
     const isAudio = params.mediaType === 'audio' && srcAllowed;
     const isVideo = params.mediaType === 'video' && srcAllowed;
+    const mediaFlags = params.mediaFlags || {};
     if (isImage) {
       // Chrome's image menu also includes Save image as… and Copy image.
       template.push(
@@ -3765,7 +3836,7 @@ class BrowserWindowController {
         { label: 'Copy image', click: () => { try { if (tab.wc && !tab.wc.isDestroyed()) tab.wc.copyImageAt(params.x, params.y); } catch { /* ignore */ } } },
         { label: 'Copy image address', click: () => clipboard.writeText(srcUrl) },
         {
-          label: 'Search image with Google Lens',
+          label: 'Search image with Google',
           click: () => this.createTab({ url: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(srcUrl)}`, activate: true, blockAudibleAutoplay: true }),
         },
         { type: 'separator' },
@@ -3776,8 +3847,19 @@ class BrowserWindowController {
         { label: `Open ${kind} in new tab`, enabled: srcAllowed, click: () => { if (srcAllowed) this.createTab({ url: srcUrl, activate: false, background: true, blockAudibleAutoplay: true }); } },
         { label: `Save ${kind} as…`, enabled: srcAllowed, click: () => this.downloadUrlWithPrompt(tab, srcUrl) },
         { label: `Copy ${kind} address`, click: () => clipboard.writeText(srcUrl) },
-        { type: 'separator' },
       );
+      // Match Chrome's media items: playback/controls options appear only
+      // when the element supports them, and stay compact so the menu never
+      // overflows the screen and turns into a scrolling "more options" panel.
+      if (mediaFlags.canToggleControls) {
+        template.push({ label: mediaFlags.isControlsVisible ? 'Hide all controls' : 'Show all controls', click: () => this.mediaElementAction(tab, params, 'toggle-controls') });
+        template.push({ label: mediaFlags.isLooping ? 'Unloop' : 'Loop', click: () => this.mediaElementAction(tab, params, 'toggle-loop') });
+        if (isVideo) template.push({ label: 'Picture in picture', click: () => this.mediaElementAction(tab, params, 'picture-in-picture') });
+      }
+      if (mediaFlags.hasAudio) {
+        template.push({ label: mediaFlags.isMuted ? 'Unmute' : 'Mute', click: () => this.mediaElementAction(tab, params, 'toggle-mute') });
+      }
+      template.push({ type: 'separator' });
     }
     if (hasLink) {
       template.push(
@@ -3836,7 +3918,11 @@ class BrowserWindowController {
       { label: 'Inspect', enabled: Boolean(tab.wc), click: () => { if (tab.wc) tab.wc.openDevTools({ mode: 'detach' }); } },
     );
     const menu = Menu.buildFromTemplate(template);
-    menu.popup({ window: this.win });
+    this._pageContextMenu = menu;
+    menu.on('menu-will-close', () => {
+      if (this._pageContextMenu === menu) this._pageContextMenu = null;
+    });
+    menu.popup({ window: this.win, callback: () => { if (this._pageContextMenu === menu) this._pageContextMenu = null; } });
   }
 
   // ----- find in page -----
@@ -5676,6 +5762,9 @@ app.commandLine.appendSwitch('disable-features', [
   'GlobalMediaControls',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
+  // Don't keep an idle spare renderer warm; saves ~60-80 MB per window while
+  // new tabs still reuse the process-per-site renderer pool.
+  'SpareRendererForSitePerProcess',
   // Keep the visible window painting when another app covers it so Discord/
   // window screen shares do not go black when the user tabs out. Background
   // tabs are still throttled per-WebContents and renderer priorities stay
@@ -5897,7 +5986,10 @@ if (!gotLock) {
       restoreExtensionsStarted = true;
       restorePersistedExtensions()
         .catch((error) => console.warn('[extensions] restore failed:', error.message))
-        .finally(() => resolveRestoreExtensions());
+        .finally(() => {
+          resolveRestoreExtensions();
+          scheduleIdleMainGc(1200);
+        });
     };
     nativeTheme.on('updated', () => {
       for (const controller of controllers) {

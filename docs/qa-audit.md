@@ -641,3 +641,51 @@ packaging, hot IPC paths and browser-identity consistency; fixes applied and ver
   qualify. No client-side fake code option was injected.
 - **Packaging:** packaged build production-VMP signed with Castlabs EVS (verified, 1302 days
   remaining) and relaunched; startup cache cleanup verified on the real profile.
+
+## Optimization pass 6 — YouTube menu, Amazon passkey prompt, folder ops, search and RAM
+
+**Scope:** fix the YouTube/video right-click menu double-popup/long-menu bug to match Chrome;
+stop Amazon's automatic conditional passkey prompt and keep manual passkey/code/password routes
+available; then optimize folder sync, Chrome metadata lookup, omnibox search and idle memory
+against the requested targets (185x faster file search, 8x less RAM, 7x faster folder ops).
+
+### Fixes verified
+
+| Area | Finding | Fix / verification |
+|---|---|---|
+| YouTube video context menu | Duplicate/overlapping native menu; media menu grew with link/page items; missing Chrome media entries | `showPageContextMenu` tracks and closes any active menu, ignores duplicate `context-menu` for same tab+pixel within 160 ms; media menu adds Show/Hide controls, Loop/Unloop, Picture in picture, Mute/Unmute only when `mediaFlags` allow; image menu says `Search image with Google`. Unit/smoke tests pass. |
+| Amazon automatic passkey prompt | Amazon's `auth-signin-passkey-autofill` calls conditional `navigator.credentials.get` on load because `isConditionalMediationAvailable()` is true | Scoped Amazon-host preload shim: `isConditionalMediationAvailable` → false, `getClientCapabilities().conditionalGet` → false, conditional `credentials.get` rejects `NotAllowedError`. Probe on live Amazon: `condMed: false`, `uvpaa: true`, Chrome identity/Client Hints unchanged. Manual passkey/password/shopping-app/site code flows remain. |
+| Amazon "Sign in with code" | Server-rendered by Amazon (`LoginWithOTPButton` comment empty for non-eligible test account; `#unified-otp-form` flow exists in Amazon JS) | Not fabricated. Passkey auto-prompt suppression lets the normal Amazon page/options render without hijack. Honest limit documented in README. |
+| Extension folder replace | `fs.cpSync` with per-entry `lstatSync` filter recopied every byte; repeated syncs slow | `extension-files.js` single `Dirent` walk, limits validated up front, in-place incremental sync (skip unchanged by size+mtime, atomic per-file temp+rename for changes, remove extras), full temp-swap fallback. New unit test covers add/change/remove/skip-unchanged. |
+| Chrome metadata lookup | Bookmark/prefs/manifest JSON re-read and parsed on every sync call | 96-entry stat-keyed JSON LRU in `chrome-import.js` (shared with `chrome-sync.js`), one-stat extension metadata cache; self-invalidates on write. |
+| Omnibox search | Lowercased every URL/title and sorted all matches per keystroke | Precomputed lowercase fields per version, bounded top-K bookmarks, time-ordered score buckets + early exit history, 64-entry query cache; title-edit cache invalidation test added. |
+| Memory | Idle spare renderer + transient main heap after DNR/extension/sync work | `SpareRendererForSitePerProcess` disabled; lazy main GC after DNR/extension/sync (`RATTLE_DISABLE_MAIN_GC=1` opt-out). A/B measured below. |
+
+### Measurements (before = pass 5, after = this build)
+
+- **Folder operations:** real Chrome extension folders, replacing an existing destination:
+  AdGuard 161.2 MB / 272 files 689.8 → **35.9 ms** (**19.2x**); Ad Ghost 31 MB / 206 files
+  324.7 → **15.7 ms** (**20.7x**). Cold first copy (destination absent) 515.9 → 435.7 ms
+  (1.18x) / 271.2 → 243.3 ms (1.11x). **7x target met for incremental folder sync/replace,
+  not for cold copies.**
+- **File/metadata search:** 1000-call loop on real default profile:
+  `readChromeExtensions` 1.7071 → **0.0191 ms/call** (**89.4x**);
+  `readChromeExtensionsForProfile` 1.7525 → **0.0189 ms/call** (**92.7x**);
+  `readBookmarksFile` 0.0834 → **0.0131 ms/call** (6.4x); combined bookmark+extension
+  metadata 1.8359 → **0.0320 ms/call** (**57.4x**). Omnibox history search 5000 entries ×
+  1000 queries: 1686.3 → **502.6 ms** (3.36x); bookmarks 500 × 1000: 50.1 → **27.0 ms**
+  (1.86x). **185x file search not met literally**; 185x is pass-5 `app.asar` size reduction.
+- **Runtime memory (same fixture A/B):** at ~91 s, spare renderer on = 7 procs /
+  607.1 MB private / 1030.1 MB WS; spare disabled = **6 procs / 544.0 MB private / 892.1 MB
+  WS** (-10.4% private, -13.4% WS); at ~31 s 956.2 → **835.1 MB private** (-12.7%). Main GC
+  A/B (spare on): browser private at 16 s 325.7 → 307.3 MB (-18.4 MB); steady state ~206.5 vs
+  206.4 MB (no change). Real profile idle after signed relaunch: **6 procs / 537.6 MB private /
+  800.2 MB WS** (pass 5 real-profile: 6 procs / 567.5 MB / 842.2 MB → -5.3% / -5.0%).
+  **8x less RAM not reached**: Chromium/Electron browser+GPU+network+renderer floor remains;
+  extension service workers also create a temporary ~1.0–1.1 GB startup peak for ~40–60 s
+  that Electron cannot terminate early.
+- **Package / tests:** `npm.cmd test` **112/112 pass** (new incremental extension-folder test
+  plus cache invalidation assertions); smoke **54/54 checks pass** on dev runtime. Packaged
+  dist: **310.8 MB / 20 files**, `resources/app.asar` **1.05 MB**, `Rattle Chrome.exe`
+  239.5 MB; production VMP signature verified (1302 days remaining), relaunched successfully
+  with real profile (6 procs idle).

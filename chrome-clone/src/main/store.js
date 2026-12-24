@@ -189,6 +189,10 @@ class Store {
     this._historyNewest = newest;
     this._historySorted = null;
     this._historySortedVersion = -1;
+    this._historySearch = null;
+    this._historySearchVersion = -1;
+    this._historyQueryCache = new Map();
+    this._historyQueryCacheVersion = -1;
   }
 
   _historyIndex() {
@@ -200,12 +204,20 @@ class Store {
     this._historyByUrl = null;
     this._historySorted = null;
     this._historySortedVersion = -1;
+    this._historySearch = null;
+    this._historySearchVersion = -1;
+    this._historyQueryCache = new Map();
+    this._historyQueryCacheVersion = -1;
     this.historyVersion += 1;
   }
 
   _resetBookmarkIndex() {
     this._bookmarkByUrl = null;
     this._bookmarkIndexVersion = -1;
+    this._bookmarkSearch = null;
+    this._bookmarkSearchVersion = -1;
+    this._bookmarkQueryCache = new Map();
+    this._bookmarkQueryCacheVersion = -1;
   }
 
   load() {
@@ -404,6 +416,11 @@ class Store {
     const entry = this._historyIndex().get(url);
     if (entry && entry.title !== title) {
       entry.title = title;
+      // Invalidate the normalized search fields without bumping historyVersion
+      // (title updates should not invalidate the whole sorted history view).
+      this._historySearchVersion = -1;
+      this._historyQueryCache = new Map();
+      this._historyQueryCacheVersion = -1;
       this.save();
     }
   }
@@ -429,28 +446,75 @@ class Store {
     this.save();
   }
 
-  searchHistory(query, limit = 8) {
-    const q = String(query || '').toLowerCase().trim();
+  _historySearchIndex() {
     if (!this._historySorted || this._historySortedVersion !== this.historyVersion) {
       this._historySorted = [...this.data.history].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
       this._historySortedVersion = this.historyVersion;
     }
-    const sorted = this._historySorted;
-    if (!q) return sorted.slice(0, limit);
-    if (!q) return sorted.slice(0, limit);
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const scored = [];
-    for (const entry of sorted) {
-      const url = entry.url.toLowerCase();
-      const title = String(entry.title || '').toLowerCase();
-      let score = 0;
-      if (url.startsWith(q) || title.startsWith(q)) score = 3;
-      else if (url.includes(q) || title.includes(q)) score = 2;
-      else if (tokens.every((token) => url.includes(token) || title.includes(token))) score = 1;
-      if (score > 0) scored.push({ entry, score });
+    if (!this._historySearch || this._historySearchVersion !== this.historyVersion) {
+      const entries = this._historySorted;
+      const urls = new Array(entries.length);
+      const titles = new Array(entries.length);
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        urls[i] = String(entry.url || '').toLowerCase();
+        titles[i] = String(entry.title || '').toLowerCase();
+      }
+      this._historySearch = { entries, urls, titles };
+      this._historySearchVersion = this.historyVersion;
     }
-    scored.sort((a, b) => b.score - a.score || b.entry.lastVisitTime - a.entry.lastVisitTime);
-    return scored.slice(0, limit).map((item) => item.entry);
+    return this._historySearch;
+  }
+
+  searchHistory(query, limit = 8) {
+    const q = String(query || '').toLowerCase().trim();
+    const index = this._historySearchIndex();
+    const sorted = index.entries;
+    if (!q) return sorted.slice(0, limit);
+    if (this._historyQueryCacheVersion !== this.historyVersion) {
+      this._historyQueryCache = new Map();
+      this._historyQueryCacheVersion = this.historyVersion;
+    }
+    const cacheKey = `${q}\u0000${limit}`;
+    const cached = this._historyQueryCache.get(cacheKey);
+    if (cached) return cached.slice();
+    const tokens = q.indexOf(' ') >= 0 ? q.split(/\s+/).filter(Boolean) : null;
+    const urls = index.urls;
+    const titles = index.titles;
+    const s3 = [];
+    const s2 = [];
+    const s1 = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      const url = urls[i];
+      const title = titles[i];
+      if (url.startsWith(q) || title.startsWith(q)) {
+        s3.push(sorted[i]);
+        // Entries are ordered newest-first and score 3 is the maximum, so a
+        // full score-3 bucket already is the final top `limit`.
+        if (s3.length >= limit) break;
+      } else if (url.includes(q) || title.includes(q)) {
+        s2.push(sorted[i]);
+      } else if (tokens && tokens.length > 1) {
+        let all = true;
+        for (let t = 0; t < tokens.length; t += 1) {
+          const token = tokens[t];
+          if (!url.includes(token) && !title.includes(token)) {
+            all = false;
+            break;
+          }
+        }
+        if (all) s1.push(sorted[i]);
+      }
+    }
+    const out = [];
+    for (let i = 0; i < s3.length && out.length < limit; i += 1) out.push(s3[i]);
+    for (let i = 0; i < s2.length && out.length < limit; i += 1) out.push(s2[i]);
+    for (let i = 0; i < s1.length && out.length < limit; i += 1) out.push(s1[i]);
+    this._historyQueryCache.set(cacheKey, out);
+    if (this._historyQueryCache.size > 64) {
+      this._historyQueryCache.delete(this._historyQueryCache.keys().next().value);
+    }
+    return out.slice();
   }
 
   // ---------- Bookmarks ----------
@@ -563,18 +627,76 @@ class Store {
     return item;
   }
 
+  _bookmarkSearchIndex() {
+    if (!this._bookmarkSearch || this._bookmarkSearchVersion !== this.collectionsVersion) {
+      const items = Array.isArray(this.data.bookmarks) ? this.data.bookmarks : [];
+      const urls = new Array(items.length);
+      const titles = new Array(items.length);
+      const dates = new Array(items.length);
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i] || {};
+        urls[i] = String(item.url || '').toLowerCase();
+        titles[i] = String(item.title || '').toLowerCase();
+        dates[i] = Number(item.dateAdded) || 0;
+      }
+      this._bookmarkSearch = { items, urls, titles, dates };
+      this._bookmarkSearchVersion = this.collectionsVersion;
+    }
+    return this._bookmarkSearch;
+  }
+
   searchBookmarks(query, limit = 5) {
     const q = String(query || '').toLowerCase().trim();
-    if (!q) return this.data.bookmarks.slice(0, limit);
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const matches = [];
-    for (const item of this.data.bookmarks) {
-      const url = String(item.url || '').toLowerCase();
-      const title = String(item.title || '').toLowerCase();
-      if (tokens.every((token) => url.includes(token) || title.includes(token))) matches.push(item);
+    const index = this._bookmarkSearchIndex();
+    if (!q) return index.items.slice(0, limit);
+    if (this._bookmarkQueryCacheVersion !== this.collectionsVersion) {
+      this._bookmarkQueryCache = new Map();
+      this._bookmarkQueryCacheVersion = this.collectionsVersion;
     }
-    matches.sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
-    return matches.slice(0, limit);
+    const cacheKey = `${q}\u0000${limit}`;
+    const cached = this._bookmarkQueryCache.get(cacheKey);
+    if (cached) return cached.slice();
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const urls = index.urls;
+    const titles = index.titles;
+    const dates = index.dates;
+    const items = index.items;
+    // Keep only the top `limit` results in sorted order instead of sorting
+    // every match (limit is small; insertion is bounded by limit).
+    const best = [];
+    const better = (dateA, idxA, dateB, idxB) => dateA > dateB || (dateA === dateB && idxA < idxB);
+    for (let i = 0; i < items.length; i += 1) {
+      const url = urls[i];
+      const title = titles[i];
+      let matched = true;
+      for (let t = 0; t < tokens.length; t += 1) {
+        const token = tokens[t];
+        if (!url.includes(token) && !title.includes(token)) {
+          matched = false;
+          break;
+        }
+      }
+      if (!matched) continue;
+      const date = dates[i];
+      if (best.length === limit) {
+        const last = best[best.length - 1];
+        if (!better(date, i, dates[last], last)) continue;
+      }
+      let pos = best.length;
+      while (pos > 0) {
+        const prev = best[pos - 1];
+        if (!better(date, i, dates[prev], prev)) break;
+        pos -= 1;
+      }
+      best.splice(pos, 0, i);
+      if (best.length > limit) best.pop();
+    }
+    const out = best.map((idx) => items[idx]);
+    this._bookmarkQueryCache.set(cacheKey, out);
+    if (this._bookmarkQueryCache.size > 64) {
+      this._bookmarkQueryCache.delete(this._bookmarkQueryCache.keys().next().value);
+    }
+    return out.slice();
   }
 
   // ---------- Downloads ----------

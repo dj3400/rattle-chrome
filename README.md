@@ -335,6 +335,97 @@ What changed in this pass:
   code sign-in show the same password page DOM in Chrome and Rattle. Sign-in through the page
   remains functional with the corrected identity; users whose account is passwordless should
   receive Amazon's normal code flow after entering their email.
+- **Automatic passkey prompt fixed (pass 6):** Amazon's passkey-first autofill script is
+  disabled from opening conditional WebAuthn automatically on Amazon hosts; see
+  "Optimization pass 6" below.
+
+### Optimization pass 6 — context menus, Amazon passkey autofill, folder ops and memory
+
+Measured on the same machine and real Chrome profile (`Default`, 9 user extensions,
+241 bookmarks) unless noted. Before values are the pass-5 code; after values are this build.
+
+| Area | Before | After | Change |
+|---|---|---|---|
+| Replace existing extension folder — AdGuard 161.2 MB / 272 files | 689.8 ms | **35.9 ms** | **19.2x faster** |
+| Replace existing extension folder — Ad Ghost 31 MB / 206 files | 324.7 ms | **15.7 ms** | **20.7x faster** |
+| Cold first copy (dest absent), AdGuard / Ghost | 515.9 / 271.2 ms | **435.7 / 243.3 ms** | 1.18x / 1.11x faster |
+| Read Chrome extension metadata (`readChromeExtensions`, 1000 calls) | 1.7071 ms/call | **0.0191 ms/call** | **89.4x faster** |
+| Read Chrome extension metadata (single profile, 1000 calls) | 1.7525 ms/call | **0.0189 ms/call** | **92.7x faster** |
+| Read Chrome bookmark file (`readBookmarksFile`, 1000 calls) | 0.0834 ms/call | **0.0131 ms/call** | 6.4x faster |
+| Combined Chrome bookmark + extension metadata lookup | 1.8359 ms/call | **0.0320 ms/call** | **57.4x faster** |
+| Omnibox history search — 5000 entries × 1000 queries | 1686.3 ms | **502.6 ms** | 3.36x faster |
+| Omnibox bookmark search — 500 entries × 1000 queries | 50.1 ms | **27.0 ms** | 1.86x faster |
+| Fresh-fixture idle memory at ~91 s (same fixture, 9 extensions) | 607.1 MB private / 1030.1 MB WS, 7 procs | **544.0 MB private / 892.1 MB WS, 6 procs** | **-10.4% private / -13.4% WS** (-63.1 MB private) |
+| Fresh-fixture memory at ~31 s | 956.2 MB private | **835.1 MB private** | -12.7% |
+
+What changed in this pass:
+
+- **YouTube / page right-click menu:** `showPageContextMenu` now closes any existing native
+  popup, ignores duplicate `context-menu` events from the same click (same tab + pixel within
+  160 ms), and builds Chrome-style media entries only when the element supports them: media
+  `Open/Save/Copy address`, `Show all controls` / `Hide all controls`, `Loop` / `Unloop`,
+  `Picture in picture`, `Mute` / `Unmute` (executed on the video under the cursor), plus the
+  existing link, editable, selection and page items. Image search is labelled `Search image
+  with Google` like Chrome. The compact menu no longer grows into a second scrolling
+  "more options" panel on a YouTube video, and duplicate popups are suppressed.
+- **Amazon passkey auto-prompt fixed (scoped to Amazon hosts):** Amazon's
+  `auth-signin-passkey-autofill` controller arms conditional WebAuthn on page load when
+  `PublicKeyCredential.isConditionalMediationAvailable()` is true, which opened the OS
+  "Sign in with passkey" prompt and hid Amazon's normal password/code choices. On
+  `amazon.*` hosts only, the preload now makes `isConditionalMediationAvailable()` resolve
+  `false`, reports `conditionalGet: false` in `getClientCapabilities()`, and rejects
+  `navigator.credentials.get({ mediation: 'conditional' })` with `NotAllowedError`. Explicit
+  passkey buttons still work (`isUserVerifyingPlatformAuthenticatorAvailable()` stays `true`);
+  the page can use its normal email/password and server-rendered code options without an
+  automatic passkey prompt. Verified with the Amazon feature probe: `condMed: false`,
+  `uvpaa: true`, Chrome identity/Client Hints intact.
+- **Folder operations:** `extension-files.js` replaces `fs.cpSync` + per-entry `lstatSync`
+  filter with a single `Dirent` walk and an in-place incremental sync for existing extension
+  folders: unchanged files are skipped by size + mtime, changed files are copied atomically via
+  temp sibling + rename, obsolete files/directories are removed, and source limits
+  (25,000 files / 512 MB, symlinks skipped) are validated before touching the destination. If
+  the in-place pass fails it falls back to a complete temp-folder replacement.
+- **File/metadata search and omnibox search:** `chrome-import.js` parses Chrome JSON files
+  through a stat-keyed LRU cache (stat includes mtime/ctime/size/inode, so Chrome writes
+  self-invalidate) and caches per-profile extension metadata with a single stat on `Secure
+  Preferences` in the normal case; `chrome-sync.js` uses the same cache. `Store` precomputes
+  lowercase history/bookmark fields per version, avoids re-sorting every match (bounded top-K
+  for bookmarks; time-ordered score buckets with early exit for history), and memoizes recent
+  queries (64 entries, cleared on mutation/version bump). Title edits invalidate the history
+  search cache without bumping the history version.
+- **Memory:** added `SpareRendererForSitePerProcess` to `disable-features`, removing the idle
+  spare renderer (7 → 6 processes at idle; ~60 MB private saved in the fixture). Added a lazy
+  main-process V8 GC trigger (`v8.setFlagsFromString('--expose_gc')` + `vm` gc) scheduled
+  after DNR ruleset compilation, extension restore, and Chrome sync; it trims transient startup
+  heap (browser private at 16 s: 325.7 → 307.3 MB in the A/B run; no difference at steady
+  state). `RATTLE_DISABLE_MAIN_GC=1` opts out.
+
+### Honest limits of the pass-6 benchmark targets
+
+- **7x faster folder operations: met for incremental sync/replace** (19–21x on existing
+  extension folders). A **cold first copy** (no destination) is only 1.1–1.2x faster because
+  the bytes still have to be written; it is not 7x.
+- **185x faster file search: not met literally.** The fastest measured file-metadata lookup
+  improved **~93x** (`readChromeExtensionsForProfile` 1.75 ms → 0.019 ms) and combined
+  bookmark + extension metadata lookup improved **~57x**; omnibox history search improved
+  3.4x cold on a 5,000-entry synthetic history (plus query-cache hits). The 185x figure from
+  pass 5 is the `app.asar` **size** reduction (192.1 MB → 1.04 MB), not search speed. A literal
+  185x search would need a precomputed inverted index whose build time/memory cost outweighs
+  the benefit on real profiles (355 history entries) and conflicts with the RAM goal.
+- **8x less RAM: not reached.** Pass 6 reduces same-fixture idle private memory by 10.4%
+  (63 MB) and working set by 13.4%, plus trims transient startup heap, but Chromium/Electron's
+  browser, GPU, network and renderer floor still dominates (544 MB private / 892 MB WS idle
+  in the 9-extension fixture). A literal 8x reduction would require replacing Chromium/Electron.
+- Extension service workers still cause a temporary startup memory peak (~1.0–1.1 GB for
+  ~40–60 s with 8 enabled extensions) before Chromium's idle timeout stops them; the DNR ad
+  blocker engine stays in the main process, but Electron exposes no API to terminate extension
+  service workers early. This is a remaining opportunity, not a solved limit.
+- **"Sign in with code" on Amazon remains server-gated.** Rattle now suppresses the automatic
+  passkey prompt so Amazon's normal flow is reachable, but if Amazon does not render its
+  one-time-code button for an account, Rattle does not fabricate or inject one. The test
+  account's password-page DOM still matches Chrome (empty server-side
+  `LoginWithOTPButton` placeholders), and manual passkey/shopping-app/password sign-in remain
+  available.
 
 ## Screenshots
 

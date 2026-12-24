@@ -168,9 +168,13 @@ if (/^https?:$/.test(window.location.protocol)) {
       else if (build > 0) chromePlatformVersion = '10.0.0';
     }
   } catch { /* keep default */ }
+  let isAmazonHost = false;
+  try {
+    isAmazonHost = /(^|\.)amazon\.[a-z.]+$/i.test(String(window.location.hostname || ''));
+  } catch { /* ignore */ }
   try {
     contextBridge.executeInMainWorld({
-      func: (uaFullVersion, uaMajorVersion, platformVersion) => {
+      func: (uaFullVersion, uaMajorVersion, platformVersion, amazonHost) => {
         try {
           // Keep in sync with CHROME_COMPAT_BRANDS in main.js and the GREASE
           // brand the bundled Chromium runtime emits natively ("Not:A-Brand";v="8").
@@ -216,6 +220,56 @@ if (/^https?:$/.test(window.location.protocol)) {
             enumerable: true,
             get() { return languages; },
           });
+          if (amazonHost) {
+            // Amazon's passkey-first sign-in arms conditional WebAuthn
+            // autofill on page load, which opens the OS "Sign in with a
+            // passkey" prompt before the user can choose password or code.
+            // Disable only conditional mediation on Amazon hosts: explicit
+            // passkey buttons still work, while the page falls back to its
+            // normal email/password and server-rendered code options.
+            try {
+              const credProto = window.CredentialsContainer && window.CredentialsContainer.prototype;
+              const nativeGet = credProto && credProto.get;
+              if (credProto && typeof nativeGet === 'function') {
+                Object.defineProperty(credProto, 'get', {
+                  configurable: true,
+                  writable: true,
+                  value: function patchedCredentialsGet(options) {
+                    if (options && options.mediation === 'conditional') {
+                      return Promise.reject(new DOMException('Conditional passkey autofill is disabled', 'NotAllowedError'));
+                    }
+                    return nativeGet.apply(this, arguments);
+                  },
+                });
+              }
+            } catch { /* keep native credentials */ }
+            try {
+              if (typeof window.PublicKeyCredential !== 'undefined') {
+                Object.defineProperty(window.PublicKeyCredential, 'isConditionalMediationAvailable', {
+                  configurable: true,
+                  writable: true,
+                  value: () => Promise.resolve(false),
+                });
+              }
+            } catch { /* keep native conditional mediation check */ }
+            try {
+              if (typeof window.PublicKeyCredential !== 'undefined' && typeof window.PublicKeyCredential.getClientCapabilities === 'function') {
+                const nativeCapabilities = window.PublicKeyCredential.getClientCapabilities;
+                Object.defineProperty(window.PublicKeyCredential, 'getClientCapabilities', {
+                  configurable: true,
+                  writable: true,
+                  value: async function patchedClientCapabilities() {
+                    try {
+                      const caps = await nativeCapabilities.call(window.PublicKeyCredential);
+                      return Object.assign({}, caps || {}, { conditionalGet: false });
+                    } catch {
+                      return { conditionalGet: false };
+                    }
+                  },
+                });
+              }
+            } catch { /* keep native capability report */ }
+          }
           const chrome = window.chrome || {};
           if (!chrome.app) {
             chrome.app = {
@@ -249,7 +303,7 @@ if (/^https?:$/.test(window.location.protocol)) {
           window.chrome = chrome;
         } catch { /* page may have frozen navigator */ }
       },
-      args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion],
+      args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion, isAmazonHost],
     });
   } catch {
     // executeInMainWorld unavailable: let main.js fall back to injecting on

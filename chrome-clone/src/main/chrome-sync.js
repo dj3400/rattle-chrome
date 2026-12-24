@@ -42,13 +42,11 @@ const DEFAULT_ROOT_GUIDS = {
   synced: '4cf2e351-0e85-532b-bb37-df045d8f8d0f',
 };
 
+// Stat-keyed JSON cache shared with chrome-import: Chrome's bookmark/prefs
+// files are large and re-read on every sync tick even when unchanged. The
+// stat stamp makes the cache self-invalidating whenever Chrome writes a file.
 function parseJsonFile(file) {
-  try {
-    if (!fs.existsSync(file)) return null;
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return null;
-  }
+  return chromeImport.parseJsonFile(file);
 }
 
 function stateSignature(bookmarks, extensions) {

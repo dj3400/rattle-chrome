@@ -65,13 +65,45 @@ function parseChromeTimestamp(value) {
   }
 }
 
-function parseJsonFile(file) {
+const JSON_CACHE_LIMIT = 96;
+const jsonParseCache = new Map();
+
+function fileStamp(file) {
   try {
-    if (!fs.existsSync(file)) return null;
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const stat = fs.statSync(file);
+    return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`;
   } catch {
+    return '';
+  }
+}
+
+function parseJsonFile(file, knownStamp = null) {
+  if (!file) return null;
+  const key = path.resolve(file);
+  const stamp = knownStamp || fileStamp(key);
+  if (!stamp) {
+    jsonParseCache.delete(key);
     return null;
   }
+  const cached = jsonParseCache.get(key);
+  if (cached && cached.stamp === stamp) {
+    // Refresh LRU position without rebuilding the parsed object.
+    jsonParseCache.delete(key);
+    jsonParseCache.set(key, cached);
+    return cached.value;
+  }
+  let value = null;
+  try {
+    value = JSON.parse(fs.readFileSync(key, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    value = null;
+  }
+  jsonParseCache.delete(key);
+  jsonParseCache.set(key, { stamp, value });
+  if (jsonParseCache.size > JSON_CACHE_LIMIT) {
+    jsonParseCache.delete(jsonParseCache.keys().next().value);
+  }
+  return value;
 }
 
 function collectBookmarkNode(node, folder, out) {
@@ -143,11 +175,30 @@ function resolveExtensionSourceDir(profileDir, setting) {
   return path.resolve(profileDir, 'Extensions', raw);
 }
 
+const extensionResultCache = new Map();
+
 function readChromeExtensionsForProfile(profileDir, profileName = 'Default') {
-  const prefs = parseJsonFile(path.join(profileDir, 'Secure Preferences'))
-    || parseJsonFile(path.join(profileDir, 'Preferences'));
+  const secureFile = path.join(profileDir, 'Secure Preferences');
+  const prefsFile = path.join(profileDir, 'Preferences');
+  const cacheKey = `${profileDir}|${profileName}`;
+  // One stat is enough in the common case (Secure Preferences exists and is
+  // valid); only fall back to Preferences' stamp when that file is absent or
+  // unreadable.
+  const secureStamp = fileStamp(secureFile);
+  let prefs = secureStamp ? parseJsonFile(secureFile, secureStamp) : null;
+  let prefsStamp = '';
+  if (!prefs) {
+    prefsStamp = fileStamp(prefsFile);
+    prefs = prefsStamp ? parseJsonFile(prefsFile, prefsStamp) : null;
+  }
+  const stamp = `${secureStamp}|${prefsStamp}`;
+  const cached = extensionResultCache.get(cacheKey);
+  if (cached && cached.stamp === stamp) return cached.entries.map((entry) => ({ ...entry }));
   const settings = prefs && prefs.extensions && prefs.extensions.settings;
-  if (!settings || typeof settings !== 'object') return [];
+  if (!settings || typeof settings !== 'object') {
+    extensionResultCache.set(cacheKey, { stamp, entries: [] });
+    return [];
+  }
   const out = [];
   for (const [id, setting] of Object.entries(settings)) {
     if (!/^[a-p]{32}$/.test(id) || !setting || typeof setting !== 'object') continue;
@@ -161,21 +212,22 @@ function readChromeExtensionsForProfile(profileDir, profileName = 'Default') {
     if (!manifest) continue;
     // Chrome stores the localized manifest (resolved __MSG_* names) in
     // Secure Preferences; prefer that over the raw manifest.json placeholders.
-    const cached = setting.manifest && typeof setting.manifest === 'object' ? setting.manifest : {};
+    const cachedManifest = setting.manifest && typeof setting.manifest === 'object' ? setting.manifest : {};
     const disabled = Number(setting.state) === 0
       || (Array.isArray(setting.disable_reasons) && setting.disable_reasons.length > 0);
     out.push({
       id,
-      name: String(cached.name || manifest.name || id),
-      version: String(cached.version || manifest.version || ''),
-      description: String(cached.description || manifest.description || '').slice(0, 500),
+      name: String(cachedManifest.name || manifest.name || id),
+      version: String(cachedManifest.version || manifest.version || ''),
+      description: String(cachedManifest.description || manifest.description || '').slice(0, 500),
       enabled: !disabled,
       source: location === 4 ? 'unpacked' : 'store',
       sourceDir,
       profile: profileName,
     });
   }
-  return out;
+  extensionResultCache.set(cacheKey, { stamp, entries: out });
+  return out.map((entry) => ({ ...entry }));
 }
 
 function readChromeExtensions(profileDirs) {
@@ -273,6 +325,7 @@ async function importFromChrome({
 module.exports = {
   defaultChromeUserDataDir,
   listChromeProfiles,
+  parseJsonFile,
   parseChromeTimestamp,
   readBookmarksFile,
   readBookmarksData,

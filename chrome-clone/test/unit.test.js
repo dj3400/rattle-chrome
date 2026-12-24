@@ -18,6 +18,7 @@ const {
 const { Store } = require('../src/main/store');
 const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-protocol');
 const googleAccount = require('../src/main/google-account');
+const extensionFiles = require('../src/main/extension-files');
 
 test('resolveInput sends empty input to the New Tab page', () => {
   const result = resolveInput('   ');
@@ -177,6 +178,8 @@ test('store: history deduplicates, orders by recency, searches and removes', () 
     assert.equal(store.searchHistory('alpha page')[0].url, 'https://example.com/a');
     store.updateHistoryTitle('https://example.org/b', 'Beta renamed');
     assert.equal(store.data.history.find((entry) => entry.url === 'https://example.org/b').title, 'Beta renamed');
+    assert.equal(store.searchHistory('renamed')[0].url, 'https://example.org/b');
+    assert.equal(store.searchHistory('beta page').length, 0, 'cached history search invalidates on title update');
     store.removeHistory([alpha.id]);
     assert.equal(store.data.history.length, 1);
     store.clearHistory();
@@ -232,6 +235,8 @@ test('store: bookmarks add, deduplicate, update, search and remove', () => {
     assert.equal(store.searchBookmarks('alpha')[0].url, 'https://example.com/a');
     store.updateBookmark(first.id, { title: 'Alpha Prime', url: 'https://example.com/prime' });
     assert.equal(store.findBookmark('https://example.com/prime').title, 'Alpha Prime');
+    assert.equal(store.searchBookmarks('prime')[0].url, 'https://example.com/prime', 'cached bookmark search invalidates on edit');
+    assert.equal(store.searchBookmarks('alpha')[0].url, 'https://example.com/prime');
     assert.throws(() => store.updateBookmark(first.id, { title: 'Should Not Apply', url: 'javascript:alert(1)' }), /Cannot bookmark/);
     assert.equal(store.findBookmark('https://example.com/prime').title, 'Alpha Prime', 'rejected edit leaves title and URL untouched');
     store.removeBookmark(first.id);
@@ -239,6 +244,33 @@ test('store: bookmarks add, deduplicate, update, search and remove', () => {
     assert.equal(store.data.bookmarks.length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extension files: incremental replace updates, adds, removes and skips unchanged files', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-ext-files-'));
+  const src = path.join(root, 'src');
+  const dest = path.join(root, 'dest');
+  try {
+    fs.mkdirSync(path.join(src, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'manifest.json'), '{"manifest_version":3,"name":"Fixture","version":"1"}');
+    fs.writeFileSync(path.join(src, 'keep.js'), 'same');
+    fs.writeFileSync(path.join(src, 'change.js'), 'old');
+    fs.writeFileSync(path.join(src, 'sub', 'remove.js'), 'gone');
+    extensionFiles.replaceDirFromSource(src, dest);
+    assert.equal(fs.readFileSync(path.join(dest, 'change.js'), 'utf8'), 'old');
+    assert.equal(fs.existsSync(path.join(dest, 'sub', 'remove.js')), true);
+    const keepStat = fs.statSync(path.join(dest, 'keep.js'));
+    fs.writeFileSync(path.join(src, 'change.js'), 'new');
+    fs.rmSync(path.join(src, 'sub', 'remove.js'));
+    fs.writeFileSync(path.join(src, 'added.js'), 'added');
+    extensionFiles.replaceDirFromSource(src, dest);
+    assert.equal(fs.readFileSync(path.join(dest, 'change.js'), 'utf8'), 'new');
+    assert.equal(fs.readFileSync(path.join(dest, 'added.js'), 'utf8'), 'added');
+    assert.equal(fs.existsSync(path.join(dest, 'sub', 'remove.js')), false);
+    assert.equal(fs.statSync(path.join(dest, 'keep.js')).mtimeMs, keepStat.mtimeMs, 'unchanged file is not rewritten');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
