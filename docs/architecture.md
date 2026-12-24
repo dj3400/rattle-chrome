@@ -895,3 +895,49 @@ window.
 - Remaining limit: extension service workers still create a temporary ~1.0–1.1 GB startup
   peak for ~40–60 s before Chromium idles them out; Electron exposes no API to stop extension
   service workers early. Literal 8x RAM reduction is not achievable on the Electron runtime.
+
+## Optimization pass 7 — speed recovery, Chrome sync throttling and Amazon findings
+
+### Reverted pass-6 memory changes (`src/main/main.js`)
+
+- **Restored Chromium's spare renderer:** removed `SpareRendererForSitePerProcess` from
+  `disable-features`. Disabling it saved ~60–80 MB idle but made new cross-site tabs/windows
+  cold-start a renderer (~250–350 ms extra in affected A/B runs). New windows/tabs reuse the
+  pre-warmed renderer again; memory cost is accepted for speed.
+- **Removed forced main GC:** deleted `requestMainGc` / `scheduleIdleMainGc` and their calls
+  after DNR registration, extension restore and Chrome sync. V8 trace evidence: each forced
+  full GC blocked the main thread 48–112 ms plus 1–3 ms to build the `gc` hook; natural
+  scavenges/incremental marking are far shorter. Main heap at 5 s returns toward pass-5 levels
+  (~60–100 MB higher than pass 6's 37–90 MB) with no periodic 60–110 ms stalls.
+
+### Chrome sync watcher throttling (`src/main/main.js`, `src/main/chrome-favicons.js`, `src/main/chrome-import.js`)
+
+- `chromeProfileWatchSignature()` now watches `AccountBookmarks`, `Bookmarks`, `Secure
+  Preferences` only. `Preferences` and `Favicons` are rewritten frequently by Chrome while it
+  is open and no longer trigger immediate full syncs.
+- `startChromeWatcher()` keeps its 3 s tick but enforces `CHROME_WATCH_MIN_INTERVAL_MS = 8000`
+  between background syncs; writes during the cooldown are picked up on the next eligible
+  tick because the signature is only updated when a sync actually runs. A slow full
+  reconciliation (`CHROME_WATCH_PERIODIC_SYNC_MS = 5 min`) catches Preferences-only and favicon
+  updates; pending Rattle → Chrome writes still poll every 5 s; manual Sync now is immediate.
+- `chrome-favicons.js` memoizes the expensive SQLite copy/query by `dbFile + bookmarkHash`
+  instead of DB mtime/size, skipping the read entirely while bookmarks are unchanged; empty or
+  failed reads retry at most every 5 minutes. This removes the 300–600 ms main-thread stalls
+  observed when Chrome profile files changed every few seconds (present since pass 5).
+- `readChromeExtensionsForProfile()` no longer caches an empty miss when both `Secure
+  Preferences` and `Preferences` were absent/unreadable, fixing a possible stuck-empty
+  extension list while Chrome is mid-write.
+
+### Amazon sign-in flow notes
+
+- No changes were needed to `tab-preload.js`: live probes confirmed the pass-6 Amazon-host
+  shim only disables conditional passkey mediation (preventing the OS passkey prompt) and
+  leaves explicit passkeys, password, shopping-app and server-rendered OTP flows intact.
+- Claim/password DOM matches real Chrome for the same email; `LoginWithOTPButton` is an empty
+  server placeholder for non-eligible accounts and is gated by server state
+  `login-with-otp-state` (`isLoginWithOTPEnabled`). No fake UI/state is injected.
+- Verified working in Rattle: password page → **Sign in with Amazon shopping app** →
+  `/ap/cvf/transactionapproval` security-code entry (`Enter security code`, `Verify`,
+  `Resend code`). Chrome's extra options for the user are tied to that profile's Amazon
+  session/recognized-device cookies and passkey setup; Rattle's fresh profile has no Chrome
+  cookies (Chrome cookie/session import is not implemented).

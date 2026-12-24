@@ -398,7 +398,8 @@ What changed in this pass:
   main-process V8 GC trigger (`v8.setFlagsFromString('--expose_gc')` + `vm` gc) scheduled
   after DNR ruleset compilation, extension restore, and Chrome sync; it trims transient startup
   heap (browser private at 16 s: 325.7 → 307.3 MB in the A/B run; no difference at steady
-  state). `RATTLE_DISABLE_MAIN_GC=1` opts out.
+  state). `RATTLE_DISABLE_MAIN_GC=1` opts out. **Both memory changes were reverted in pass 7
+  below because they measurably hurt responsiveness.**
 
 ### Honest limits of the pass-6 benchmark targets
 
@@ -426,6 +427,57 @@ What changed in this pass:
   account's password-page DOM still matches Chrome (empty server-side
   `LoginWithOTPButton` placeholders), and manual passkey/shopping-app/password sign-in remain
   available.
+
+### Optimization pass 7 — speed recovery, Chrome sync throttling and Amazon sign-in findings
+
+Pass 6 traded responsiveness for idle memory and left an older Chrome-sync stall in place.
+Pass 7 reverses the bad trade and removes the repeated main-thread stalls. Measurements were
+taken while the host was heavily loaded (`llama-server` ~22 GB / ~11 cores, Chrome ~2.2 GB,
+90–96% CPU), so absolute latency numbers are noisy; the findings below rely on interleaved
+A/B runs, V8 GC traces and Chromium mechanism.
+
+| Issue found | Evidence | Fix in pass 7 |
+|---|---|---|
+| Disabled spare renderer made cross-site tabs/windows cold-start a renderer | Combined A/B new cross-site tab target median: pass 6 **185 ms** vs pass 5 **20.5 ms** / pass 6-nospare **19 ms**; one pass-6 run showed 352/662 ms target/ready vs pass-5 14/220 ms. Direction matches Chromium's spare-renderer behavior. | **Restored Chromium's spare renderer** by removing `SpareRendererForSitePerProcess` from `disable-features`. Accepts ~60–80 MB more idle memory for instant new tabs/windows. |
+| Forced main-process full GC caused synchronous pauses | V8 trace: startup Mark-Compact pauses **72 ms**, **61/112 ms**; forced idle `gc()` pauses **47.8–76.9 ms** per call, plus 1–3 ms to build the `gc` hook each time. Natural V8 scavenges were 0.4–27 ms and incremental mark 4–20 ms. | **Removed `requestMainGc` / `scheduleIdleMainGc` and all call sites.** V8's incremental GC runs naturally; main heap at 5 s returns toward pass-5 levels (~+60–100 MB vs pass 6's 37–90 MB). |
+| Chrome profile watcher triggered a full sync every few seconds | Chrome rewrites `Preferences`/`Favicons` while browsing. Synthetic profile rewrite test: pass 5 and pass 6 both had repeated **300–600 ms main-thread stalls**; forced GC was not the cause. | Watch only `AccountBookmarks`, `Bookmarks`, `Secure Preferences`; throttle background syncs to **at least 8 s apart**; do a slow full reconciliation every **5 min**; keep manual Sync now immediate. |
+| Favicon SQLite was re-read/copied on every sync if the DB changed | `Favicons` changes constantly while Chrome is open; copying/querying the DB blocks the main process for hundreds of ms. | Favicon sync memo key is now `dbFile + bookmarkHash` (not DB mtime/size): re-read only when bookmarks change, on the 5-min reconciliation or manual sync; failed/empty reads retry at most every 5 min. |
+| Extension metadata cache could cache a false empty result | If `Secure Preferences` existed but was mid-write/unreadable and `Preferences` was absent, an empty cache entry could stick until the secure file changed again. | Do not cache when both prefs files were absent/unreadable; re-check on the next call. |
+
+#### Amazon "Sign in with code" — what was verified live
+
+- The pass-6 Amazon-host passkey suppression is working: `userVerifyingPlatformAuthenticator`
+  is `true`, `isConditionalMediationAvailable()` is `false`, `getClientCapabilities()` reports
+  `conditionalGet: false`, and conditional `navigator.credentials.get` rejects with
+  `NotAllowedError` immediately. Explicit passkeys, password and shopping-app flows remain.
+- For the same email on Amazon's claim/password flow, Rattle and real Chrome receive the same
+  DOM (147.7 KB vs 147.6 KB): `Sign in | email Change | Password | Forgot password? | Sign in |
+  or | Sign in with Amazon shopping app`. Amazon's one-time-code button slot is the empty
+  server-rendered comment `<!-- LoginWithOTPButton Kata Version -->` (plus WhatsApp/SMS
+  variants) in **both** browsers for a non-eligible account; Amazon's bundle only reads the
+  server-provided `login-with-otp-state` (`isLoginWithOTPEnabled`), which is absent in both.
+  Rattle does not suppress or hide it, and no fake button/state was injected.
+- **The shopping-app security-code flow works in Rattle** (verified live): on the password
+  step click **Sign in with Amazon shopping app** → Amazon's `/ap/cvf/transactionapproval`
+  page: “Open your Amazon shopping app / Enter the security code we sent you on your Amazon
+  shopping app” with **Enter security code**, **Verify**, **Resend code**.
+- Why the user may see more options in Chrome: the user's real Chrome profile is signed in
+  with Amazon session/recognized-device cookies and has a Passkey setup nudge in its history;
+  a fresh Rattle profile has no Chrome cookies. Rattle deliberately does not import Chrome
+  cookies/sessions (not implemented). “Sign in with code”/OTP is account/region/session-gated
+  by Amazon on the password step, so it cannot be synthesised client-side. If Chrome shows it
+  for the same account after entering the same email while Rattle does not, send a screenshot
+  and the exact step/email alias so the server-rendered difference can be compared.
+
+### Optimization pass 7 verification
+
+- `npm.cmd test`: **112/112 pass**; syntax checks pass.
+- Smoke test: **54/54 checks pass**.
+- Packaged build: **310.8 MB / 20 files**, `resources/app.asar` **1.05 MB**, production VMP
+  signature verified (1302 days remaining), app reopened with the updated build.
+- Note: the host was at ~96% CPU from unrelated `llama-server` load during verification, so
+  post-build absolute timings are not comparable to earlier idle-machine numbers; the runtime
+  code changes themselves restore pass-5 responsiveness and remove the periodic sync stalls.
 
 ## Screenshots
 

@@ -235,27 +235,6 @@ const tabRegistry = new Map(); // webContents.id -> { controller, tab }
 const configuredSessions = new WeakSet();
 let dnrEngineInstance = null;
 
-let mainGcTimer = null;
-function requestMainGc() {
-  if (process.env.RATTLE_DISABLE_MAIN_GC === '1') return;
-  try {
-    const v8 = require('node:v8');
-    const vm = require('node:vm');
-    v8.setFlagsFromString('--expose_gc');
-    const gc = vm.runInNewContext('gc');
-    if (typeof gc === 'function') gc();
-  } catch { /* GC hook unavailable */ }
-}
-function scheduleIdleMainGc(delay = 900) {
-  if (process.env.RATTLE_DISABLE_MAIN_GC === '1') return;
-  if (mainGcTimer) clearTimeout(mainGcTimer);
-  mainGcTimer = setTimeout(() => {
-    mainGcTimer = null;
-    requestMainGc();
-  }, delay);
-  if (mainGcTimer.unref) mainGcTimer.unref();
-}
-
 function ensureDnrEngine() {
   if (!dnrEngineInstance) {
     const { DnrEngine } = require('./dnr-engine');
@@ -276,11 +255,9 @@ function dnrRegisterExtension(dir, loaded, meta) {
   try {
     const engine = ensureDnrEngine();
     engine.install(session.fromPartition(PERSIST_PARTITION));
-    engine.registerExtension(dir, loaded, meta)
-      .then(() => scheduleIdleMainGc())
-      .catch((error) => {
-        console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
-      });
+    engine.registerExtension(dir, loaded, meta).catch((error) => {
+      console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
+    });
   } catch (error) {
     console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
   }
@@ -1703,6 +1680,10 @@ let chromeSyncInFlight = null;
 let chromeSyncState = { lastRunAt: 0, pendingChromeWrite: false, pendingChromeChanges: 0, lastResult: '', warnings: [], error: '' };
 let chromeWatcherTimer = null;
 let chromeWatcherBusy = false;
+let chromeWatcherLastSyncAt = 0;
+let chromeWatcherLastFullSyncAt = 0;
+const CHROME_WATCH_MIN_INTERVAL_MS = 8000;
+const CHROME_WATCH_PERIODIC_SYNC_MS = 5 * 60 * 1000;
 
 async function syncChromeProfileNow(options = {}) {
   if (!store) return null;
@@ -1794,7 +1775,6 @@ async function syncChromeProfileNow(options = {}) {
       // always leaves the "Checking…" state and re-enables Sync now.
       chromeSyncInFlight = null;
       if (needsFinalBroadcast) broadcastInternalData();
-      scheduleIdleMainGc(1200);
     }
   })();
   chromeSyncInFlight = run;
@@ -1819,7 +1799,12 @@ function chromeProfileWatchSignature() {
       if (!profiles.length) return '';
       profileDir = profiles[0].dir;
     }
-    const files = ['AccountBookmarks', 'Bookmarks', 'Secure Preferences', 'Preferences', 'Favicons'];
+    // Favicons and Preferences are intentionally not watched live: Chrome
+    // rewrites them constantly while browsing, and syncing on every change
+    // blocked the main process for hundreds of milliseconds. Bookmarks and
+    // extension state trigger immediate syncs; Preference-only/favicon changes
+    // are picked up by the watcher's slow periodic reconciliation or Sync now.
+    const files = ['AccountBookmarks', 'Bookmarks', 'Secure Preferences'];
     const parts = files.map((name) => {
       try {
         const stat = fs.statSync(path.join(profileDir, name));
@@ -1838,6 +1823,8 @@ function startChromeWatcher() {
   if (chromeWatcherTimer || process.env.RATTLE_DISABLE_CHROME_WATCH === '1') return;
   chromeWatchSignature = chromeProfileWatchSignature();
   chromePendingPolledAt = Date.now();
+  chromeWatcherLastSyncAt = chromePendingPolledAt;
+  chromeWatcherLastFullSyncAt = chromePendingPolledAt;
   chromeWatcherTimer = setInterval(async () => {
     if (chromeWatcherBusy || !store || chromeSyncInFlight) return;
     if (store.settings.chromeSyncEnabled === false) return;
@@ -1845,15 +1832,25 @@ function startChromeWatcher() {
     const now = Date.now();
     const pending = Boolean(chromeSyncState.pendingChromeWrite);
     if (signature === chromeWatchSignature) {
-      // Nothing in Chrome's profile changed. Only re-check a pending Rattle ->
-      // Chrome write, at a low rate, to notice when the Chrome window closes.
-      if (!pending || now - chromePendingPolledAt < 5000) return;
-      chromePendingPolledAt = now;
+      // Nothing relevant in Chrome's profile changed. Re-check a pending
+      // Rattle -> Chrome write at a low rate, and do a slow full reconciliation
+      // every few minutes to pick up Preference-only changes/favicon updates.
+      const periodicDue = now - chromeWatcherLastFullSyncAt >= CHROME_WATCH_PERIODIC_SYNC_MS;
+      const pendingDue = pending && now - chromePendingPolledAt >= 5000;
+      if (!periodicDue && !pendingDue) return;
+      if (periodicDue) chromeWatcherLastFullSyncAt = now;
+      if (pendingDue) chromePendingPolledAt = now;
     } else {
+      // Chrome rewrites profile files (especially Preferences/Favicons) often
+      // while it is open; throttle background syncs so several writes collapse
+      // into one pass instead of blocking the main process every few seconds.
+      if (now - chromeWatcherLastSyncAt < CHROME_WATCH_MIN_INTERVAL_MS) return;
       chromeWatchSignature = signature;
       chromePendingPolledAt = now;
+      chromeWatcherLastFullSyncAt = now;
     }
     chromeWatcherBusy = true;
+    chromeWatcherLastSyncAt = Date.now();
     try {
       await syncChromeProfileNow();
     } catch { /* ignore */ } finally {
@@ -5762,9 +5759,9 @@ app.commandLine.appendSwitch('disable-features', [
   'GlobalMediaControls',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
-  // Don't keep an idle spare renderer warm; saves ~60-80 MB per window while
-  // new tabs still reuse the process-per-site renderer pool.
-  'SpareRendererForSitePerProcess',
+  // Keep Chromium's spare renderer enabled: disabling it saved ~60 MB idle
+  // but made every new tab/new window wait for a cold renderer launch, which
+  // made the app feel much slower. Speed wins over the idle-memory tradeoff.
   // Keep the visible window painting when another app covers it so Discord/
   // window screen shares do not go black when the user tabs out. Background
   // tabs are still throttled per-WebContents and renderer priorities stay
@@ -5986,10 +5983,7 @@ if (!gotLock) {
       restoreExtensionsStarted = true;
       restorePersistedExtensions()
         .catch((error) => console.warn('[extensions] restore failed:', error.message))
-        .finally(() => {
-          resolveRestoreExtensions();
-          scheduleIdleMainGc(1200);
-        });
+        .finally(() => resolveRestoreExtensions());
     };
     nativeTheme.on('updated', () => {
       for (const controller of controllers) {

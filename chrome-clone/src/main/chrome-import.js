@@ -196,7 +196,10 @@ function readChromeExtensionsForProfile(profileDir, profileName = 'Default') {
   if (cached && cached.stamp === stamp) return cached.entries.map((entry) => ({ ...entry }));
   const settings = prefs && prefs.extensions && prefs.extensions.settings;
   if (!settings || typeof settings !== 'object') {
-    extensionResultCache.set(cacheKey, { stamp, entries: [] });
+    // Do not cache a miss when both files were absent/unreadable (for example
+    // reading mid-write): Preferences may appear before Secure Preferences
+    // changes, and a cached miss would hide extensions until then.
+    if (prefs) extensionResultCache.set(cacheKey, { stamp, entries: [] });
     return [];
   }
   const out = [];

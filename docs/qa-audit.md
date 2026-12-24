@@ -689,3 +689,47 @@ against the requested targets (185x faster file search, 8x less RAM, 7x faster f
   dist: **310.8 MB / 20 files**, `resources/app.asar` **1.05 MB**, `Rattle Chrome.exe`
   239.5 MB; production VMP signature verified (1302 days remaining), relaunched successfully
   with real profile (6 procs idle).
+
+## Optimization pass 7 — speed regression fix, Chrome sync stalls, Amazon investigation
+
+**Scope:** user reported the pass-6 build felt much slower and Amazon's "Sign in with code"
+was still missing; requested matching Chrome behavior, more optimization and a swarm audit.
+
+### Performance findings (interleaved A/B + V8 trace; host under ~90–96% CPU from unrelated llama-server load)
+
+| Item | Evidence | Resolution |
+|---|---|---|
+| Spare renderer disabled (pass 6) | Combined A/B new cross-site tab target median pass 6 **185 ms** vs pass 5 **20.5 ms** / pass 6-nospare **19 ms**; single run 352/662 ms vs pass-5 14/220 ms. | Restored `SpareRendererForSitePerProcess` (removed from `disable-features`); accepts ~60–80 MB idle memory for fast new tabs/windows. |
+| Forced main GC (pass 6) | V8 trace: forced Mark-Compact pauses **72 ms**, **61/112 ms** during startup; idle forced `gc()` **47.8–76.9 ms** per call + 1–3 ms hook rebuild. Natural scavenges 0.4–27 ms, incremental mark 4–20 ms. | Removed `requestMainGc`/`scheduleIdleMainGc` and all calls; V8 incremental GC only. Main heap at 5 s moves from 37–90 MB toward pass-5 ~125–157 MB. |
+| Chrome watcher full syncs | Synthetic Chrome profile rewritten every 2 s: pass 5 and pass 6 both had repeated **300–600 ms main-thread stalls**; GC-off did not remove them. Real Chrome updates `Preferences` frequently. | Watch only `AccountBookmarks`, `Bookmarks`, `Secure Preferences`; throttle background syncs to ≥8 s; 5-min periodic full reconciliation; keep manual Sync now immediate. |
+| Favicon DB sync | `Favicons` is rewritten constantly by Chrome; copying/querying SQLite blocks main thread. | Memo key `dbFile + bookmarkHash` (no DB mtime/size); read only on bookmark change, periodic reconciliation or manual sync; failed/empty reads retry ≤ every 5 min. |
+| Extension metadata cache miss | Could cache empty when Secure Preferences mid-write and Preferences absent. | Do not cache when both prefs absent/unreadable. |
+
+No runaway loop in packaged app: idle CPU 0.04 CPU-s over 10 s, memory stable. Host itself was
+heavily loaded (llama-server ~22 GB / ~11 cores, Chrome ~2.2 GB, 90–96% CPU), which amplified
+all timings; absolute post-build timings are not comparable to earlier idle-machine results.
+
+### Amazon "Sign in with code" findings (no source change needed)
+
+- Live Rattle vs real Chrome DOM for same email is equivalent on claim/password steps;
+  `LoginWithOTPButton`/WhatsApp/SMS variants are empty server-rendered comments for
+  non-eligible accounts in both browsers; `login-with-otp-state` (`isLoginWithOTPEnabled`) is
+  server-supplied and absent in both. Rattle's pass-6 Amazon shim only disables conditional
+  passkey mediation (verified `condMed=false`, `uvpaa=true`, conditional `get` rejects
+  `NotAllowedError`) and does not suppress OTP.
+- Verified Rattle shopping-app code flow works end to end: password page → **Sign in with
+  Amazon shopping app** → `/ap/cvf/transactionapproval` asks “Enter the security code we sent
+  you on your Amazon shopping app” with Enter security code / Verify / Resend code.
+- User's real Chrome has Amazon session/recognized-device cookies and passkey setup history;
+  fresh Rattle profile has no Chrome cookies (cookie/session import not implemented). Amazon
+  gates the one-time-code option server-side per account/session/region, so no fake UI/state
+  was injected. If Chrome shows it for the same account and email while Rattle does not, need
+  screenshot + exact step/email alias for further comparison.
+
+### Verification
+
+- `npm.cmd test`: **112/112 pass**; syntax checks for `main.js`, `chrome-favicons.js`,
+  `chrome-import.js` pass.
+- Smoke test: **54/54 checks pass**.
+- Packaged build: **310.8 MB / 20 files**, `resources/app.asar` **1.05 MB**, production VMP
+  signature verified (1302 days remaining), app reopened.

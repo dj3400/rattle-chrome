@@ -14,6 +14,7 @@ const chromeImport = require('./chrome-import');
 
 let memoKey = '';
 let memoFailed = false;
+let memoRetryAfter = 0;
 
 function faviconHostFor(url) {
   try {
@@ -180,16 +181,24 @@ function syncChromeFavicons({ store, chromeDataDir, now = Date.now() } = {}) {
   const bookmarkHash = crypto.createHash('md5')
     .update(bookmarks.map((entry) => String(entry && entry.url || '')).join('\n'))
     .digest('hex');
-  const key = `${dbFile}:${stat.mtimeMs}:${stat.size}:${bookmarkHash}`;
-  if (key === memoKey) return { changed: false, count: 0 };
-  if (memoFailed && key.startsWith(`${dbFile}:${stat.mtimeMs}:${stat.size}:`)) return { changed: false, count: 0 };
+  // Reading/copying Chrome's Favicons SQLite database is expensive (hundreds
+  // of ms on large profiles). It only matters when the bookmark set changes
+  // or on an explicit/manual sync, not every time Chrome adds an icon while
+  // browsing. Key the memo by bookmarks and retry failures at most every 5 min.
+  const realNow = Date.now();
+  const key = `${dbFile}:${bookmarkHash}`;
+  if (key === memoKey && (!memoFailed || realNow < memoRetryAfter)) {
+    return { changed: false, count: 0 };
+  }
   memoKey = key;
   const map = readChromeFaviconMap(chromeDataDir, bookmarks);
   if (!Object.keys(map).length) {
     memoFailed = true;
+    memoRetryAfter = realNow + 5 * 60 * 1000;
     return { changed: false, count: 0 };
   }
   memoFailed = false;
+  memoRetryAfter = 0;
   const entries = {};
   for (const [host, dataUrl] of Object.entries(map)) {
     const existing = store.data.favicons && store.data.favicons[host];
