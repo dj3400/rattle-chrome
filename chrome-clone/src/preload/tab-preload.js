@@ -170,7 +170,8 @@ if (/^https?:$/.test(window.location.protocol)) {
   } catch { /* keep default */ }
   let isAmazonHost = false;
   try {
-    isAmazonHost = /(^|\.)amazon\.[a-z.]+$/i.test(String(window.location.hostname || ''));
+    const host = String(window.location.hostname || '');
+    isAmazonHost = /(^|\.)amazon\.[a-z.]+$/i.test(host) || /(^|\.)primevideo\.com$/i.test(host);
   } catch { /* ignore */ }
   try {
     contextBridge.executeInMainWorld({

@@ -97,6 +97,7 @@ class DnrEngine {
     this.preloadPath = options.preloadPath;
     this.session = null;
     this.extensions = new Map();
+    this.activeSets = [];
     this.allowAll = new Map();
     this.installedSessions = new WeakSet();
     this.preloadSessions = new WeakSet();
@@ -495,10 +496,17 @@ class DnrEngine {
   }
 
   hasActiveRules() {
+    return this.activeSets.length > 0;
+  }
+
+  rebuildActiveSets() {
+    const sets = [];
     for (const ext of this.extensions.values()) {
-      if (ext.activeRuleSets && ext.activeRuleSets.length > 0) return true;
+      const active = ext.activeRuleSets;
+      if (!active) continue;
+      for (let i = 0; i < active.length; i += 1) sets.push(active[i]);
     }
-    return false;
+    this.activeSets = sets;
   }
 
   async registerExtension(dir, loaded, storeExtension) {
@@ -601,6 +609,7 @@ class DnrEngine {
       }
     }
     this.extensions.delete(runtimeId);
+    this.rebuildActiveSets();
     for (const [key, entry] of [...this.allowAll]) {
       if (key.startsWith(`${runtimeId}:`) || (entry && entry.extensionId === ext.id)) this.allowAll.delete(key);
     }
@@ -884,6 +893,7 @@ class DnrEngine {
     if (ext.dynamicRuleSet) active.push(ext.dynamicRuleSet);
     if (ext.sessionRuleSet) active.push(ext.sessionRuleSet);
     ext.activeRuleSets = active;
+    this.rebuildActiveSets();
   }
 
   async refreshExtension(ext) {
@@ -990,7 +1000,8 @@ class DnrEngine {
 
   // Returns { cancel?: boolean, redirectURL?: string } or null to allow.
   decide(details) {
-    if (!this.hasActiveRules()) return null;
+    const sets = this.activeSets;
+    if (sets.length === 0) return null;
     const ctx = dnr.createContext(details);
     if (!ctx) return null;
     this.stats.requests += 1;
@@ -1003,17 +1014,14 @@ class DnrEngine {
     }
     const hasAllowAll = this.allowAll.size > 0;
     let best = null;
-    for (const ext of this.extensions.values()) {
-      if (!ext.activeRuleSets || ext.activeRuleSets.length === 0) continue;
-      for (const set of ext.activeRuleSets) {
-        const rule = set.match(ctx);
-        if (rule) best = DnrEngine.betterRule(best, rule);
-      }
-      if (hasAllowAll) {
+    for (let i = 0; i < sets.length; i += 1) {
+      const rule = sets[i].match(ctx);
+      if (rule) best = DnrEngine.betterRule(best, rule);
+    }
+    if (hasAllowAll && !isFrameRequest) {
+      for (const ext of this.extensions.values()) {
         const activeAllow = this.allowAll.get(`${ext.runtimeId}:${allowAllKey}`);
-        if (activeAllow && !isFrameRequest) {
-          best = DnrEngine.betterRule(best, activeAllow.rule);
-        }
+        if (activeAllow) best = DnrEngine.betterRule(best, activeAllow.rule);
       }
     }
     if (!best) return null;

@@ -201,45 +201,43 @@ const SHIM_FILES = {
   }
 
   // Relay navigation events from content scripts to the service worker.
+  // Content blockers (AdGuard) build their per-tab frame context and cosmetic
+  // ruleset in webNavigation.onBeforeNavigate and then apply CSS/scriptlets in
+  // onCommitted; emitting only onCommitted left their frame context empty so
+  // cosmetic filtering and YouTube scriptlets never ran.
   if (chromeApi.runtime && chromeApi.runtime.onMessage) {
     chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
       try {
         if (!message || message.__rattleCompat !== 'nav') return undefined;
-        const nav = (chromeApi.webNavigation && chromeApi.webNavigation.onCommitted) ? chromeApi.webNavigation.onCommitted : null;
-        if (nav && nav._emit) {
-          const details = {
-            tabId: sender && sender.tab ? sender.tab.id : 0,
-            frameId: (sender && typeof sender.frameId === 'number') ? sender.frameId : 0,
-            url: message.url || (sender && sender.url) || '',
-            transitionType: 'auto_subframe',
-            transitionQualifiers: [],
-            timeStamp: Date.now(),
-            documentId: '',
-            parentFrameId: -1,
-          };
-          nav._emit(details);
-          setTimeout(() => {
-            if (chromeApi.webNavigation.onDOMContentLoaded && chromeApi.webNavigation.onDOMContentLoaded._emit) {
-              chromeApi.webNavigation.onDOMContentLoaded._emit({ ...details });
-            }
-          }, 0);
-          setTimeout(() => {
-            if (chromeApi.webNavigation.onCompleted && chromeApi.webNavigation.onCompleted._emit) {
-              chromeApi.webNavigation.onCompleted._emit({ ...details });
-            }
-          }, 50);
-        }
-        if (message.kind === 'history' && chromeApi.webNavigation && chromeApi.webNavigation.onHistoryStateUpdated && chromeApi.webNavigation.onHistoryStateUpdated._emit) {
-          chromeApi.webNavigation.onHistoryStateUpdated._emit({
-            tabId: sender && sender.tab ? sender.tab.id : 0,
-            frameId: (sender && typeof sender.frameId === 'number') ? sender.frameId : 0,
-            url: message.url || (sender && sender.url) || '',
-            transitionType: 'link',
-            transitionQualifiers: [],
-            timeStamp: Date.now(),
-            documentId: '',
-            parentFrameId: -1,
-          });
+        const webNav = chromeApi.webNavigation || {};
+        const emit = (name, details) => {
+          const ev = webNav[name];
+          if (ev && typeof ev._emit === 'function') {
+            try { ev._emit(details); } catch (error) { console.error('[rattle-compat]', name, error); }
+          }
+        };
+        const kind = message.kind || 'committed';
+        const details = {
+          tabId: sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : 0,
+          frameId: (sender && typeof sender.frameId === 'number') ? sender.frameId : 0,
+          url: message.url || (sender && sender.url) || '',
+          transitionType: 'link',
+          transitionQualifiers: [],
+          timeStamp: Date.now(),
+          documentId: '',
+          parentDocumentId: undefined,
+          parentFrameId: -1,
+          documentLifecycle: 'active',
+        };
+        if (kind === 'history') {
+          emit('onHistoryStateUpdated', { ...details, transitionType: 'link' });
+        } else if (kind === 'completed') {
+          emit('onDOMContentLoaded', details);
+          emit('onCompleted', details);
+        } else {
+          emit('onBeforeNavigate', details);
+          emit('onCommitted', details);
+          emit('onDOMContentLoaded', details);
         }
       } catch (error) {
         console.error('[rattle-compat]', error);
@@ -597,40 +595,61 @@ function prepareExtension (dir) {
 
   // Background service worker. The wrapper is written next to the original
   // worker so relative importScripts() calls inside the extension keep resolving
-  // against the same directory.
+  // against the same directory. The filename includes a shim fingerprint:
+  // Chromium only re-fetches a service worker when the top-level worker script
+  // changes, and importScripts() dependencies (our shim) are cached with it.
+  // A versioned wrapper path forces a fresh worker after every shim update.
   if (manifest.background && typeof manifest.background.service_worker === 'string') {
-    const original = metadata.originalServiceWorker || manifest.background.service_worker;
-    const type = manifest.background.type === 'module' ? 'module' : 'classic';
-    const originalDir = path.posix.dirname(original.replace(/\\/g, '/'));
-    const wrapperRel = originalDir === '.' ? 'rattle-sw.js' : `${originalDir}/rattle-sw.js`;
-    if (manifest.background.service_worker !== wrapperRel) {
-      metadata.originalServiceWorker = original.replace(/^\.\//, '');
+    const wrapperNamePattern = /^rattle-sw(?:\.[0-9a-f]+)?\.js$/;
+    const currentSw = manifest.background.service_worker.replace(/\\/g, '/').replace(/^\.\//, '');
+    const currentBase = path.posix.basename(currentSw);
+    let original = metadata.originalServiceWorker;
+    if (!original) {
+      if (wrapperNamePattern.test(currentBase)) {
+        const wrapperAbsKnown = path.join(dir, ...currentSw.split('/'));
+        try {
+          original = originalPathFromWrapper(fs.readFileSync(wrapperAbsKnown, 'utf8')) || currentSw;
+        } catch { original = currentSw; }
+      } else {
+        original = currentSw;
+      }
+    }
+    original = original.replace(/^\.\//, '');
+    const type = metadata.backgroundType || (manifest.background.type === 'module' ? 'module' : 'classic');
+    const originalDir = path.posix.dirname(original);
+    const tag = SHIM_FINGERPRINT.slice(0, 10);
+    const wrapperRel = originalDir === '.' ? `rattle-sw.${tag}.js` : `${originalDir}/rattle-sw.${tag}.js`;
+    const shimRel = path.posix.relative(originalDir === '.' ? '.' : originalDir, 'rattle-sw-shim.js');
+    const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
+    const originalSpec = `./${path.posix.basename(original)}`;
+    const wrapper = `${type === 'module' ? `import '${shimSpec}';\nimport '${originalSpec}';\n` : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`}// rattle-shim:${SHIM_FINGERPRINT}\n`;
+    const wrapperAbs = path.join(dir, ...wrapperRel.split('/'));
+    if (metadata.originalServiceWorker !== original || metadata.wrapperPath !== wrapperRel || metadata.backgroundType !== type) {
+      metadata.originalServiceWorker = original;
       metadata.backgroundType = type;
       metadata.wrapperPath = wrapperRel;
       saveMetadata(dir, metadata);
-      const wrapperDir = originalDir === '.' ? '' : originalDir;
-      const shimRel = path.posix.relative(wrapperDir || '.', 'rattle-sw-shim.js');
-      const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
-      const originalSpec = `./${path.posix.basename(original)}`;
-      const wrapper = type === 'module'
-        ? `import '${shimSpec}';\nimport '${originalSpec}';\n`
-        : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`;
-      const wrapperAbs = path.join(dir, ...wrapperRel.split('/'));
+    }
+    try {
+      const existing = fs.readFileSync(wrapperAbs, 'utf8');
+      if (existing !== wrapper) fs.writeFileSync(wrapperAbs, wrapper, 'utf8');
+    } catch {
       fs.mkdirSync(path.dirname(wrapperAbs), { recursive: true });
       fs.writeFileSync(wrapperAbs, wrapper, 'utf8');
+    }
+    // Remove stale versioned wrappers from earlier shim revisions.
+    try {
+      const wrapperDirAbs = originalDir === '.' ? dir : path.join(dir, ...originalDir.split('/'));
+      for (const entry of fs.readdirSync(wrapperDirAbs)) {
+        if (entry !== path.posix.basename(wrapperRel) && wrapperNamePattern.test(entry)) {
+          try { fs.unlinkSync(path.join(wrapperDirAbs, entry)); } catch {}
+        }
+      }
+    } catch {}
+    if (manifest.background.service_worker !== wrapperRel) {
       manifest.background = { ...manifest.background, service_worker: wrapperRel };
       if (type === 'classic') delete manifest.background.type;
       changed = true;
-    } else if (metadata.originalServiceWorker) {
-      const wrapperRelSaved = metadata.wrapperPath || wrapperRel;
-      const wrapperDir = path.posix.dirname(wrapperRelSaved) === '.' ? '' : path.posix.dirname(wrapperRelSaved);
-      const shimRel = path.posix.relative(wrapperDir || '.', 'rattle-sw-shim.js');
-      const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
-      const originalSpec = `./${path.posix.basename(metadata.originalServiceWorker)}`;
-      const wrapper = metadata.backgroundType === 'module'
-        ? `import '${shimSpec}';\nimport '${originalSpec}';\n`
-        : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`;
-      try { fs.writeFileSync(path.join(dir, ...wrapperRelSaved.split('/')), wrapper, 'utf8'); } catch {}
     }
   }
 

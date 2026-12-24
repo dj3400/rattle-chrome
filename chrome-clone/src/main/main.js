@@ -875,6 +875,75 @@ function ensureSession(partition) {
   } catch (error) {
     console.warn('[session] client hints header hook failed:', error.message);
   }
+  const fastOrigin = (rawUrl) => {
+    const text = String(rawUrl || '');
+    const scheme = text.indexOf('://');
+    if (scheme < 0) return '';
+    const hostStart = scheme + 3;
+    const pathStart = text.indexOf('/', hostStart);
+    const origin = pathStart < 0 ? text : text.slice(0, pathStart);
+    return origin.toLowerCase();
+  };
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const buildLowerHeaderKeys = (headers) => {
+    const map = Object.create(null);
+    for (const key in headers) map[key.toLowerCase()] = key;
+    return map;
+  };
+  // Rewrite the Chrome identity headers once per request. Kept outside the
+  // request callback and branch-specialized so the common no-Accept-CH path
+  // does no full header-name scans or per-request closure allocation.
+  const rewriteIdentityHeaders = (details) => {
+    const headers = details.requestHeaders || {};
+    let lowerKeys = null;
+    for (let i = 0; i < requiredIdentityHeaders.length; i += 1) {
+      const name = requiredIdentityHeaders[i][0];
+      const value = requiredIdentityHeaders[i][1];
+      let key = hasOwn.call(headers, name) ? name : null;
+      if (key === null) {
+        if (!lowerKeys) lowerKeys = buildLowerHeaderKeys(headers);
+        key = lowerKeys[name.toLowerCase()] || name;
+      }
+      if (headers[key] !== value) headers[key] = value;
+    }
+    let requestHints = null;
+    if (clientHintOrigins.size > 0) {
+      const requestOrigin = fastOrigin(details.url);
+      if (requestOrigin) requestHints = clientHintOrigins.get(requestOrigin) || null;
+    }
+    if (requestHints) {
+      if (!lowerKeys) lowerKeys = buildLowerHeaderKeys(headers);
+      for (let i = 0; i < highEntropyIdentityHeaders.length; i += 1) {
+        const name = highEntropyIdentityHeaders[i][0];
+        const value = highEntropyIdentityHeaders[i][1];
+        const key = hasOwn.call(headers, name) ? name : (lowerKeys[name] || null);
+        if (key !== null) {
+          if (headers[key] !== value) headers[key] = value;
+        } else if (requestHints.has(name)) {
+          headers[name] = value;
+        }
+      }
+    } else {
+      // Electron does not persist Accept-CH opt-ins, so high-entropy hints are
+      // typically absent. Still correct them if a native/extension request
+      // added one with the canonical lowercase name.
+      for (let i = 0; i < highEntropyIdentityHeaders.length; i += 1) {
+        const name = highEntropyIdentityHeaders[i][0];
+        if (hasOwn.call(headers, name) && headers[name] !== highEntropyIdentityHeaders[i][1]) {
+          headers[name] = highEntropyIdentityHeaders[i][1];
+        }
+      }
+    }
+    if (store && store.settings.doNotTrack === true) {
+      let dntKey = hasOwn.call(headers, 'DNT') ? 'DNT' : null;
+      if (dntKey === null) {
+        if (!lowerKeys) lowerKeys = buildLowerHeaderKeys(headers);
+        dntKey = lowerKeys.dnt || 'DNT';
+      }
+      if (headers[dntKey] !== '1') headers[dntKey] = '1';
+    }
+    return headers;
+  };
   try {
     // User-Agent itself is already set natively via setUserAgent(); this hook
     // corrects the Client Hints brand list on every request type and fills in
@@ -888,54 +957,7 @@ function ensureSession(partition) {
       // spoofed Google Chrome list, which fingerprinting sites can detect.
     }, (details, callback) => {
       try {
-        const headers = details.requestHeaders || {};
-        let lowerKeys = null;
-        const findHeaderKey = (name) => {
-          if (!lowerKeys) {
-            lowerKeys = Object.create(null);
-            for (const key in headers) lowerKeys[key.toLowerCase()] = key;
-          }
-          return lowerKeys[name] || name;
-        };
-        for (let i = 0; i < requiredIdentityHeaders.length; i += 1) {
-          const name = requiredIdentityHeaders[i][0];
-          const value = requiredIdentityHeaders[i][1];
-          const key = Object.prototype.hasOwnProperty.call(headers, name) ? name : findHeaderKey(name.toLowerCase());
-          if (headers[key] !== value) headers[key] = value;
-        }
-        // Correct high-entropy Client Hints the site asked Chromium to send;
-        // also add them for origins that sent Accept-CH, because Electron's
-        // network stack drops the opt-in state Chrome keeps.
-        let requestHints = null;
-        if (clientHintOrigins.size > 0) {
-          try {
-            const requestOrigin = new URL(details.url).origin;
-            requestHints = clientHintOrigins.get(requestOrigin) || null;
-          } catch { /* ignore opaque/invalid URLs */ }
-        }
-        for (let i = 0; i < highEntropyIdentityHeaders.length; i += 1) {
-          const name = highEntropyIdentityHeaders[i][0];
-          const value = highEntropyIdentityHeaders[i][1];
-          const requestedBySite = requestHints ? requestHints.has(name) : false;
-          let key = null;
-          if (Object.prototype.hasOwnProperty.call(headers, name)) key = name;
-          else if (lowerKeys && lowerKeys[name]) key = lowerKeys[name];
-          else if (!lowerKeys) {
-            for (const existing in headers) {
-              if (existing.toLowerCase() === name) { key = existing; break; }
-            }
-          }
-          if (key) {
-            if (headers[key] !== value) headers[key] = value;
-          } else if (requestedBySite) {
-            headers[name] = value;
-          }
-        }
-        if (store && store.settings.doNotTrack === true) {
-          const dntKey = Object.prototype.hasOwnProperty.call(headers, 'DNT') ? 'DNT' : findHeaderKey('dnt');
-          if (headers[dntKey] !== '1') headers[dntKey] = '1';
-        }
-        callback({ cancel: false, requestHeaders: headers });
+        callback({ cancel: false, requestHeaders: rewriteIdentityHeaders(details) });
       } catch {
         callback({ cancel: false, requestHeaders: details.requestHeaders });
       }

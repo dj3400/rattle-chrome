@@ -517,6 +517,48 @@ timings.
   `Rattle Chrome.exe` **239.5 MB**, production VMP signature verified (1301 days remaining),
   app reopened with the updated build.
 
+### Optimization pass 9 — AdGuard on YouTube, Prime Video sign-in, and backend hot paths
+
+Pass 9 focused on the two reported regressions (AdGuard doing nothing on YouTube and Prime
+Video sign-in) and on the remaining per-request main-process hot paths.
+
+| Issue found | Evidence | Fix in pass 9 |
+|---|---|---|
+| AdGuard cosmetic/scriptlet filtering never ran | AdGuard's MV3 engine builds its per-tab frame context and cosmetic ruleset in `webNavigation.onBeforeNavigate`, then injects CSS/scriptlets in `onCommitted`. Our SW shim emitted only `onCommitted`, so `preparedCosmeticResult` was always missing. A second cache bug hid shim updates: Chromium only re-fetches a service worker when its top-level script changes, and the wrapper (`rattle-sw.js`) stayed byte-identical while `importScripts('../rattle-sw-shim.js')` was served from the cached worker script. | SW shim now emits `onBeforeNavigate` → `onCommitted` → `onDOMContentLoaded` for committed navigations, and `onCompleted` for completed navigations, with the real tab id/frame id/url/document lifecycle. `prepareExtension()` writes a fingerprint-versioned wrapper path (`rattle-sw.<hash>.js`) and updates the manifest so every shim revision forces a fresh service worker, even when an old profile has a cached worker. Probe after fix: AdGuard's real ruleset (80,063 rules + 725 session rules) ran on YouTube with `ytd-ad-slot-renderer` count **0**, `adShowing: false` on home and watch pages, and no video-ad request entries. |
+| Prime Video sign-in / login entry | Reproduced the homepage → profile menu → **Sign In** → Amazon SSO path with a clean profile, the real profile with all extensions, and the packaged build. Email form is present and the email step posts/returns the Amazon sign-in page; no missing form reproduced. Conditional WebAuthn suppression was limited to `amazon.*`, not `primevideo.com`. | Extended the Amazon conditional-passkey suppression shim to `primevideo.com` as well, verified the full entry path on the packaged build (profile menu opens, Sign In link reaches `amazon.com/ap/signin` with `#ap_email` visible). No site UI or server-gated code option was fabricated. |
+| Every request allocated a lowercased URL for DNR | `createContext()` called `url.toLowerCase()` per request even though only the Aho-Corasick scan needs case-insensitive text; host cleanup also ran a regex replace per request. | Aho-Corasick folds ASCII characters in place; `createContext()` no longer creates `urlLower`; trailing root dots are stripped with a character loop. |
+| DNR request hook scanned all extensions and rulesets twice per request | `hasActiveRules()` iterated every extension on each request, then `decide()` iterated extensions again. | Engine maintains a flat `activeSets` array refreshed when rulesets change; `decide()` tests `activeSets.length` and loops the flat array directly. Allow-all checks only iterate extensions when an allow-all rule exists. |
+| Identity header rewrite work on every request | `onBeforeSendHeaders` created a closure per request and scanned every header name for each of nine high-entropy Client Hints even when the origin never opted in via `Accept-CH`; origin lookup used `new URL()` per request. | Moved rewriting into a session-level function with a fast path for canonical headers, lazy lowercase-key map only when needed, fast string origin extraction, and no high-entropy key scans unless the origin has stored `Accept-CH` hints (or a canonical hint header is already present). |
+
+#### Honest remaining limits after pass 9
+
+- AdGuard's own filtering-log/statistics `webRequest` event stream is still not bridged into
+  Electron's extension runtime; network blocking is enforced by Rattle's DNR engine and
+  cosmetic/scriptlet filtering now runs through the webNavigation shim and `chrome.scripting`.
+  AdGuard filter lists remain large and static compilation of ruleset_2 still takes ~0.5–0.6 s
+  in sliced main-thread work at startup.
+- YouTube ad containers may still exist in the page DOM (hidden/empty); what matters is that
+  no ad slot/video ad is displayed and `adShowing` stays false.
+- Prime Video's compact vs full desktop header and account-specific Amazon sign-in options
+  (passkey/code) remain controlled by the site and the account session; Rattle verifies the
+  sign-in entry and email form but does not fabricate server-gated options.
+- No literal 10×/185×/8× claims are made; pass-9 changes are targeted allocation/work
+  reductions measured with probes and the full test suites.
+
+### Optimization pass 9 verification
+
+- `npm.cmd test`: **112/112 pass**.
+- Smoke test: **54/54 checks pass**.
+- AdGuard live probe: real extension storage + cached worker profile; home `ytd-ad-slot-renderer`
+  **0**, `adShowing: false`; watch page `adShowing: false`, `videoAd: false`, ad request
+  entries **0**.
+- Prime Video probe: packaged build profile menu opens (`aria-expanded=true`), Sign In link
+  visible, Amazon sign-in page shows `#ap_email` and Continue; email submit returns the Amazon
+  sign-in response.
+- Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.07 MB**,
+  `Rattle Chrome.exe` **239.5 MB**, production VMP signature verified (**1301 days** left),
+  app reopened and all enabled extensions migrated to the versioned worker wrapper.
+
 ## Screenshots
 
 All captures below were taken from the running Electron app by

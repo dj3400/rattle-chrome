@@ -1005,3 +1005,54 @@ window.
   compilation still runs on the main thread in sliced tasks; very large requestDomains lists
   remain a single long slice. Blocking tabs/view overlay snapshots still pause the live page
   while a popup is open (now once per popup/focus session instead of per keystroke).
+
+## Optimization pass 9 — AdGuard lifecycle, Prime Video, and request hot paths
+
+### Extension shim and service-worker cache
+
+- `rattle-sw-shim.js` now relays the full document lifecycle in order:
+  `onBeforeNavigate` → `onCommitted` → `onDOMContentLoaded` for `committed` content messages,
+  and `onCompleted` for `completed` messages; `history` messages emit only
+  `onHistoryStateUpdated`. Details carry real `tabId`, `frameId`, `url`, `transitionType`,
+  `parentFrameId: -1`, `documentLifecycle: 'active'`, and a timestamp. AdGuard (and other
+  `webNavigation` consumers) can now build per-tab frame contexts and `preparedCosmeticResult`
+  before `onCommitted`, which triggers cosmetic CSS and scriptlet injection.
+- `prepareExtension()` writes service-worker wrappers named
+  `rattle-sw.<shim-fingerprint>.js` (in the original worker's directory) and updates
+  `manifest.background.service_worker`. Chromium caches `importScripts()` dependencies with
+  the top-level service worker script; when only `rattle-sw-shim.js` changed, the cached old
+  worker kept running. A versioned wrapper path forces a new worker registration on every shim
+  revision; stale versioned wrappers are removed. Existing metadata is preserved so the
+  original worker path (`pages/background.js`) is never overwritten by a wrapper.
+- `tab-preload.js` extends conditional-WebAuthn suppression to `primevideo.com` in addition to
+  `amazon.*`, so Prime Video sign-in cannot arm the OS conditional-passkey prompt.
+
+### DNR engine (`src/main/dnr-engine.js`, `src/main/dnr-filter.js`)
+
+- `DnrEngine` keeps a flat `activeSets` array rebuilt whenever an extension's active rulesets
+  change. `decide()` no longer calls `hasActiveRules()` (which looped all extensions) or
+  iterates the extension map for normal matching; allow-all handling only scans extensions
+  when the `allowAll` map is non-empty and the request is not a frame navigation.
+- `createContext()` no longer allocates `url.toLowerCase()` per request; the Aho-Corasick scan
+  folds ASCII letters in place. Trailing host dots are stripped with a char loop instead of a
+  regex replacement.
+- Filter list compilation, pending worker queries, and bounded host-result caches are
+  unchanged from pass 8.
+
+### Identity headers (`src/main/main.js`)
+
+- Header rewriting for `onBeforeSendHeaders` is a session-level function (`rewriteIdentityHeaders`)
+  instead of a per-request closure. Required Chrome identity headers use a canonical-key fast
+  path with a lazily built lowercase map only if casing differs. High-entropy `sec-ch-ua-*`
+  headers are skipped entirely unless the origin has stored `Accept-CH` hints (or a canonical
+  high-entropy key already exists), removing up to nine header-name scans per request. Origin
+  lookup for Accept-CH uses string slicing rather than `new URL()` on every resource request.
+
+### Verified outcomes
+
+- AdGuard on YouTube (real ruleset): home `ytd-ad-slot-renderer` 0, `adShowing: false`; watch
+  page `adShowing: false`, `videoAd: false`, zero ad request entries.
+- Prime Video sign-in entry verified in dev and packaged builds: profile menu expands, Sign In
+  opens Amazon SSO with `#ap_email`, email submit returns the sign-in page; conditional-passkey
+  suppression now applies on `primevideo.com` too.
+- `npm.cmd test` 112/112, smoke 54/54; packaged and production VMP signed.

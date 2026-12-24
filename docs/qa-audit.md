@@ -759,3 +759,33 @@ internal pages, extension workers and main process.
 - Remaining limitation: heavy extension service workers still consume CPU during first boot on
   a fresh profile; Electron has no API to pause them, and DNR compilation remains main-thread
   sliced rather than worker-thread offloaded.
+
+## Optimization pass 9 — AdGuard on YouTube, Prime Video sign-in, backend hot paths
+
+**Scope:** user reported AdGuard still did nothing on YouTube, Prime Video had no sign-in, and
+requested further optimization of all backends.
+
+### Root causes and fixes
+
+| Area | Evidence | Fix |
+|---|---|---|
+| AdGuard cosmetic/scriptlets | Live SW probe showed AdGuard registered `webNavigation` listeners but `NAVLOG` contained no `onBeforeNavigate`; AdGuard builds frame context/prepares cosmetics there and injects in `onCommitted`. Also the SW wrapper file was unchanged across revisions, so Chromium kept executing the cached old `importScripts('../rattle-sw-shim.js')` even after the shim file on disk changed. | Emit `onBeforeNavigate` → `onCommitted` → `onDOMContentLoaded` for committed nav events and `onCompleted` for completed events with correct tab/frame/url/lifecycle. Version the wrapper file (`rattle-sw.<fingerprint>.js`) and update manifest `background.service_worker` so every shim revision registers a fresh worker; clean stale wrappers. Verified with real AdGuard state: YouTube home `ytd-ad-slot-renderer` 0, `adShowing:false`; watch `adShowing:false`, `videoAd:false`, ad request entries 0. |
+| Prime Video sign-in | Probed clean, real-profile+extensions, and packaged builds. Homepage profile menu → Sign In reaches `amazon.com/ap/signin` (`#ap_email` visible); email submit returns the Amazon sign-in page. Real profile and extensions worked; conditional passkey suppression only matched `amazon.*`. | Extended conditional WebAuthn suppression to `primevideo.com`; verified the complete entry path on the packaged build. No fake sign-in UI or server-gated flow was added. |
+| DNR per-request work | `decide()` called `hasActiveRules()` (extension-map loop) then looped extensions/rulesets again; `createContext()` allocated `url.toLowerCase()` and a regex host cleanup on every request. | Maintain flat `activeSets` array; loop it directly; only scan extensions for allow-all when needed. Fold ASCII case in the Aho-Corasick loop; remove `urlLower` allocation; strip trailing host dots with a char loop. |
+| Identity headers | `onBeforeSendHeaders` created a per-request closure and scanned all header keys for 9 high-entropy hints even without Accept-CH; `new URL()` per request for origin lookup. | Session-level rewrite function, canonical fast path, lazy lowercase map, skip high-entropy scans unless Accept-CH hints or canonical keys exist, fast string origin extraction. |
+
+### Verification
+
+- `npm.cmd test`: **112/112 pass**.
+- Smoke: **54/54 checks pass**.
+- AdGuard live probe: real extension state; YouTube home/watch pages have no visible ads
+  (`adShowing:false`, `videoAd:false`, 0 ad-slot renderers, 0 ad network entries on watch).
+- Prime Video probe: packaged pass-9 build profile menu opens and reaches Amazon SSO email
+  form; email submit round-trips to the Amazon sign-in response.
+- Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.07 MB**,
+  `Rattle Chrome.exe` 239.5 MB; production VMP signature valid (**1301 days** remaining);
+  app reopened with all enabled extensions on versioned worker wrappers.
+- Remaining limits: AdGuard filtering-log/statistics webRequest events are not bridged; DNR
+  static ruleset compilation still runs in sliced main-thread work (~0.6 s for AdGuard
+  ruleset_2 across startup slices); site/account-controlled header variants and server-gated
+  passkey/code options are not fabricated.

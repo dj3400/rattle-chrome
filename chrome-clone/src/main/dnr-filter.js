@@ -760,7 +760,7 @@ class CompiledRuleSet {
     }
 
     if (this.ac) {
-      const text = ctx.urlLower;
+      const text = ctx.url;
       const ac = this.ac;
       const head = ac.head;
       const fail = ac.fail;
@@ -772,7 +772,10 @@ class CompiledRuleSet {
       const rootNext = ac.rootNext;
       let state = 0;
       for (let i = 0; i < text.length; i += 1) {
-        const ch = text.charCodeAt(i);
+        let ch = text.charCodeAt(i);
+        // Fold ASCII case in place. Previously createContext allocated a full
+        // lowercased copy of every request URL just for this scan.
+        if (ch >= 65 && ch <= 90) ch += 32;
         let nextState = 0;
         if (state === 0) {
           if (ch < 128) nextState = rootNext[ch];
@@ -1097,7 +1100,10 @@ function createContext(details) {
   }
   const protocol = parsed.protocol;
   if (protocol !== 'http:' && protocol !== 'https:' && protocol !== 'ws:' && protocol !== 'wss:') return null;
-  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  // URL.hostname is already lowercased and IDNA-normalized; strip trailing
+  // root dots without allocating a regex replacement on every request.
+  let host = parsed.hostname;
+  while (host.length > 0 && host.charCodeAt(host.length - 1) === 46) host = host.slice(0, -1);
   let initiatorHost = '';
   const rawInitiator = (details && (details.initiatorOrigin || details.referrer)) || '';
   if (rawInitiator) initiatorHost = parseInitiatorHost(String(rawInitiator));
@@ -1105,7 +1111,6 @@ function createContext(details) {
   const resourceType = (details && details.resourceType) || 'other';
   return {
     url,
-    urlLower: url.toLowerCase(),
     host,
     initiatorHost,
     method,
