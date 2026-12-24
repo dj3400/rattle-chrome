@@ -98,6 +98,8 @@ class DnrEngine {
     this.session = null;
     this.extensions = new Map();
     this.activeSets = [];
+    this.hasModifyRequest = false;
+    this.hasModifyResponse = false;
     this.allowAll = new Map();
     this.installedSessions = new WeakSet();
     this.preloadSessions = new WeakSet();
@@ -501,12 +503,102 @@ class DnrEngine {
 
   rebuildActiveSets() {
     const sets = [];
+    let hasModifyRequest = false;
+    let hasModifyResponse = false;
     for (const ext of this.extensions.values()) {
       const active = ext.activeRuleSets;
       if (!active) continue;
-      for (let i = 0; i < active.length; i += 1) sets.push(active[i]);
+      for (let i = 0; i < active.length; i += 1) {
+        const set = active[i];
+        sets.push(set);
+        const modify = set.modifyRules;
+        if (modify && modify.length) {
+          for (let j = 0; j < modify.length; j += 1) {
+            if (modify[j].requestHeaders) hasModifyRequest = true;
+            if (modify[j].responseHeaders) hasModifyResponse = true;
+          }
+        }
+      }
     }
     this.activeSets = sets;
+    this.hasModifyRequest = hasModifyRequest;
+    this.hasModifyResponse = hasModifyResponse;
+  }
+
+  hasModifyRequestRules() { return this.hasModifyRequest; }
+  hasModifyResponseRules() { return this.hasModifyResponse; }
+
+  // Apply declarativeNetRequest modifyHeaders actions to Electron's header
+  // objects. Returns true when any operation touched the headers so callers can
+  // return the modified object to Electron's webRequest callback.
+  filterHeaders(details, headers, direction) {
+    if (!headers) return false;
+    if (direction === 'request' ? !this.hasModifyRequest : !this.hasModifyResponse) return false;
+    const sets = this.activeSets;
+    if (!sets.length) return false;
+    const ctx = dnr.createContext(details);
+    if (!ctx) return false;
+    let matched = null;
+    for (let i = 0; i < sets.length; i += 1) {
+      const set = sets[i];
+      if (!set.modifyRules || !set.modifyRules.length) continue;
+      const rules = set.matchModifyRules(ctx, direction);
+      if (!rules) continue;
+      if (!matched) matched = [];
+      for (let r = 0; r < rules.length; r += 1) matched.push(rules[r]);
+    }
+    if (!matched) return false;
+    matched.sort((a, b) => (a.priority - b.priority) || (a.id - b.id));
+    const isResponse = direction === 'response';
+    const lowerMap = new Map();
+    for (const key of Object.keys(headers)) lowerMap.set(key.toLowerCase(), key);
+    let changed = false;
+    const keyFor = (name) => lowerMap.get(name.toLowerCase()) || null;
+    for (let i = 0; i < matched.length; i += 1) {
+      const ops = isResponse ? matched[i].responseHeaders : matched[i].requestHeaders;
+      if (!ops) continue;
+      for (let j = 0; j < ops.length; j += 1) {
+        const op = ops[j];
+        const lower = op.header.toLowerCase();
+        const existingKey = keyFor(lower);
+        if (op.operation === 'remove') {
+          if (existingKey !== null) {
+            delete headers[existingKey];
+            lowerMap.delete(lower);
+            changed = true;
+          }
+          continue;
+        }
+        if (op.operation === 'set') {
+          const targetKey = existingKey || op.header;
+          if (existingKey && existingKey !== targetKey) {
+            delete headers[existingKey];
+            lowerMap.delete(lower);
+          }
+          headers[targetKey] = isResponse ? [op.value] : op.value;
+          lowerMap.set(lower, targetKey);
+          changed = true;
+          continue;
+        }
+        // append
+        if (existingKey === null) {
+          const targetKey = op.header;
+          headers[targetKey] = isResponse ? [op.value] : op.value;
+          lowerMap.set(lower, targetKey);
+          changed = true;
+          continue;
+        }
+        const current = headers[existingKey];
+        if (Array.isArray(current)) current.push(op.value);
+        else if (typeof current === 'string' && current.length) {
+          headers[existingKey] = isResponse ? [current, op.value] : `${current}, ${op.value}`;
+        } else {
+          headers[existingKey] = isResponse ? [op.value] : op.value;
+        }
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   async registerExtension(dir, loaded, storeExtension) {

@@ -1056,3 +1056,62 @@ window.
   opens Amazon SSO with `#ap_email`, email submit returns the sign-in page; conditional-passkey
   suppression now applies on `primevideo.com` too.
 - `npm.cmd test` 112/112, smoke 54/54; packaged and production VMP signed.
+
+## Optimization pass 10 — Prime Video code helper, modifyHeaders, extension relay
+
+### Prime Video code-signin helper (`src/preload/tab-preload.js`)
+
+- Runs top-frame only on `amazon.*` HTTPS pages via `contextBridge.executeInMainWorld`.
+- Stores `rattle.amazonCode.return` / `.email` / `.time` in tab `sessionStorage` (15-minute max age);
+  return URL is validated to `https://amazon.*/ap/signin...` so it cannot redirect off-Amazon.
+- Detects Prime Video SSO from query/form/openid return URL (`amzn_prime_video`, `primevideo`).
+  When on `/ap/signin` or `/ax/claim` without Amazon's native `#auth-signin-via-mshop-section`,
+  injects a labelled `#rattle-code-signin` panel with `#rattle-code-signin-btn`. Clicking stores
+  state and navigates to the official regular Amazon `usflex` sign-in URL (not a fabricated code UI).
+- On the regular flow, pre-fills saved email into `#ap_email_login` / `#ap_email` /
+  `input[name=email]` using the native setter + input/change events, and inserts a hint above
+  `#auth-signin-via-mshop-section` (Amazon's server-rendered shopping-app button).
+- On a subsequent non-auth Amazon page (`/ap/` and `/ax/` excluded), if signed-in markers are
+  present (`#nav-item-signout`, `[data-nav-role="signout"]`, hello label), clears state and
+  `location.replace(savedReturnUrl)` so Prime Video completes SSO. Retries up to 8 × 400 ms for
+  hydration; scanner runs after DOMContentLoaded.
+
+### DNR modifyHeaders (`src/main/dnr-filter.js`, `src/main/dnr-engine.js`, `src/main/main.js`)
+
+- `compileRule` accepts `action.type === 'modifyHeaders'` with validated
+  `requestHeaders`/`responseHeaders` arrays (`header`, `operation` in `set|append|remove`, `value`
+  required except for `remove`). Empty/invalid arrays reject the rule.
+- Modify rules are pushed into `state.modifyRules` and excluded from host/token/AC/always indexes,
+  so normal block/allow matching and its hot path are unchanged (no per-request scan for header
+  rules). `CompiledRuleSet.matchModifyRules(ctx, direction)` scans only the dedicated list, checks
+  directional headers, uses standalone host/URL checks for simpleDomain/hostRegex/literal kinds,
+  and returns matches sorted ascending by priority then id.
+- `DnrEngine` tracks `hasModifyRequest` / `hasModifyResponse` in `rebuildActiveSets()`.
+  `filterHeaders(details, headers, direction)` resolves matching rules across active sets, applies
+  operations case-insensitively, keeps response values as arrays / request values as strings, and
+  returns whether anything changed. Not installed as a new Electron listener: `main.js` calls it
+  from the existing `rewriteIdentityHeaders` (`onBeforeSendHeaders`) and `onHeadersReceived`
+  callbacks only when the corresponding flag is set.
+- Live verification: session CSP rules appended `script-src-attr 'none'` on cruciverba.it and
+  `script-src 'none'` on deloplen.com document responses; static AdGuard rulesets contain
+  block/allow/allowAllRequests only, so the modify list stays small (725 rules).
+
+### Extension shim (`src/main/extension-compat.js`)
+
+- `rattle-content-shim.js` sets a per-frame isolated-world guard (`__rattleCompatContentShim`) so
+  prepending it to multiple content-script entries or the synthetic entry does not duplicate
+  navigation messages.
+- Sub-frames now relay committed/completed; SW shim builds details with real sender `frameId`,
+  `parentFrameId: frameId === 0 ? -1 : 0`, and `transitionType: 'link' | 'auto_subframe'`.
+  History patching, popstate, and action-click relays stay top-frame-only.
+- Shim content change moves `SHIM_FINGERPRINT` to `d19f2bcac5...`; versioned wrappers migrate
+  enabled extensions on the next launch.
+
+### Verified outcomes
+
+- `npm.cmd test` 113/113; smoke 54/54 (one transient Ctrl+L focus timeout on first run, immediate rerun 54/54).
+- Broad AdGuard probe: network blocks (doubleclick, amazon-adsystem), local redirect resource
+  (googlesyndication), generic cosmetic hiding on example.com, CNN load, CSP modifications live.
+- Prime Video helper verified on packaged build (visible panel, click → official `usflex` flow,
+  prefilled email, native shopping-app button + hint).
+- Packaged: 310.8 MB / 21 files, app.asar 1.08 MB, exe 239.47 MB, VMP signed (1301 days), app reopened.

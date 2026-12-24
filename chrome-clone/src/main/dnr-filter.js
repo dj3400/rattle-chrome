@@ -45,6 +45,7 @@ const ELECTRON_RESOURCE_MAP = {
 };
 
 const ACTION_RANK = {
+  modifyHeaders: 0,
   block: 1,
   redirect: 2,
   upgradeScheme: 2,
@@ -342,12 +343,30 @@ function compileRedirect(action) {
   return usable ? out : null;
 }
 
+function compileHeaderOperations(list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const op = list[i];
+    if (!op || typeof op.header !== 'string' || !op.header.trim()) return null;
+    const operation = op.operation;
+    if (operation !== 'set' && operation !== 'append' && operation !== 'remove') return null;
+    if (operation === 'remove') {
+      out.push({ header: op.header.trim(), operation });
+    } else {
+      if (typeof op.value !== 'string') return null;
+      out.push({ header: op.header.trim(), operation, value: op.value });
+    }
+  }
+  return out.length ? out : null;
+}
+
 function compileRule(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const actionRaw = raw.action;
   if (!actionRaw || typeof actionRaw.type !== 'string') return null;
   const action = actionRaw.type;
-  if (action !== 'block' && action !== 'allow' && action !== 'allowAllRequests' && action !== 'redirect' && action !== 'upgradeScheme') {
+  if (action !== 'block' && action !== 'allow' && action !== 'allowAllRequests' && action !== 'redirect' && action !== 'upgradeScheme' && action !== 'modifyHeaders') {
     return null;
   }
   const condition = raw.condition;
@@ -398,6 +417,12 @@ function compileRule(raw) {
     const redirect = compileRedirect(actionRaw);
     if (!redirect) return null;
     compiled.redirect = redirect;
+  } else if (action === 'modifyHeaders') {
+    const requestHeaders = compileHeaderOperations(actionRaw.requestHeaders);
+    const responseHeaders = compileHeaderOperations(actionRaw.responseHeaders);
+    if (!requestHeaders && !responseHeaders) return null;
+    if (requestHeaders) compiled.requestHeaders = requestHeaders;
+    if (responseHeaders) compiled.responseHeaders = responseHeaders;
   }
   const caseSensitive = condition.isUrlFilterCaseSensitive === true;
   if (typeof condition.regexFilter === 'string' && condition.regexFilter) {
@@ -738,6 +763,7 @@ class CompiledRuleSet {
     this.ac = options.ac;
     this.scanRules = options.scanRules;
     this.alwaysRules = options.alwaysRules;
+    this.modifyRules = options.modifyRules || [];
     this.stats = options.stats;
     this._stamp = 0;
     this._hostCache = new Map();
@@ -746,6 +772,35 @@ class CompiledRuleSet {
 
   count() {
     return this.stats.compiled;
+  }
+
+  // modifyHeaders rules are compiled into a small dedicated list (AdGuard keeps
+  // its CSP-injection rules in the session ruleset rather than static ones) so
+  // the per-request block/allow hot path never scans them.
+  matchModifyRules(ctx, direction) {
+    const rules = this.modifyRules;
+    if (!rules.length) return null;
+    const prop = direction === 'request' ? 'requestHeaders' : 'responseHeaders';
+    const stamp = ++this._stamp;
+    let matched = null;
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (rule.stamp === stamp) continue;
+      rule.stamp = stamp;
+      if (!rule[prop]) continue;
+      if (!ruleMatches(rule, ctx)) continue;
+      if (rule.kind === 'simpleDomain' || rule.kind === 'hostRegex') {
+        if (!matchesDomainList(ctx.host, [rule.hostKey])) continue;
+      } else if (rule.kind === 'literal') {
+        if (!ctx.url.toLowerCase().includes(rule.literal)) continue;
+      }
+      if (!matched) matched = [];
+      matched.push(rule);
+    }
+    if (matched && matched.length > 1) {
+      matched.sort((a, b) => (a.priority - b.priority) || (a.id - b.id));
+    }
+    return matched;
   }
 
   // Allocation-free hot path: this runs for every network request against every
@@ -842,10 +897,12 @@ function createCompileState(rawRules, meta) {
     tokenMap: new Map(),
     scanRules: [],
     alwaysRules: [],
+    modifyRules: [],
     stats: {
       total: Array.isArray(rawRules) ? rawRules.length : 0,
       compiled: 0,
       dropped: 0,
+      modify: 0,
       simpleDomain: 0,
       hostRegex: 0,
       literal: 0,
@@ -866,6 +923,11 @@ function addRuleToCompileState(state, rawRule) {
   }
   rule.runtimeId = state.runtimeId;
   state.stats.compiled += 1;
+  if (rule.action === 'modifyHeaders') {
+    state.modifyRules.push(rule);
+    state.stats.modify += 1;
+    return;
+  }
   if (rule.kind === 'simpleDomain' || rule.kind === 'hostRegex') {
     addHostRule(state.hostMap, rule.hostKey, rule);
     if (rule.kind === 'simpleDomain') state.stats.simpleDomain += 1;
@@ -920,6 +982,7 @@ function finishCompileState(state) {
     ac,
     scanRules: state.scanRules,
     alwaysRules: state.alwaysRules,
+    modifyRules: state.modifyRules,
     stats: state.stats,
   });
 }

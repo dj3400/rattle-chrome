@@ -545,6 +545,51 @@ Video sign-in) and on the remaining per-request main-process hot paths.
 - No literal 10×/185×/8× claims are made; pass-9 changes are targeted allocation/work
   reductions measured with probes and the full test suites.
 
+### Optimization pass 10 — Prime Video code sign-in, AdGuard across sites, lighter extension relay
+
+Pass 10 addressed the remaining Prime Video "Sign in with code" gap, verified AdGuard beyond
+YouTube (network, cosmetic, redirects, and response-header CSP rules), and trimmed extension
+relay overhead.
+
+| Issue found | Evidence | Fix in pass 10 |
+|---|---|---|
+| Prime Video SSO password page had no code/shopping-app option | Real Chrome 159 and Rattle produce the same `amazon.com/ap/signin` page with only Password / Forgot password / Sign in / Keep me signed in; `#auth-signin-via-mshop-section` is only rendered by Amazon on the regular `usflex` sign-in flow. | Added a clearly labelled Rattle helper on top-frame Amazon pages when the URL/form is a Prime Video SSO sign-in (`amzn_prime_video_sso` / primevideo return URL) and Amazon's own shopping-app section is absent. Clicking **Sign in with code (Amazon Shopping app)** saves the Prime SSO return URL + email in tab `sessionStorage` and opens Amazon's official regular `usflex` sign-in. On that page the saved email is prefilled and a hint points to Amazon's native **Sign in with Amazon shopping app** button (which opens the real security-code screen). After code verification and a signed-in Amazon landing page, Rattle returns the tab to the saved Prime Video SSO URL. |
+| AdGuard only verified on YouTube | Broad probe on non-YouTube sites: network requests to `ad.doubleclick.net`, `googleads.g.doubleclick.net`, `aax-us-east.amazon-adsystem.com`, `static.doubleclick.net` failed with `ERR_BLOCKED_BY_CLIENT`; `pagead2.googlesyndication.com/.../adsbygoogle.js` was redirected to AdGuard's local web-accessible resource (HTTP 200); control `example.com/favicon.ico` loaded. Generic cosmetic markup injected into `example.com` (`#google_ads_iframe_99`, `.sponsored-ad`) computed to `display:none`. AdGuard session `modifyHeaders` rules were still dropped by Rattle's DNR compiler. | Verified cosmetic + network + redirect filtering are live on arbitrary sites. Added `modifyHeaders` support: compiled rules are stored in a dedicated `modifyRules` list (never scanned by the block/allow hot path), with `set` / `append` / `remove` handling for request and response headers through the existing `onBeforeSendHeaders` and `onHeadersReceived` hooks. Live CSP check: `cruciverba.it` response gained `script-src-attr 'none'`; `deloplen.com` gained `script-src 'none'`. |
+| Extension content shim ran more than once per frame and relayed every iframe as top-frame work | AdGuard saw duplicate committed/completed messages on one page load and sub-frames were dropped at the top of the shim (or reported `frameId: 0`). | Added a per-frame run-once guard to the content shim; sub-frames now relay `committed`/`completed` with real `frameId` and `parentFrameId` / `auto_subframe` transition metadata for AdGuard's cosmetic frame processor, while history patching and action relays stay top-frame only. Fingerprint-versioned worker wrappers force the updated shim to load. |
+
+#### Honest remaining limits after pass 10
+
+- The Prime Video code helper does not fake an Amazon page or code: it routes through Amazon's
+  official regular sign-in where Amazon server-renders the shopping-app button, then returns to
+  Prime Video after approval. Completing it requires a real Amazon account plus approval in the
+  Amazon Shopping app; automated probes stop before submitting a real code.
+- Amazon can change its SSO/sign-in DOM or endpoints; the helper is best-effort and self-disables
+  when Amazon's native shopping-app section is already present.
+- AdGuard's own filtering-log/statistics webRequest stream is still not bridged; static ruleset
+  compilation still takes ~0.5–0.6 s in sliced slices at startup.
+- `modifyHeaders` response-header rules run on document/sub-frame responses (`mainFrame`,
+  `subFrame`); header modifiers aimed at non-document resource types are not applied. Rules are
+  applied in ascending priority/id order so higher priority operations win.
+- Localhost/IP addresses may not receive AdGuard's generic cosmetic rules depending on filter
+  policy; regular sites are covered.
+- No literal 10×/185×/8× claims are made; pass-10 work is measured with live probes and suites.
+
+### Optimization pass 10 verification
+
+- `npm.cmd test`: **113/113 pass** (includes new `modifyHeaders` compile/match/precedence test).
+- Smoke test: **54/54 checks pass** (one initial attempt hit a transient Ctrl+L focus timeout;
+  immediate rerun passed 54/54).
+- Broad AdGuard probe: 4 ad/tracker hosts blocked with `ERR_BLOCKED_BY_CLIENT`, 1 redirected to
+  AdGuard's local resource (HTTP 200), control request allowed; cosmetic elements hidden on
+  `example.com`; CSP headers appended as above; CNN loaded with 37/200 ad candidates hidden.
+- Prime Video probe: packaged build shows visible `#rattle-code-signin` helper on Prime SSO email
+  and password pages; click opens regular Amazon `usflex` sign-in with email prefilled (`jeff@amazon.com`);
+  Continue lands on Amazon's password/`ax/claim` page with native `Sign in with Amazon shopping app`
+  plus Rattle hint; only the real code submission step requires user credentials/app approval.
+- Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.08 MB**,
+  `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left),
+  app reopened. Running after relaunch: 6 processes / ~825 MB working set on the real profile.
+
 ### Optimization pass 9 verification
 
 - `npm.cmd test`: **112/112 pass**.

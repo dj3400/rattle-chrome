@@ -327,6 +327,193 @@ for (const type of ['pointerdown', 'keydown']) {
   window.addEventListener(type, reportUserInput, { capture: true, passive: true });
 }
 
+// Amazon's Prime Video SSO password page on www.amazon.com does not render the
+// native "Sign in with Amazon shopping app" (security-code) option, even though
+// the regular Amazon sign-in flow does. Add a browser-level helper that routes
+// through Amazon's official security-code flow on the same account and returns
+// to the Prime Video SSO request after the code is verified. This never fakes
+// Amazon page state: it only navigates to official Amazon endpoints and detects
+// the signed-in Amazon page to resume the original SSO URL.
+function installAmazonCodeSigninHelper () {
+  try {
+    if (window.top !== window) return;
+    const host = String(window.location.hostname || '').toLowerCase();
+    if (!/(^|\.)amazon\.[a-z.]+$/.test(host)) return;
+    if (!/^https?:$/.test(window.location.protocol)) return;
+
+    const RETURN_KEY = 'rattle.amazonCode.return';
+    const EMAIL_KEY = 'rattle.amazonCode.email';
+    const TIME_KEY = 'rattle.amazonCode.time';
+    const MAX_AGE_MS = 15 * 60 * 1000;
+    const read = (key) => { try { return window.sessionStorage.getItem(key) || ''; } catch { return ''; } };
+    const write = (key, value) => { try { window.sessionStorage.setItem(key, String(value)); } catch { /* ignore */ } };
+    const clearState = () => {
+      try {
+        window.sessionStorage.removeItem(RETURN_KEY);
+        window.sessionStorage.removeItem(EMAIL_KEY);
+        window.sessionStorage.removeItem(TIME_KEY);
+      } catch { /* ignore */ }
+    };
+    const safeReturnUrl = (raw) => {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== 'https:') return '';
+        if (!/(^|\.)amazon\.[a-z.]+$/.test(parsed.hostname.toLowerCase())) return '';
+        if (!/^\/ap\/signin(?:\/|$)/.test(parsed.pathname)) return '';
+        return parsed.href;
+      } catch { return ''; }
+    };
+    const rawReturn = read(RETURN_KEY);
+    const savedAt = Number(read(TIME_KEY)) || 0;
+    const returnUrl = (rawReturn && savedAt && (Date.now() - savedAt) < MAX_AGE_MS) ? safeReturnUrl(rawReturn) : '';
+    if (rawReturn && !returnUrl) clearState();
+
+    const pathname = String(window.location.pathname || '');
+    const isSigninPage = /^\/ap\/signin(?:\/|$)/.test(pathname) || /^\/ax\/claim(?:\/|$)/.test(pathname);
+    const isAuthPath = /^\/ap\//.test(pathname) || /^\/ax\//.test(pathname);
+    const isSignedIn = () => Boolean(
+      document.querySelector('#nav-item-signout, [data-nav-role="signout"], #nav-link-accountList[aria-label*="Hello" i]')
+      || /hello/i.test((document.querySelector('#nav-link-accountList-nav-line-1') || {}).textContent || '')
+    );
+
+    const decodeApe = (value) => {
+      const text = String(value || '');
+      if (!text.startsWith('ape:')) return text;
+      try { return window.atob(text.slice(4)); } catch { return text; }
+    };
+    const isPrimeVideoSso = () => {
+      if (/amzn_prime_video|primevideo/i.test(window.location.href)) return true;
+      try {
+        if (document.querySelector('a[href*="primevideo.com"]')) return true;
+        const forms = document.querySelectorAll('form');
+        for (let i = 0; i < forms.length; i += 1) {
+          const form = forms[i];
+          if (/primevideo/i.test(form.getAttribute('action') || '')) return true;
+          const ret = form.querySelector('input[name="openid.return_to"]');
+          if (ret && /primevideo/i.test(decodeApe(ret.value))) return true;
+        }
+      } catch { /* ignore */ }
+      return false;
+    };
+
+    const regularSigninUrl = () => {
+      const url = new URL('https://www.amazon.com/ap/signin');
+      url.search = new URLSearchParams({
+        'openid.return_to': 'https://www.amazon.com/?ref_=nav_ya_signin',
+        'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
+        'openid.assoc_handle': 'usflex',
+        'openid.mode': 'checkid_setup',
+        'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select',
+        'openid.ns': 'http://specs.openid.net/auth/2.0',
+      }).toString();
+      return url.href;
+    };
+
+    const styleHint = (element) => {
+      element.style.cssText = 'margin:12px 0;padding:10px 12px;border:1px solid #d5d9d9;border-radius:8px;background:#f7fafa;font:13px/1.35 Arial,sans-serif;color:#0f1111;';
+    };
+
+    const addMshopHint = () => {
+      const mshop = document.querySelector('#auth-signin-via-mshop-section');
+      if (!mshop || !returnUrl) return;
+      if (!document.getElementById('rattle-code-hint')) {
+        const hint = document.createElement('div');
+        hint.id = 'rattle-code-hint';
+        styleHint(hint);
+        hint.innerHTML = '<strong>Rattle:</strong> use the button below to get a security code from your Amazon Shopping app. After you verify it, Rattle returns you to Prime Video.';
+        mshop.parentNode.insertBefore(hint, mshop);
+        try { mshop.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { /* ignore */ }
+      }
+    };
+
+    const addHelperButton = () => {
+      if (!isSigninPage || !isPrimeVideoSso()) return false;
+      if (document.getElementById('rattle-code-signin')) return true;
+      if (document.querySelector('#auth-signin-via-mshop-section')) return false;
+      const password = document.querySelector('#ap_password');
+      const visibleEmail = document.querySelector('#ap_email_login, #ap_email, input[name="email"]:not([type="hidden"])');
+      const form = (password && password.closest('form')) || (visibleEmail && visibleEmail.closest('form')) || document.querySelector('form[name="signin"]') || document.querySelector('#ap_signin_form');
+      const host = document.createElement('div');
+      host.id = 'rattle-code-signin';
+      styleHint(host);
+      const title = document.createElement('div');
+      title.textContent = 'Sign in with code';
+      title.style.cssText = 'font-weight:700;font-size:14px;margin-bottom:6px;';
+      const btn = document.createElement('button');
+      btn.id = 'rattle-code-signin-btn';
+      btn.type = 'button';
+      btn.textContent = "Sign in with code (Amazon Shopping app)";
+      btn.style.cssText = 'width:100%;padding:9px 12px;border:1px solid #888;border-radius:8px;background:linear-gradient(#f7dfa5,#f0c14b);color:#111;font:600 13px Arial,sans-serif;cursor:pointer;';
+      const note = document.createElement('div');
+      note.textContent = "Uses Amazon's official security-code flow. After verifying the code from your Amazon Shopping app, you'll return to Prime Video.";
+      note.style.cssText = 'margin-top:6px;font-size:12px;color:#565959;line-height:1.35;';
+      btn.addEventListener('click', () => {
+        try {
+          const emailInput = document.querySelector('input[name="email"]:not([type="hidden"])');
+          const hiddenEmail = document.querySelector('input[name="email"][type="hidden"], input[name="email"]');
+          const email = String((emailInput && emailInput.value) || (hiddenEmail && hiddenEmail.value) || read(EMAIL_KEY) || '').trim();
+          if (email) write(EMAIL_KEY, email);
+          write(RETURN_KEY, window.location.href);
+          write(TIME_KEY, Date.now());
+          window.location.href = regularSigninUrl();
+        } catch { /* ignore */ }
+      });
+      host.appendChild(title);
+      host.appendChild(btn);
+      host.appendChild(note);
+      try {
+        if (form && form.parentNode) form.parentNode.insertBefore(host, form.nextSibling);
+        else {
+          const container = document.querySelector('#ap_container, #authportal-main-section, main, .a-container') || document.body;
+          container.appendChild(host);
+        }
+      } catch { return false; }
+      return true;
+    };
+
+    let attempts = 0;
+    const scan = () => {
+      attempts += 1;
+      // After the security code is verified, Amazon redirects to the regular
+      // signed-in home page. Resume the saved Prime Video SSO request so the
+      // existing Amazon session signs the user into Prime Video directly.
+      if (returnUrl && !isAuthPath) {
+        if (isSignedIn()) {
+          clearState();
+          try { window.location.replace(returnUrl); } catch { /* ignore */ }
+          return;
+        }
+        if (attempts < 8) setTimeout(scan, 400);
+        return;
+      }
+      if (returnUrl && isSigninPage) {
+        const emailInput = document.querySelector('#ap_email_login, #ap_email, input[name="email"]:not([type="hidden"])');
+        const savedEmail = read(EMAIL_KEY);
+        if (emailInput && savedEmail && !emailInput.value) {
+          try {
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(emailInput, savedEmail);
+            emailInput.dispatchEvent(new Event('input', { bubbles: true }));
+            emailInput.dispatchEvent(new Event('change', { bubbles: true }));
+          } catch { /* ignore */ }
+        }
+        addMshopHint();
+        if (attempts < 20 && !document.querySelector('#auth-signin-via-mshop-section') && !emailInput) {
+          setTimeout(scan, 250);
+        }
+      } else if (isSigninPage && !returnUrl) {
+        addHelperButton();
+        if (attempts < 20 && isPrimeVideoSso() && !document.getElementById('rattle-code-signin') && !document.querySelector('#auth-signin-via-mshop-section')) {
+          setTimeout(scan, 200);
+        }
+      }
+    };
+    if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', scan, { once: true });
+    else scan();
+  } catch { /* never break page preload */ }
+}
+try { installAmazonCodeSigninHelper(); } catch { /* ignore */ }
+
 if (window.location.protocol === 'rattle:') {
   contextBridge.exposeInMainWorld('chromeClone', {
     getBootstrap: () => ipcRenderer.invoke('internal:bootstrap'),

@@ -217,16 +217,17 @@ const SHIM_FILES = {
           }
         };
         const kind = message.kind || 'committed';
+        const frameId = (sender && typeof sender.frameId === 'number') ? sender.frameId : 0;
         const details = {
           tabId: sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : 0,
-          frameId: (sender && typeof sender.frameId === 'number') ? sender.frameId : 0,
+          frameId,
           url: message.url || (sender && sender.url) || '',
-          transitionType: 'link',
+          transitionType: frameId === 0 ? 'link' : 'auto_subframe',
           transitionQualifiers: [],
           timeStamp: Date.now(),
           documentId: '',
           parentDocumentId: undefined,
-          parentFrameId: -1,
+          parentFrameId: frameId === 0 ? -1 : 0,
           documentLifecycle: 'active',
         };
         if (kind === 'history') {
@@ -432,6 +433,10 @@ const SHIM_FILES = {
   'rattle-compat-page.html': `<!doctype html><html><head><meta charset="utf-8"><title>Rattle Extension Bridge</title></head><body></body></html>\n`,
   'rattle-content-shim.js': `/* Rattle extension content-script compatibility shim */
 (function () {
+  try {
+    if (globalThis.__rattleCompatContentShim) return;
+    globalThis.__rattleCompatContentShim = true;
+  } catch (e) {}
   const chromeApi = (typeof chrome !== 'undefined') ? chrome : (globalThis.chrome = {});
   const makeEvent = () => {
     const listeners = new Set();
@@ -458,13 +463,12 @@ const SHIM_FILES = {
     };
   }
 
-  // Navigation relay only makes sense for the top document. Sub-frames used to
-  // message the service worker twice each on every page load (and patch their
-  // own history) even though the relay reports frameId 0, waking every ad-block
-  // / dark-mode worker for no benefit.
+  // Sub-frames also relay committed/completed so extensions (AdGuard's cosmetic
+  // frame processor, dark mode, etc.) see iframe navigations with their real
+  // frameId. History patching and action relays stay top-frame only to keep
+  // sub-frame overhead negligible.
   let isTopFrame = false;
   try { isTopFrame = window.top === window; } catch (e) { isTopFrame = false; }
-  if (!isTopFrame) return;
 
   const report = (kind) => {
     try {
@@ -474,8 +478,8 @@ const SHIM_FILES = {
     } catch (e) {}
   };
 
-  const details = { url: location.href };
   const emitLocal = (kind) => {
+    if (!isTopFrame) return;
     try {
       const ev = kind === 'history' ? chromeApi.webNavigation.onHistoryStateUpdated : chromeApi.webNavigation.onCommitted;
       if (ev && ev._emit) ev._emit({ tabId: 0, frameId: 0, url: location.href, transitionType: 'auto_subframe', transitionQualifiers: [], timeStamp: Date.now(), documentId: '', parentFrameId: -1 });
@@ -497,34 +501,36 @@ const SHIM_FILES = {
     setTimeout(onReady, 0);
   }
   window.addEventListener('load', onReady, { once: true });
-  window.addEventListener('popstate', () => {
-    report('history');
-    emitLocal('history');
-  });
-  const origPushState = history.pushState;
-  const origReplaceState = history.replaceState;
-  history.pushState = function (...args) {
-    const result = origPushState.apply(this, args);
-    report('history');
-    emitLocal('history');
-    return result;
-  };
-  history.replaceState = function (...args) {
-    const result = origReplaceState.apply(this, args);
-    report('history');
-    emitLocal('history');
-    return result;
-  };
+  if (isTopFrame) {
+    window.addEventListener('popstate', () => {
+      report('history');
+      emitLocal('history');
+    });
+    const origPushState = history.pushState;
+    const origReplaceState = history.replaceState;
+    history.pushState = function (...args) {
+      const result = origPushState.apply(this, args);
+      report('history');
+      emitLocal('history');
+      return result;
+    };
+    history.replaceState = function (...args) {
+      const result = origReplaceState.apply(this, args);
+      report('history');
+      emitLocal('history');
+      return result;
+    };
 
-  // Action click relay from page (optional)
-  window.addEventListener('message', (event) => {
-    try {
-      if (!event || event.source !== window || !event.data || event.data.__rattleCompat !== 'action-click') return;
-      if (chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
-        chromeApi.runtime.sendMessage({ __rattleCompat: 'action-click', url: location.href }, () => { void chromeApi.runtime.lastError; });
-      }
-    } catch (e) {}
-  });
+    // Action click relay from page (optional)
+    window.addEventListener('message', (event) => {
+      try {
+        if (!event || event.source !== window || !event.data || event.data.__rattleCompat !== 'action-click') return;
+        if (chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
+          chromeApi.runtime.sendMessage({ __rattleCompat: 'action-click', url: location.href }, () => { void chromeApi.runtime.lastError; });
+        }
+      } catch (e) {}
+    });
+  }
 })();
 `,
 };

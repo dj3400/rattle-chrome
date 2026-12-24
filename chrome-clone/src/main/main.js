@@ -870,6 +870,15 @@ function ensureSession(partition) {
           }
         }
       } catch { /* ignore malformed headers */ }
+      try {
+        if (dnrEngineInstance && dnrEngineInstance.hasModifyResponseRules()) {
+          const responseHeaders = details.responseHeaders || {};
+          if (dnrEngineInstance.filterHeaders(details, responseHeaders, 'response')) {
+            callback({ responseHeaders });
+            return;
+          }
+        }
+      } catch { /* ignore malformed header rules */ }
       callback({});
     });
   } catch (error) {
@@ -941,6 +950,9 @@ function ensureSession(partition) {
         dntKey = lowerKeys.dnt || 'DNT';
       }
       if (headers[dntKey] !== '1') headers[dntKey] = '1';
+    }
+    if (dnrEngineInstance && dnrEngineInstance.hasModifyRequestRules()) {
+      try { dnrEngineInstance.filterHeaders(details, headers, 'request'); } catch { /* ignore malformed header rules */ }
     }
     return headers;
   };

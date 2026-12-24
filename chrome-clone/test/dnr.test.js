@@ -223,6 +223,43 @@ test('compileRuleSetAsync matches the synchronous compiler and supports all rule
   }
 });
 
+test('modifyHeaders rules compile into a dedicated list and match without affecting block decisions', () => {
+  const set = compileRuleSet([
+    { id: 1, priority: 1, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'append', value: "script-src 'none'" }] }, condition: { urlFilter: '||deloplen.com^' } },
+    { id: 2, priority: 208, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'append', value: "script-src-attr 'none'" }] }, condition: { urlFilter: '*', resourceTypes: ['main_frame'], initiatorDomains: ['site.example'], excludedRequestDomains: ['skip.example'] } },
+    { id: 3, priority: 1, action: { type: 'modifyHeaders', requestHeaders: [{ header: 'X-Rattle-Test', operation: 'set', value: '1' }, { header: 'DNT', operation: 'remove' }] }, condition: { urlFilter: '*' } },
+    { id: 4, priority: 1, action: { type: 'block' }, condition: { urlFilter: '||deloplen.com^' } },
+  ], { runtimeId: 'ext-6' });
+  assert.equal(set.stats.modify, 3);
+  assert.equal(set.modifyRules.length, 3);
+  // Normal block/allow matching stays untouched by header-modification rules.
+  const blocked = set.match(ctx('https://deloplen.com/a.js', { resourceType: 'script' }));
+  assert.equal(blocked.id, 4);
+  assert.equal(blocked.action, 'block');
+  // URL-filtered response rule matches its domain and resource type only.
+  const c1 = ctx('https://deloplen.com/ad.js', { resourceType: 'script' });
+  const r1 = set.matchModifyRules(c1, 'response');
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].id, 1);
+  assert.equal(set.matchModifyRules(ctx('https://deloplen.com/ad.js', { resourceType: 'main_frame' }), 'response')[0].id, 1);
+  assert.equal(set.matchModifyRules(ctx('https://clean.example/a.js', { resourceType: 'script' }), 'response'), null);
+  // Initiator/domain/resource conditions and priority ordering are honoured.
+  const c2 = ctx('https://site.example/page', { resourceType: 'main_frame', initiatorOrigin: 'https://site.example' });
+  const r2 = set.matchModifyRules(c2, 'response').map((r) => r.id);
+  assert.deepEqual(r2, [2]);
+  const c3 = ctx('https://site.example/page', { resourceType: 'main_frame', initiatorOrigin: 'https://other.example' });
+  assert.equal(set.matchModifyRules(c3, 'response'), null);
+  const c4 = ctx('https://skip.example/page', { resourceType: 'main_frame', initiatorOrigin: 'https://site.example' });
+  assert.equal(set.matchModifyRules(c4, 'response'), null);
+  const req = set.matchModifyRules(ctx('https://clean.example/a', { resourceType: 'script' }), 'request');
+  assert.equal(req.length, 1);
+  assert.equal(req[0].id, 3);
+  // Invalid modifyHeaders operations are rejected.
+  assert.equal(compileRule({ id: 9, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'X-A', operation: 'bogus', value: '1' }] }, condition: { urlFilter: '*' } }), null);
+  assert.equal(compileRule({ id: 10, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'X-A', operation: 'set' }] }, condition: { urlFilter: '*' } }), null);
+  assert.equal(compileRule({ id: 11, action: { type: 'modifyHeaders', requestHeaders: [{ header: 'X-A', operation: 'remove' }] }, condition: { urlFilter: '*' } }).action, 'modifyHeaders');
+});
+
 test('action precedence ranks allow above redirect and block at equal priority', () => {
   assert.ok(ACTION_RANK.allow > ACTION_RANK.block);
   assert.ok(ACTION_RANK.allowAllRequests > ACTION_RANK.block);
