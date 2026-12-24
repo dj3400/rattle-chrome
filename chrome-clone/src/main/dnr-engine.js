@@ -1,0 +1,961 @@
+'use strict';
+
+// Main-process enforcement for extension declarativeNetRequest rules.
+//
+// Electron exposes the chrome.declarativeNetRequest extension API, but its
+// network stack does not apply extension DNR rulesets (neither static
+// rule_resources nor dynamic/session rules). This engine reads each enabled
+// extension's rules (static rule files + runtime dynamic/session rules via a
+// service-worker preload bridge), compiles them with dnr-filter.js and enforces
+// the result from webRequest.onBeforeRequest.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { BrowserWindow, ipcMain, app } = require('electron');
+const dnr = require('./dnr-filter');
+
+const DNR_PERMISSIONS = new Set([
+  'declarativeNetRequest',
+  'declarativeNetRequestWithHostAccess',
+  'declarativeNetRequestFeedback',
+]);
+
+const DEBUG = process.env.RATTLE_DNR_DEBUG === '1';
+function debugLog(...args) {
+  if (!DEBUG) return;
+  try { console.log('[adblock:debug]', ...args); } catch { /* ignore */ }
+}
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (timer.unref) timer.unref();
+  });
+}
+
+function manifestHasDnr(manifest) {
+  if (!manifest || typeof manifest !== 'object') return false;
+  if (manifest.declarative_net_request && Array.isArray(manifest.declarative_net_request.rule_resources)) return true;
+  if (Array.isArray(manifest.permissions) && manifest.permissions.some((perm) => DNR_PERMISSIONS.has(perm))) return true;
+  return false;
+}
+
+function readManifest(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')); } catch { return null; }
+}
+
+function findExtensionPage(dir, manifest) {
+  const candidates = ['rattle-compat-page.html'];
+  if (manifest) {
+    if (manifest.options_ui && typeof manifest.options_ui.page === 'string') candidates.push(manifest.options_ui.page);
+    if (typeof manifest.options_page === 'string') candidates.push(manifest.options_page);
+    if (manifest.action && typeof manifest.action.default_popup === 'string') candidates.push(manifest.action.default_popup);
+    if (manifest.browser_action && typeof manifest.browser_action.default_popup === 'string') candidates.push(manifest.browser_action.default_popup);
+  }
+  for (const rel of candidates) {
+    try {
+      const full = path.join(dir, rel.replace(/^\//, ''));
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return rel.replace(/^\/+/, '');
+    } catch { /* try next */ }
+  }
+  return null;
+}
+
+function pageUrlFor(runtimeId, relPath) {
+  return `chrome-extension://${runtimeId}/${relPath.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+function runtimeRulesFingerprint(kind, rules) {
+  if (!Array.isArray(rules)) return '';
+  let hash = 2166136261;
+  hash = Math.imul(hash ^ rules.length, 16777619) >>> 0;
+  for (let i = 0; i < rules.length; i += 1) {
+    const rule = rules[i];
+    if (!rule || typeof rule !== 'object') continue;
+    const condition = rule.condition || {};
+    let mix = (Number(rule.id) || 0) + (Number(rule.priority) || 0) * 7919;
+    const actionType = (rule.action && rule.action.type) || '';
+    mix += actionType.length * 131;
+    if (typeof condition.urlFilter === 'string') mix += condition.urlFilter.length * 31;
+    if (typeof condition.regexFilter === 'string') mix += condition.regexFilter.length * 17;
+    if (Array.isArray(condition.requestDomains)) mix += condition.requestDomains.length * 7;
+    if (Array.isArray(condition.initiatorDomains)) mix += condition.initiatorDomains.length * 13;
+    if (Array.isArray(condition.resourceTypes)) mix += condition.resourceTypes.length * 3;
+    if (Array.isArray(condition.excludedRequestDomains)) mix += condition.excludedRequestDomains.length * 5;
+    if (Array.isArray(condition.excludedInitiatorDomains)) mix += condition.excludedInitiatorDomains.length * 11;
+    hash = Math.imul(hash ^ mix, 16777619) >>> 0;
+  }
+  return `${kind}:${rules.length}:${hash}`;
+}
+
+class DnrEngine {
+  constructor(options) {
+    this.partition = options.partition;
+    this.preloadPath = options.preloadPath;
+    this.session = null;
+    this.extensions = new Map();
+    this.allowAll = new Map();
+    this.installedSessions = new WeakSet();
+    this.preloadSessions = new WeakSet();
+    this.bridgeByWebContents = new Map();
+    this.workersByVersion = new Map();
+    this.workerStateByRuntime = new Map();
+    this.workerWaiters = new Map();
+    this.ipcBound = false;
+    this.rulesetState = null;
+    this.rulesetStateDirty = false;
+    this.rulesetStateTimer = null;
+    this.stats = {
+      requests: 0,
+      blocked: 0,
+      redirected: 0,
+      allowedByRule: 0,
+      allowAllFrames: 0,
+      ruleSetsLoaded: 0,
+      workerQueries: 0,
+      lastBlock: null,
+    };
+  }
+
+  rulesetStatePath() {
+    try { return path.join(app.getPath('userData'), 'dnr-ruleset-state.json'); } catch { return ''; }
+  }
+
+  loadRulesetState() {
+    if (this.rulesetState) return this.rulesetState;
+    this.rulesetState = {};
+    const file = this.rulesetStatePath();
+    if (!file) return this.rulesetState;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (parsed && typeof parsed === 'object') this.rulesetState = parsed;
+    } catch { /* first run or unreadable */ }
+    return this.rulesetState;
+  }
+
+  persistRulesetState() {
+    if (this.rulesetStateTimer) return;
+    this.rulesetStateTimer = setTimeout(() => {
+      this.rulesetStateTimer = null;
+      const file = this.rulesetStatePath();
+      if (!file) return;
+      try { fs.writeFileSync(file, JSON.stringify(this.rulesetState || {}), 'utf8'); } catch { /* ignore */ }
+    }, 250);
+    if (this.rulesetStateTimer.unref) this.rulesetStateTimer.unref();
+  }
+
+  savedEnabledRulesets(ext) {
+    const state = this.loadRulesetState();
+    const entry = state && state[ext.id];
+    if (!entry || !Array.isArray(entry.enabled)) return null;
+    const valid = [];
+    for (const id of entry.enabled) {
+      const key = String(id);
+      if (ext.manifestRuleResources.has(key)) valid.push(key);
+    }
+    return valid;
+  }
+
+  applyEnabledDetail(ext, detail) {
+    const enable = detail && Array.isArray(detail.enableRulesetIds) ? detail.enableRulesetIds : [];
+    const disable = detail && Array.isArray(detail.disableRulesetIds) ? detail.disableRulesetIds : [];
+    for (const rawId of enable) {
+      const id = String(rawId);
+      if (ext.manifestRuleResources.has(id)) ext.enabledRulesetIds.add(id);
+    }
+    for (const rawId of disable) ext.enabledRulesetIds.delete(String(rawId));
+    ext.detailTracked = true;
+    ext.enabledRulesetsTouched = true;
+    const state = this.loadRulesetState();
+    state[ext.id] = { enabled: [...ext.enabledRulesetIds], updatedAt: Date.now() };
+    this.persistRulesetState();
+  }
+
+  bindIpc() {
+    if (this.ipcBound || !ipcMain) return;
+    this.ipcBound = true;
+    ipcMain.on('rattle:extension-dnr-changed', (event, payload) => {
+      try {
+        const entry = this.bridgeByWebContents.get(event.sender.id);
+        if (!entry) return;
+        const ext = this.extensions.get(entry.runtimeId);
+        if (!ext) return;
+        const kind = payload && payload.kind ? String(payload.kind) : '';
+        if (kind === 'enabled-changed') {
+          ext.enabledRulesetsTouched = true;
+          if (payload && payload.detail) this.applyEnabledDetail(ext, payload.detail);
+        }
+        this.scheduleRefresh(ext, 60);
+      } catch (error) {
+        console.warn('[adblock] bridge notification failed:', error && error.message ? error.message : error);
+      }
+    });
+  }
+
+  install(session) {
+    if (!session || this.installedSessions.has(session)) return;
+    this.installedSessions.add(session);
+    this.session = session;
+    this.bindIpc();
+    // Expose the DNR bridge to extension service workers without creating extra
+    // hidden renderer windows. The preload only runs code in the SW's isolated
+    // preload scope and exposes a small contextBridge API to the SW itself.
+    if (!this.preloadSessions.has(session)) {
+      try {
+        session.registerPreloadScript({
+          id: 'rattle-dnr-sw-bridge',
+          type: 'service-worker',
+          filePath: this.preloadPath,
+          matches: ['chrome-extension://*/*'],
+        });
+        this.preloadSessions.add(session);
+        debugLog('registered service-worker preload', this.preloadPath);
+      } catch (error) {
+        console.warn('[adblock] could not register service-worker bridge:', error && error.message ? error.message : error);
+      }
+    }
+    try {
+      session.serviceWorkers.on('running-status-changed', (details) => this.onWorkerStatus(details));
+      session.serviceWorkers.on('registration-completed', () => this.scanRunningWorkers());
+      this.scanRunningWorkers();
+    } catch (error) {
+      console.warn('[adblock] service worker tracking unavailable:', error && error.message ? error.message : error);
+    }
+    try {
+      session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
+        let decision = null;
+        try {
+          decision = this.decide(details);
+        } catch (error) {
+          try { console.warn('[adblock] request match failed:', error && error.message ? error.message : error); } catch { /* ignore */ }
+        }
+        if (!decision) {
+          callback({});
+          return;
+        }
+        if (decision.redirectURL) {
+          callback({ redirectURL: decision.redirectURL });
+          return;
+        }
+        if (decision.cancel) {
+          callback({ cancel: true });
+          return;
+        }
+        callback({});
+      });
+    } catch (error) {
+      console.warn('[adblock] could not install request hook:', error && error.message ? error.message : error);
+    }
+  }
+
+  scanRunningWorkers() {
+    if (!this.session) return;
+    try {
+      const running = this.session.serviceWorkers.getAllRunning();
+      for (const versionId of Object.keys(running)) {
+        this.attachWorker(Number(versionId));
+      }
+    } catch { /* ignore */ }
+  }
+
+  onWorkerStatus(details) {
+    const raw = details && (details.details || details);
+    if (!raw) return;
+    const versionId = Number(raw.versionId);
+    const status = raw.runningStatus;
+    if (!Number.isFinite(versionId)) return;
+    if (status === 'running' || status === 'starting') {
+      this.attachWorker(versionId);
+    } else if (status === 'stopped') {
+      this.detachWorker(versionId);
+    }
+  }
+
+  attachWorker(versionId) {
+    if (!this.session) return null;
+    let worker = null;
+    try { worker = this.session.serviceWorkers.getWorkerFromVersionID(versionId); } catch { worker = null; }
+    if (!worker) return null;
+    const existing = this.workersByVersion.get(versionId);
+    if (existing && existing.worker === worker) return existing;
+    const scope = String(worker.scope || '');
+    const match = /^chrome-extension:\/\/([^/]+)\//.exec(scope);
+    if (!match) return null;
+    const runtimeId = match[1];
+    const ext = this.extensions.get(runtimeId);
+    if (!ext) {
+      debugLog('worker running for unregistered extension', runtimeId);
+      return null;
+    }
+    debugLog('attached worker', runtimeId, versionId);
+    ext.workerBroken = false;
+    ext.dormant = false;
+    const state = {
+      runtimeId,
+      versionId,
+      worker,
+      pending: new Map(),
+      nextId: 1,
+      registered: false,
+    };
+    this.workersByVersion.set(versionId, state);
+    this.workerStateByRuntime.set(runtimeId, state);
+    ext.workerState = state;
+    try {
+      worker.ipc.on('rattle-dnr-registered', () => {
+        state.registered = true;
+        const current = this.extensions.get(runtimeId);
+        if (current) this.scheduleRefresh(current, 30);
+        this.resolveWorkerWaiters(runtimeId, state);
+      });
+      worker.ipc.on('rattle-dnr-changed', (_event, kind, detail) => {
+        const current = this.extensions.get(runtimeId);
+        if (!current) return;
+        if (kind === 'enabled-changed') {
+          current.enabledRulesetsTouched = true;
+          if (detail && (Array.isArray(detail.enableRulesetIds) || Array.isArray(detail.disableRulesetIds))) {
+            this.applyEnabledDetail(current, detail);
+          }
+        }
+        this.scheduleRefresh(current, 60);
+      });
+      worker.ipc.on('rattle-dnr-response', (_event, message) => {
+        if (!message) return;
+        const id = message.id;
+        const pending = state.pending.get(id);
+        if (!pending) return;
+        state.pending.delete(id);
+        pending(message.result);
+      });
+    } catch (error) {
+      console.warn('[adblock] could not listen to extension worker:', error && error.message ? error.message : error);
+    }
+    this.resolveWorkerWaiters(runtimeId, state);
+    this.scheduleRefresh(ext, 60);
+    return state;
+  }
+
+  detachWorker(versionId) {
+    const state = this.workersByVersion.get(versionId);
+    if (!state) return;
+    this.workersByVersion.delete(versionId);
+    for (const [, resolve] of state.pending) {
+      try { resolve(null); } catch { /* ignore */ }
+    }
+    state.pending.clear();
+    if (this.workerStateByRuntime.get(state.runtimeId) === state) {
+      this.workerStateByRuntime.delete(state.runtimeId);
+    }
+    const ext = this.extensions.get(state.runtimeId);
+    if (ext && ext.workerState === state) ext.workerState = null;
+  }
+
+  resolveWorkerWaiters(runtimeId, state) {
+    const waiters = this.workerWaiters.get(runtimeId);
+    if (!waiters) return;
+    this.workerWaiters.delete(runtimeId);
+    for (const resolve of waiters) {
+      try { resolve(state); } catch { /* ignore */ }
+    }
+  }
+
+  waitForWorker(ext, timeoutMs) {
+    const existing = this.workerStateByRuntime.get(ext.runtimeId);
+    if (existing) return Promise.resolve(existing);
+    if (this.session) {
+      try { this.scanRunningWorkers(); } catch { /* ignore */ }
+      const scanned = this.workerStateByRuntime.get(ext.runtimeId);
+      if (scanned) return Promise.resolve(scanned);
+      if (ext.manifest && ext.manifest.background && typeof ext.manifest.background.service_worker === 'string') {
+        try {
+          const started = this.session.serviceWorkers.startWorkerForScope(`chrome-extension://${ext.runtimeId}/`);
+          if (started && typeof started.catch === 'function') started.catch(() => {});
+        } catch { /* worker may not be registered yet */ }
+      }
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const waiters = this.workerWaiters.get(ext.runtimeId);
+        if (waiters) waiters.delete(done);
+        resolve(value);
+      };
+      const timer = setTimeout(() => done(this.workerStateByRuntime.get(ext.runtimeId) || null), timeoutMs);
+      if (timer.unref) timer.unref();
+      let waiters = this.workerWaiters.get(ext.runtimeId);
+      if (!waiters) {
+        waiters = new Set();
+        this.workerWaiters.set(ext.runtimeId, waiters);
+      }
+      waiters.add(done);
+    });
+  }
+
+  async sendWorkerQuery(ext, timeoutMs) {
+    const state = ext.workerState || this.workerStateByRuntime.get(ext.runtimeId);
+    if (!state || !state.worker) return undefined;
+    const id = state.nextId;
+    state.nextId += 1;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        state.pending.delete(id);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(undefined), timeoutMs);
+      if (timer.unref) timer.unref();
+      state.pending.set(id, finish);
+      try {
+        state.worker.send('rattle-dnr-query', { id });
+      } catch {
+        finish(undefined);
+      }
+    });
+  }
+
+  async queryWorkerState(ext) {
+    if (!ext.manifest || !ext.manifest.background || typeof ext.manifest.background.service_worker !== 'string') return null;
+    if (ext.workerBroken) return null;
+    const state = await this.waitForWorker(ext, 1500);
+    if (!state) return null;
+    // The shim registers its state provider as soon as the worker script runs.
+    // Right after boot the worker's IPC channel may not be ready yet, so retry
+    // rather than immediately spinning up a fallback bridge renderer.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (!this.workerStateByRuntime.has(ext.runtimeId)) return null;
+      const result = await this.sendWorkerQuery(ext, 1200);
+      this.stats.workerQueries += 1;
+      debugLog('worker query', ext.id, 'attempt', attempt, result === undefined ? 'timeout' : result === null ? 'null' : result && result.error ? `error ${result.error}` : `enabled=${(result.enabled || []).length} dynamic=${(result.dynamicRules || []).length} session=${(result.sessionRules || []).length}`);
+      if (result && !result.error) return result;
+      if (result !== undefined && result !== null && result.error) return null;
+      if (!this.workerStateByRuntime.has(ext.runtimeId)) return null;
+      await delay(attempt === 0 ? 180 : 320);
+    }
+    ext.workerBroken = true;
+    return null;
+  }
+
+  extensionFor(extOrId) {
+    if (!extOrId) return null;
+    if (typeof extOrId === 'object') {
+      for (const candidate of [extOrId.runtimeId, extOrId.id]) {
+        if (candidate && this.extensions.has(candidate)) return this.extensions.get(candidate);
+      }
+      return null;
+    }
+    return this.extensions.get(String(extOrId)) || null;
+  }
+
+  hasActiveRules() {
+    for (const ext of this.extensions.values()) {
+      if (ext.activeRuleSets && ext.activeRuleSets.length > 0) return true;
+    }
+    return false;
+  }
+
+  async registerExtension(dir, loaded, storeExtension) {
+    const runtimeId = (loaded && loaded.id) || (storeExtension && (storeExtension.runtimeId || storeExtension.id));
+    if (!runtimeId || !dir) return;
+    // A reload replaces any previous state for this extension id.
+    for (const [key, existing] of this.extensions) {
+      if (key === runtimeId || (storeExtension && existing.id && existing.id === storeExtension.id) || (existing.dir && path.resolve(existing.dir) === path.resolve(dir))) {
+        this.unregisterById(key);
+      }
+    }
+    const manifest = readManifest(dir);
+    if (!manifest || !manifestHasDnr(manifest)) return;
+    const page = findExtensionPage(dir, manifest);
+    const ext = {
+      id: (storeExtension && storeExtension.id) || runtimeId,
+      runtimeId,
+      dir,
+      manifest,
+      page,
+      bridge: null,
+      bridgeReady: null,
+      bridgeWebContentsId: 0,
+      enabledRulesetsTouched: false,
+      detailTracked: false,
+      manifestRuleResources: new Map(),
+      enabledRulesetIds: new Set(),
+      disabledRulesetIds: new Map(),
+      staticRuleSets: new Map(),
+      dynamicRuleSet: null,
+      dynamicFingerprint: '',
+      sessionRuleSet: null,
+      sessionFingerprint: '',
+      activeRuleSets: [],
+      refreshTimer: null,
+      refreshRunning: false,
+      refreshAgain: false,
+      compiledReady: false,
+      workerState: null,
+      workerBroken: false,
+      dormant: false,
+      loadedAt: Date.now(),
+    };
+    const resources = manifest.declarative_net_request && Array.isArray(manifest.declarative_net_request.rule_resources)
+      ? manifest.declarative_net_request.rule_resources
+      : [];
+    for (const resource of resources) {
+      if (!resource || typeof resource.id !== 'string' || typeof resource.path !== 'string') continue;
+      ext.manifestRuleResources.set(resource.id, {
+        id: resource.id,
+        path: resource.path,
+        enabled: resource.enabled === true,
+      });
+    }
+    for (const resource of ext.manifestRuleResources.values()) {
+      if (resource.enabled) ext.enabledRulesetIds.add(resource.id);
+    }
+    const saved = this.savedEnabledRulesets(ext);
+    if (saved) {
+      ext.enabledRulesetIds = new Set(saved);
+      ext.detailTracked = true;
+      ext.enabledRulesetsTouched = true;
+    }
+    this.extensions.set(runtimeId, ext);
+    // Attach to an already-running worker (for example if the extension's
+    // service worker booted before this registration completed).
+    this.scanRunningWorkers();
+    // Query the extension asynchronously so extension restore never blocks on
+    // filter compilation.
+    this.scheduleRefresh(ext, 60);
+    const lateTimer = setTimeout(() => {
+      const current = this.extensions.get(runtimeId);
+      if (current === ext) this.scheduleRefresh(current, 0);
+    }, 3000);
+    if (lateTimer.unref) lateTimer.unref();
+  }
+
+  unregisterById(runtimeId) {
+    const ext = this.extensions.get(runtimeId);
+    if (!ext) return;
+    if (ext.refreshTimer) {
+      clearTimeout(ext.refreshTimer);
+      ext.refreshTimer = null;
+    }
+    try { if (ext.bridge && !ext.bridge.isDestroyed()) ext.bridge.destroy(); } catch { /* ignore */ }
+    if (ext.bridgeWebContentsId) this.bridgeByWebContents.delete(ext.bridgeWebContentsId);
+    const workerState = this.workerStateByRuntime.get(runtimeId);
+    if (workerState) {
+      this.workersByVersion.delete(workerState.versionId);
+      this.workerStateByRuntime.delete(runtimeId);
+      for (const [, resolve] of workerState.pending) {
+        try { resolve(null); } catch { /* ignore */ }
+      }
+      workerState.pending.clear();
+    }
+    const waiters = this.workerWaiters.get(runtimeId);
+    if (waiters) {
+      this.workerWaiters.delete(runtimeId);
+      for (const resolve of waiters) {
+        try { resolve(null); } catch { /* ignore */ }
+      }
+    }
+    this.extensions.delete(runtimeId);
+    for (const [key, entry] of [...this.allowAll]) {
+      if (key.startsWith(`${runtimeId}:`) || (entry && entry.extensionId === ext.id)) this.allowAll.delete(key);
+    }
+  }
+
+  unregisterExtension(extOrId) {
+    const targets = new Set();
+    if (typeof extOrId === 'object' && extOrId) {
+      if (extOrId.runtimeId) targets.add(extOrId.runtimeId);
+      if (extOrId.id) targets.add(extOrId.id);
+    } else if (extOrId) {
+      targets.add(String(extOrId));
+    }
+    for (const [key, ext] of [...this.extensions]) {
+      if (targets.has(key) || targets.has(ext.id) || targets.has(ext.runtimeId)) this.unregisterById(key);
+    }
+  }
+
+  scheduleRefresh(ext, delayMs = 120) {
+    if (!ext || !this.extensions.has(ext.runtimeId)) return;
+    if (ext.refreshTimer) clearTimeout(ext.refreshTimer);
+    ext.refreshTimer = setTimeout(() => {
+      ext.refreshTimer = null;
+      this.refreshExtension(ext).catch((error) => {
+        console.warn('[adblock] refresh failed:', error && error.message ? error.message : error);
+      });
+    }, Math.max(0, delayMs));
+    if (ext.refreshTimer.unref) ext.refreshTimer.unref();
+  }
+
+  async ensureBridge(ext) {
+    if (ext.bridge && !ext.bridge.isDestroyed()) return ext.bridge;
+    if (!ext.page) return null;
+    if (ext.bridgeReady) return ext.bridgeReady;
+    ext.bridgeReady = new Promise((resolve) => {
+      let win;
+      try {
+        win = new BrowserWindow({
+          show: false,
+          width: 320,
+          height: 320,
+          skipTaskbar: true,
+          webPreferences: {
+            partition: this.partition,
+            contextIsolation: true,
+            sandbox: true,
+            preload: this.preloadPath,
+            backgroundThrottling: false,
+          },
+        });
+      } catch (error) {
+        console.warn('[adblock] bridge window unavailable:', error && error.message ? error.message : error);
+        resolve(null);
+        return;
+      }
+      ext.bridge = win;
+      const wc = win.webContents;
+      ext.bridgeWebContentsId = wc.id;
+      this.bridgeByWebContents.set(wc.id, { runtimeId: ext.runtimeId });
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      wc.on('did-finish-load', async () => {
+        try {
+          await wc.executeJavaScript(`(() => {
+            if (window.__rattleDnrBridgeInstalled) return true;
+            window.__rattleDnrBridgeInstalled = true;
+            try {
+              chrome.runtime.onMessage.addListener((message) => {
+                if (!message || message.__rattleCompat !== 'dnr-changed') return;
+                try {
+                  if (window.__rattleDnrBridge && window.__rattleDnrBridge.notifyDnrChanged) {
+                    window.__rattleDnrBridge.notifyDnrChanged(message.kind || '', message.detail || null);
+                  }
+                } catch (error) {}
+              });
+            } catch (error) {}
+            return true;
+          })()`, true);
+        } catch { /* listener is best effort */ }
+        if (!settled) finish(win);
+      });
+      wc.on('did-fail-load', () => finish(null));
+      wc.on('destroyed', () => {
+        if (ext.bridge === win) ext.bridge = null;
+        ext.bridgeReady = null;
+        if (ext.bridgeWebContentsId) this.bridgeByWebContents.delete(ext.bridgeWebContentsId);
+        ext.bridgeWebContentsId = 0;
+        finish(null);
+      });
+      win.loadURL(pageUrlFor(ext.runtimeId, ext.page)).catch(() => finish(null));
+      const timeout = setTimeout(() => finish(ext.bridge && !ext.bridge.isDestroyed() ? ext.bridge : null), 4000);
+      if (timeout.unref) timeout.unref();
+    });
+    return ext.bridgeReady;
+  }
+
+  async queryExtensionState(ext) {
+    const bridge = await this.ensureBridge(ext);
+    if (!bridge || bridge.isDestroyed()) return null;
+    try {
+      return await bridge.webContents.executeJavaScript(`(async () => {
+        const dnrApi = chrome.declarativeNetRequest;
+        if (!dnrApi) return null;
+        const safe = async (fn, fallback) => { try { return await fn(); } catch (error) { return fallback; } };
+        const enabled = await safe(() => dnrApi.getEnabledRulesets(), []);
+        const dynamicRules = await safe(() => dnrApi.getDynamicRules(), []);
+        const sessionRules = await safe(() => dnrApi.getSessionRules(), []);
+        let touched = false;
+        if (chrome.storage && chrome.storage.local) {
+          const stored = await safe(() => chrome.storage.local.get('__rattle_dnr_enabled_touched__'), {});
+          touched = Boolean(stored && stored.__rattle_dnr_enabled_touched__);
+        }
+        const disabledByRuleset = {};
+        if (typeof dnrApi.getDisabledRuleIds === 'function') {
+          for (const id of (enabled || [])) {
+            const ids = await safe(() => dnrApi.getDisabledRuleIds({ rulesetId: id }), []);
+            if (Array.isArray(ids) && ids.length) disabledByRuleset[id] = ids;
+          }
+        }
+        return {
+          enabled: Array.isArray(enabled) ? enabled : [],
+          dynamicRules: Array.isArray(dynamicRules) ? dynamicRules : [],
+          sessionRules: Array.isArray(sessionRules) ? sessionRules : [],
+          touched,
+          disabledByRuleset,
+        };
+      })()`, true);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  staticFingerprint(ext, rulesetId, disabledIds) {
+    const resource = ext.manifestRuleResources.get(rulesetId);
+    if (!resource) return '';
+    try {
+      const full = path.join(ext.dir, resource.path);
+      const stat = fs.statSync(full);
+      const disabledSig = disabledIds && disabledIds.size ? [...disabledIds].sort((a, b) => a - b).join(',') : '';
+      return `${resource.path}:${stat.size}:${stat.mtimeMs}:${disabledSig}`;
+    } catch {
+      return '';
+    }
+  }
+
+  async compileStaticRuleset(ext, resource, disabledIds, fingerprint) {
+    const startedAt = Date.now();
+    try {
+      const full = path.join(ext.dir, resource.path);
+      if (!fs.existsSync(full)) return null;
+      const source = await fs.promises.readFile(full, 'utf8');
+      if (!this.extensions.has(ext.runtimeId)) return null;
+      const raw = JSON.parse(source);
+      let rules = raw;
+      if (disabledIds && disabledIds.size) rules = raw.filter((rule) => !rule || !disabledIds.has(rule.id));
+      const compiled = await dnr.compileRuleSetAsync(rules, {
+        extensionId: ext.id,
+        runtimeId: ext.runtimeId,
+        source: `static:${resource.id}`,
+      }, { sliceMs: 10 });
+      compiled.fingerprint = fingerprint || '';
+      compiled.sourceKind = 'static';
+      compiled.rulesetId = resource.id;
+      this.stats.ruleSetsLoaded += 1;
+      debugLog('compiled static', ext.id, resource.id, 'rules', compiled.stats.compiled, 'ms', Date.now() - startedAt);
+      return compiled;
+    } catch (error) {
+      console.warn(`[adblock] could not compile ruleset ${resource.id} for ${ext.id}:`, error && error.message ? error.message : error);
+      return null;
+    }
+  }
+
+  async compileRuntimeRuleset(ext, kind, rawRules, fingerprint) {
+    if (!Array.isArray(rawRules) || rawRules.length === 0) return null;
+    const startedAt = Date.now();
+    try {
+      const compiled = await dnr.compileRuleSetAsync(rawRules, {
+        extensionId: ext.id,
+        runtimeId: ext.runtimeId,
+        source: kind,
+      }, { sliceMs: 10 });
+      compiled.sourceKind = kind;
+      compiled.fingerprint = fingerprint || '';
+      this.stats.ruleSetsLoaded += 1;
+      debugLog('compiled', kind, ext.id, 'rules', compiled.stats.compiled, 'ms', Date.now() - startedAt);
+      return compiled;
+    } catch (error) {
+      console.warn(`[adblock] could not compile ${kind} rules for ${ext.id}:`, error && error.message ? error.message : error);
+      return null;
+    }
+  }
+
+  async syncStaticRuleSets(ext) {
+    const next = new Map();
+    for (const id of ext.enabledRulesetIds) {
+      if (!this.extensions.has(ext.runtimeId)) return;
+      const resource = ext.manifestRuleResources.get(id);
+      if (!resource) continue;
+      const disabled = ext.disabledRulesetIds.get(id);
+      const fingerprint = this.staticFingerprint(ext, id, disabled);
+      const existing = ext.staticRuleSets.get(id);
+      if (existing && fingerprint && existing.fingerprint === fingerprint) {
+        next.set(id, existing);
+        continue;
+      }
+      const computed = await this.compileStaticRuleset(ext, resource, disabled, fingerprint);
+      if (computed) {
+        next.set(id, computed);
+        // Activate each ruleset as soon as it finishes so a large filter list
+        // never leaves the browser unprotected until everything compiles.
+        ext.staticRuleSets = new Map(next);
+        this.rebuildActive(ext);
+      }
+    }
+    ext.staticRuleSets = next;
+    this.rebuildActive(ext);
+  }
+
+  rebuildActive(ext) {
+    const active = [];
+    for (const id of ext.enabledRulesetIds) {
+      const set = ext.staticRuleSets.get(id);
+      if (set) active.push(set);
+    }
+    if (ext.dynamicRuleSet) active.push(ext.dynamicRuleSet);
+    if (ext.sessionRuleSet) active.push(ext.sessionRuleSet);
+    ext.activeRuleSets = active;
+  }
+
+  async refreshExtension(ext) {
+    if (!ext || !this.extensions.has(ext.runtimeId)) return;
+    if (ext.refreshRunning) {
+      ext.refreshAgain = true;
+      return;
+    }
+    ext.refreshRunning = true;
+    try {
+      if (ext.dormant && ext.workerBroken && !ext.enabledRulesetsTouched) return;
+      // Activate manifest-default static rulesets immediately; ads should not
+      // slip through while the extension's service worker boots.
+      await this.syncStaticRuleSets(ext);
+      if (!this.extensions.has(ext.runtimeId)) return;
+      let state = await this.queryWorkerState(ext);
+      let usedBridge = false;
+      if (!state) {
+        debugLog('falling back to bridge window for', ext.id);
+        usedBridge = true;
+        state = await this.queryExtensionState(ext);
+      }
+      if (!state || state.error) return;
+      let enabledIds;
+      if (ext.detailTracked) {
+        enabledIds = new Set(ext.enabledRulesetIds);
+      } else {
+        // Electron's getEnabledRulesets() reports rulesets changed through
+        // updateEnabledRulesets() but omits manifest-default enabled rulesets.
+        // Merge both until we observe the extension's explicit calls.
+        enabledIds = new Set();
+        for (const resource of ext.manifestRuleResources.values()) {
+          if (resource.enabled) enabledIds.add(resource.id);
+        }
+        if (Array.isArray(state.enabled)) {
+          for (const id of state.enabled) {
+            if (typeof id === 'string' && ext.manifestRuleResources.has(id)) enabledIds.add(id);
+          }
+        }
+      }
+      ext.enabledRulesetIds = enabledIds;
+      ext.disabledRulesetIds = new Map();
+      for (const [id, ids] of Object.entries(state.disabledByRuleset || {})) {
+        if (Array.isArray(ids) && ids.length) ext.disabledRulesetIds.set(id, new Set(ids));
+      }
+      await this.syncStaticRuleSets(ext);
+      if (!this.extensions.has(ext.runtimeId)) return;
+      const dynamicFingerprint = runtimeRulesFingerprint('dynamic', state.dynamicRules);
+      if (state.dynamicRules && state.dynamicRules.length) {
+        if (!ext.dynamicRuleSet || ext.dynamicFingerprint !== dynamicFingerprint) {
+          ext.dynamicRuleSet = await this.compileRuntimeRuleset(ext, 'dynamic', state.dynamicRules, dynamicFingerprint);
+          ext.dynamicFingerprint = dynamicFingerprint;
+        }
+      } else {
+        ext.dynamicRuleSet = null;
+        ext.dynamicFingerprint = '';
+      }
+      const sessionFingerprint = runtimeRulesFingerprint('session', state.sessionRules);
+      if (state.sessionRules && state.sessionRules.length) {
+        if (!ext.sessionRuleSet || ext.sessionFingerprint !== sessionFingerprint) {
+          ext.sessionRuleSet = await this.compileRuntimeRuleset(ext, 'session', state.sessionRules, sessionFingerprint);
+          ext.sessionFingerprint = sessionFingerprint;
+        }
+      } else {
+        ext.sessionRuleSet = null;
+        ext.sessionFingerprint = '';
+      }
+      this.rebuildActive(ext);
+      ext.compiledReady = true;
+      // An extension with no static rulesets and no runtime rules whose worker
+      // could not be queried (e.g. a broken worker) has nothing to enforce;
+      // tear down the fallback renderer and stop polling it until it restarts.
+      const hasAnyRules = ext.activeRuleSets.length > 0;
+      if (!hasAnyRules && usedBridge && ext.workerBroken && ext.manifestRuleResources.size === 0) {
+        ext.dormant = true;
+        try { if (ext.bridge && !ext.bridge.isDestroyed()) ext.bridge.destroy(); } catch { /* ignore */ }
+        ext.bridge = null;
+        ext.bridgeReady = null;
+      }
+    } finally {
+      ext.refreshRunning = false;
+      if (ext.refreshAgain) {
+        ext.refreshAgain = false;
+        this.scheduleRefresh(ext, 80);
+      }
+    }
+  }
+
+  static betterRule(current, candidate) {
+    if (!current) return candidate;
+    if (!candidate) return current;
+    if (candidate.priority > current.priority) return candidate;
+    if (candidate.priority < current.priority) return current;
+    if ((dnr.ACTION_RANK[candidate.action] || 0) > (dnr.ACTION_RANK[current.action] || 0)) return candidate;
+    return current;
+  }
+
+  // Returns { cancel?: boolean, redirectURL?: string } or null to allow.
+  decide(details) {
+    if (!this.hasActiveRules()) return null;
+    const ctx = dnr.createContext(details);
+    if (!ctx) return null;
+    this.stats.requests += 1;
+    const isFrameRequest = ctx.resourceType === 'mainFrame' || ctx.resourceType === 'subFrame';
+    const wcId = ctx.webContentsId;
+    const allowAllKey = wcId || 0;
+    // A fresh top-level navigation ends any previous page's allowAllRequests.
+    if (ctx.resourceType === 'mainFrame' && this.allowAll.size > 0) {
+      const suffix = `:${allowAllKey}`;
+      for (const key of [...this.allowAll.keys()]) {
+        if (key.endsWith(suffix)) this.allowAll.delete(key);
+      }
+    }
+    let best = null;
+    for (const ext of this.extensions.values()) {
+      if (!ext.activeRuleSets || ext.activeRuleSets.length === 0) continue;
+      for (const set of ext.activeRuleSets) {
+        const rule = set.match(ctx);
+        if (rule) best = DnrEngine.betterRule(best, rule);
+      }
+      const activeAllow = this.allowAll.get(`${ext.runtimeId}:${allowAllKey}`);
+      if (activeAllow && !isFrameRequest) {
+        best = DnrEngine.betterRule(best, activeAllow.rule);
+      }
+    }
+    if (!best) return null;
+    if (best.action === 'allowAllRequests') {
+      if (isFrameRequest) {
+        this.allowAll.set(`${best.runtimeId}:${allowAllKey}`, {
+          rule: best,
+          priority: best.priority,
+          extensionId: best.runtimeId,
+        });
+        this.stats.allowAllFrames += 1;
+      }
+      this.stats.allowedByRule += 1;
+      return null;
+    }
+    if (best.action === 'allow') {
+      this.stats.allowedByRule += 1;
+      return null;
+    }
+    if (best.action === 'block') {
+      this.stats.blocked += 1;
+      this.stats.lastBlock = { url: ctx.url, ruleId: best.id, extensionId: best.runtimeId, action: best.action, at: Date.now() };
+      return { cancel: true };
+    }
+    if (best.action === 'redirect') {
+      const target = dnr.resolveRedirect(best, ctx);
+      if (target) {
+        this.stats.redirected += 1;
+        return { redirectURL: target };
+      }
+      return null;
+    }
+    if (best.action === 'upgradeScheme') {
+      const target = dnr.resolveUpgrade(best, ctx);
+      if (target) {
+        this.stats.redirected += 1;
+        return { redirectURL: target };
+      }
+      return null;
+    }
+    return null;
+  }
+}
+
+module.exports = { DnrEngine, manifestHasDnr, findExtensionPage };

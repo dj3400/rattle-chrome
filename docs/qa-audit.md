@@ -528,3 +528,61 @@ stayed `paused: true` at `currentTime: 0`; after clicking its tab the video play
 had a 0×0 rect (no paused play-button screen; screenshot in
 `test-output/youtube-after-activate.png`). The packaged build was rebuilt, production VMP-signed
 and relaunched, and `main` was pushed.
+
+## Ad blocking fix: main-process declarativeNetRequest enforcement
+
+- **Root cause:** Castlabs Electron exposes the `chrome.declarativeNetRequest` extension API
+  surface (`getEnabledRulesets`, `getDynamicRules`, `updateSessionRules`, etc.) but Chromium's
+  network stack in Electron does **not** enforce static `rule_resources`, dynamic rules or
+  session rules. AdGuard AdBlocker (`bgnkhhnnamicmpeenaelnjfhikgbkllg`, 80k+ rules in
+  `ruleset_2` plus 732 session rules) and Ad Block Ghost
+  (`donodhjdnkockalocpljpfahelbfoacc`, 5 static rulesets plus 10k+ dynamic rules) loaded and
+  reported rules through Chrome's API but every matching request still returned 200.
+- **New engine:** `chrome-clone/src/main/dnr-filter.js` compiles and matches DNR rules with no
+  external dependencies; `chrome-clone/src/main/dnr-engine.js` (`DnrEngine`) owns per-extension
+  rulesets, hooks `session.webRequest.onBeforeRequest` for `http`/`https`/`ws`/`wss`, and is
+  registered/unregistered whenever an extension restores, installs, loads, toggles off/on,
+  reloads or is removed. It enforces `block`, `allow`, `allowAllRequests` (per-tab frame
+  tracking), `redirect` (URL, `extensionPath`, `regexSubstitution`, query transform) and
+  `upgradeScheme`, combining all extensions by Chrome's global rule order (highest priority,
+  then action rank allow > redirect/upgrade > block) rather than per-extension conflict
+  resolution. Static rulesets compile incrementally with 10 ms slices after restore and
+  manifest-default rulesets activate before the extension worker finishes booting.
+- **Runtime rule bridge:** `extension-bridge-preload.js` is registered as a service-worker
+  preload for `chrome-extension://*/*` on `persist:rattle-chrome`; `rattle-sw-shim.js` uses it
+  to register a state provider (`getEnabledRulesets`/`getDynamicRules`/`getSessionRules`/
+  `getDisabledRuleIds` + storage) and wraps the `update*Rules*`/`updateEnabledRulesets` calls
+  to notify the main process. Extensions without a usable worker fall back to a hidden
+  extension page bridge (`rattle-compat-page.html`) and dormant bridge windows are torn down.
+  Electron's `getEnabledRulesets()` quirks (empty before explicit call, omitting
+  manifest-default rulesets) are handled by merging manifest/test-reported enabled sets and
+  persisting explicit calls to `<userData>/dnr-ruleset-state.json`.
+- **Supported conditions / skipped rules:** `urlFilter` and `regexFilter`/
+  `regexSubstitution`, `requestDomains`/`initiatorDomains` plus excluded lists (hash-indexed),
+  `resourceTypes`/`excludedResourceTypes`, `requestMethods`/`excludedRequestMethods`,
+  `domainType` first/third-party, `isUrlFilterCaseSensitive`, plus redirect transforms.
+  `modifyHeaders` (7 AdGuard session rules), `responseHeaders`/`excludedResponseHeaders` and
+  `tabIds`/`excludedTabIds` are skipped. `RATTLE_DISABLE_DNR=1` disables the engine;
+  `RATTLE_DNR_DEBUG=1` logs compilation/query stats.
+- **Verification:**
+  - `npm.cmd test`: **110 tests** pass, including 9 new `test/dnr.test.js` compiler/matcher
+    tests (URL filters, regex, domain lists, resource types/methods, redirects/transforms,
+    async parity, action precedence).
+  - `npm.cmd run smoke` (`RATTLE_DISABLE_WIDEVINE=1`): **54 checks** pass, including phase 15
+    seeding an MV3 fixture extension whose static ruleset blocks `/dnr-blocked.js` and whose
+    service worker adds a dynamic rule blocking `/dnr-dynamic.js`; both scripts stay unloaded
+    while `/dnr-ok.js` loads.
+  - Real fixture profile (AdGuard AdBlocker + Ad Block Ghost): `pagead2.googlesyndication.com`
+    and `www.google-analytics.com` requests are blocked while
+    `example.rattle-test.com/ok.js` loads; Ghost's 10,869 dynamic rules and AdGuard's 725
+    compiled session rules compile and enforce. Packaged build (asar) verified with the same
+    fixture, including the service-worker preload bridge and hidden bridge fallback.
+  - Memory: per-process measurement on the fixture showed the DNR engine adds ~80 MB of
+    main-process private memory (browser process 240.8 MB vs 160.3 MB with
+    `RATTLE_DISABLE_DNR=1`); extension workers and total process private memory stayed in the
+    same range as the no-DNR baseline (~785–800 MB across all processes for the 9-extension
+    fixture).
+- **Packaging:** the packaged build was rebuilt, production VMP-signed with Castlabs EVS
+  (verified, 1302 days remaining), relaunched, and the real profile's extension shims and
+  `dnr-ruleset-state.json` were confirmed updated. README, architecture, and limitations
+  sections now describe the DNR engine and its skipped rule types.

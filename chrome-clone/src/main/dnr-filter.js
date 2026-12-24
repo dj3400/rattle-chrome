@@ -1,0 +1,900 @@
+'use strict';
+
+// A compact declarativeNetRequest (DNR) rule compiler and matcher for Rattle
+// Chrome. Electron ships the chrome.declarativeNetRequest API surface for
+// extensions, but its network stack does not enforce extension static/dynamic
+// rules. Rattle reads the same rulesets and enforces them from the main process
+// through session.webRequest.onBeforeRequest.
+
+const RESOURCE_TYPES = [
+  'main_frame',
+  'sub_frame',
+  'stylesheet',
+  'script',
+  'image',
+  'font',
+  'object',
+  'xmlhttprequest',
+  'ping',
+  'csp_report',
+  'media',
+  'websocket',
+  'webtransport',
+  'webbundle',
+  'other',
+];
+
+const RESOURCE_BITS = new Map();
+for (let i = 0; i < RESOURCE_TYPES.length; i += 1) RESOURCE_BITS.set(RESOURCE_TYPES[i], 1 << i);
+const ALL_RESOURCE_MASK = (1 << RESOURCE_TYPES.length) - 1;
+
+const ELECTRON_RESOURCE_MAP = {
+  mainFrame: 'main_frame',
+  subFrame: 'sub_frame',
+  stylesheet: 'stylesheet',
+  script: 'script',
+  image: 'image',
+  font: 'font',
+  object: 'object',
+  xhr: 'xmlhttprequest',
+  ping: 'ping',
+  cspReport: 'csp_report',
+  media: 'media',
+  webSocket: 'websocket',
+  other: 'other',
+};
+
+const ACTION_RANK = {
+  block: 1,
+  redirect: 2,
+  upgradeScheme: 2,
+  allow: 3,
+  allowAllRequests: 3,
+};
+
+const SUPPORTED_CONDITION_KEYS = new Set([
+  'urlFilter',
+  'regexFilter',
+  'isUrlFilterCaseSensitive',
+  'resourceTypes',
+  'excludedResourceTypes',
+  'requestMethods',
+  'excludedRequestMethods',
+  'requestDomains',
+  'excludedRequestDomains',
+  'initiatorDomains',
+  'excludedInitiatorDomains',
+  'domainType',
+]);
+
+const SUPPORTED_REDIRECT_KEYS = new Set(['url', 'extensionPath', 'regexSubstitution', 'transform']);
+
+const SECOND_LEVEL_SUFFIXES = new Set([
+  'ac.uk', 'co.uk', 'gov.uk', 'ltd.uk', 'me.uk', 'net.uk', 'org.uk', 'plc.uk', 'sch.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'asn.au', 'id.au',
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp', 'ed.jp', 'gr.jp', 'lg.jp',
+  'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br', 'mil.br',
+  'co.in', 'net.in', 'org.in', 'gen.in', 'firm.in', 'ind.in', 'ac.in', 'edu.in', 'gov.in', 'res.in',
+  'co.nz', 'net.nz', 'org.nz', 'govt.nz', 'ac.nz', 'school.nz',
+  'co.za', 'net.za', 'org.za', 'gov.za', 'ac.za', 'web.za',
+  'com.mx', 'org.mx', 'gob.mx', 'edu.mx', 'net.mx',
+  'com.tr', 'net.tr', 'org.tr', 'gov.tr', 'edu.tr', 'gen.tr',
+  'com.tw', 'net.tw', 'org.tw', 'edu.tw', 'gov.tw', 'idv.tw',
+  'com.hk', 'net.hk', 'org.hk', 'edu.hk', 'gov.hk', 'idv.hk',
+  'com.sg', 'net.sg', 'org.sg', 'edu.sg', 'gov.sg', 'per.sg',
+  'com.pl', 'net.pl', 'org.pl', 'biz.pl', 'info.pl', 'edu.pl', 'gov.pl', 'waw.pl',
+  'com.ua', 'net.ua', 'org.ua', 'gov.ua', 'edu.ua', 'in.ua', 'kiev.ua', 'kyiv.ua',
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn', 'mil.cn',
+  'com.ar', 'net.ar', 'org.ar', 'gov.ar', 'edu.ar', 'gob.ar',
+  'com.my', 'net.my', 'org.my', 'gov.my', 'edu.my',
+  'co.kr', 'ne.kr', 'or.kr', 're.kr', 'pe.kr', 'go.kr', 'ac.kr', 'mil.kr',
+  'co.id', 'net.id', 'or.id', 'ac.id', 'go.id', 'web.id', 'my.id', 'biz.id',
+  'co.th', 'in.th', 'ac.th', 'go.th', 'mi.th', 'or.th', 'net.th',
+  'com.vn', 'net.vn', 'org.vn', 'edu.vn', 'gov.vn', 'int.vn',
+  'com.ph', 'net.ph', 'org.ph', 'edu.ph', 'gov.ph', 'mil.ph',
+  'com.eg', 'net.eg', 'org.eg', 'edu.eg', 'gov.eg', 'sci.eg',
+  'com.sa', 'net.sa', 'org.sa', 'edu.sa', 'gov.sa', 'med.sa', 'sch.sa',
+  'com.pk', 'net.pk', 'org.pk', 'edu.pk', 'gov.pk', 'gob.pk', 'web.pk',
+  'com.bd', 'net.bd', 'org.bd', 'edu.bd', 'gov.bd', 'mil.bd', 'ac.bd',
+  'com.ng', 'net.ng', 'org.ng', 'edu.ng', 'gov.ng', 'mil.ng', 'name.ng', 'sch.ng',
+  'com.co', 'net.co', 'org.co', 'edu.co', 'gov.co', 'mil.co', 'nom.co',
+  'com.pe', 'net.pe', 'org.pe', 'edu.pe', 'gob.pe', 'mil.pe', 'nom.pe',
+  'com.ec', 'net.ec', 'org.ec', 'edu.ec', 'gov.ec', 'gob.ec', 'mil.ec',
+  'com.uy', 'net.uy', 'org.uy', 'edu.uy', 'gub.uy', 'mil.uy',
+  'com.py', 'net.py', 'org.py', 'edu.py', 'gov.py', 'mil.py',
+  'com.bo', 'net.bo', 'org.bo', 'edu.bo', 'gov.bo', 'gob.bo', 'mil.bo',
+  'com.do', 'net.do', 'org.do', 'edu.do', 'gov.do', 'gob.do', 'mil.do',
+  'com.gt', 'net.gt', 'org.gt', 'edu.gt', 'gob.gt', 'mil.gt',
+  'com.sv', 'org.sv', 'edu.sv', 'gob.sv', 'red.sv',
+  'com.hn', 'net.hn', 'org.hn', 'edu.hn', 'gob.hn', 'mil.hn',
+  'com.ni', 'net.ni', 'org.ni', 'edu.ni', 'gob.ni', 'mil.ni',
+  'com.pa', 'net.pa', 'org.pa', 'edu.pa', 'gob.pa', 'ac.pa', 'sld.pa',
+  'com.pr', 'net.pr', 'org.pr', 'edu.pr', 'gov.pr', 'isla.pr',
+  'com.ve', 'net.ve', 'org.ve', 'edu.ve', 'gov.ve', 'co.ve',
+  'com.cu', 'net.cu', 'org.cu', 'edu.cu', 'gov.cu', 'inf.cu',
+  'com.jm', 'net.jm', 'org.jm', 'edu.jm', 'gov.jm', 'mil.jm',
+  'com.tt', 'net.tt', 'org.tt', 'edu.tt', 'gov.tt', 'mil.tt',
+  'com.bz', 'net.bz', 'org.bz', 'edu.bz', 'gov.bz',
+  'com.gy', 'net.gy', 'org.gy', 'edu.gy', 'gov.gy',
+  'com.sr', 'net.sr', 'org.sr', 'edu.sr', 'gov.sr',
+  'com.kh', 'net.kh', 'org.kh', 'edu.kh', 'gov.kh', 'mil.kh',
+  'com.mm', 'net.mm', 'org.mm', 'edu.mm', 'gov.mm',
+  'com.la', 'net.la', 'org.la', 'edu.la', 'gov.la',
+  'com.mo', 'net.mo', 'org.mo', 'edu.mo', 'gov.mo',
+  'com.mt', 'net.mt', 'org.mt', 'edu.mt', 'gov.mt',
+  'com.cy', 'net.cy', 'org.cy', 'edu.cy', 'gov.cy',
+  'com.na', 'net.na', 'org.na', 'edu.na', 'gov.na',
+  'com.bh', 'net.bh', 'org.bh', 'edu.bh', 'gov.bh',
+  'com.qa', 'net.qa', 'org.qa', 'edu.qa', 'gov.qa',
+  'com.kw', 'net.kw', 'org.kw', 'edu.kw', 'gov.kw',
+  'com.om', 'net.om', 'org.om', 'edu.om', 'gov.om',
+  'com.jo', 'net.jo', 'org.jo', 'edu.jo', 'gov.jo', 'mil.jo',
+  'com.lb', 'net.lb', 'org.lb', 'edu.lb', 'gov.lb',
+  'com.sy', 'net.sy', 'org.sy', 'edu.sy', 'gov.sy',
+  'com.iq', 'net.iq', 'org.iq', 'edu.iq', 'gov.iq',
+  'com.af', 'net.af', 'org.af', 'edu.af', 'gov.af',
+  'com.gh', 'net.gh', 'org.gh', 'edu.gh', 'gov.gh', 'mil.gh',
+  'com.et', 'net.et', 'org.et', 'edu.et', 'gov.et', 'mil.et',
+  'com.tz', 'net.tz', 'org.tz', 'edu.tz', 'gov.tz', 'mil.tz',
+  'com.ke', 'net.ke', 'org.ke', 'edu.ke', 'gov.ke', 'ac.ke', 'co.ke', 'or.ke',
+  'com.ug', 'net.ug', 'org.ug', 'edu.ug', 'gov.ug', 'mil.ug', 'co.ug', 'ac.ug',
+  'com.zw', 'net.zw', 'org.zw', 'edu.zw', 'gov.zw', 'mil.zw', 'co.zw', 'ac.zw',
+  'com.zm', 'net.zm', 'org.zm', 'edu.zm', 'gov.zm', 'mil.zm', 'co.zm', 'ac.zm',
+  'com.mw', 'net.mw', 'org.mw', 'edu.mw', 'gov.mw', 'mil.mw', 'co.mw', 'ac.mw',
+  'com.mz', 'net.mz', 'org.mz', 'edu.mz', 'gov.mz', 'mil.mz', 'co.mz', 'ac.mz',
+  'com.ao', 'net.ao', 'org.ao', 'edu.ao', 'gov.ao', 'mil.ao', 'co.ao', 'ed.ao',
+  'com.sn', 'net.sn', 'org.sn', 'edu.sn', 'gov.sn', 'mil.sn', 'co.sn', 'ac.sn',
+  'com.ci', 'net.ci', 'org.ci', 'edu.ci', 'gov.ci', 'mil.ci', 'co.ci', 'ac.ci',
+  'com.cm', 'net.cm', 'org.cm', 'edu.cm', 'gov.cm', 'mil.cm', 'co.cm',
+  'com.tn', 'net.tn', 'org.tn', 'edu.tn', 'gov.tn', 'mil.tn', 'co.tn', 'ac.tn',
+  'com.dz', 'net.dz', 'org.dz', 'edu.dz', 'gov.dz', 'mil.dz', 'co.dz', 'ac.dz',
+  'com.ma', 'net.ma', 'org.ma', 'edu.ma', 'gov.ma', 'mil.ma', 'co.ma', 'ac.ma',
+  'com.ly', 'net.ly', 'org.ly', 'edu.ly', 'gov.ly', 'mil.ly', 'co.ly', 'ac.ly',
+  'com.sd', 'net.sd', 'org.sd', 'edu.sd', 'gov.sd', 'mil.sd', 'co.sd', 'ac.sd',
+]);
+
+const siteCache = new Map();
+function siteKey(host) {
+  if (!host) return '';
+  let cached = siteCache.get(host);
+  if (cached !== undefined) return cached;
+  let result = host;
+  if (host.includes(':') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || !host.includes('.')) {
+    result = host;
+  } else {
+    const labels = host.split('.');
+    if (labels.length >= 3 && SECOND_LEVEL_SUFFIXES.has(labels.slice(-2).join('.'))) {
+      result = labels.slice(-3).join('.');
+    } else if (labels.length >= 2) {
+      result = labels.slice(-2).join('.');
+    }
+  }
+  if (siteCache.size > 8192) siteCache.clear();
+  siteCache.set(host, result);
+  return result;
+}
+
+function normalizeDomainList(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  let seen = null;
+  for (let i = 0; i < value.length; i += 1) {
+    let entry = value[i];
+    if (typeof entry !== 'string') continue;
+    // Fast path: DNR domain arrays from filter compilers are almost always
+    // already lower-case ASCII hostnames.
+    if (/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(entry) && !entry.includes('..')) {
+      if (value.length > 1) {
+        if (!seen) seen = new Set();
+        if (seen.has(entry)) continue;
+        seen.add(entry);
+      }
+      out.push(entry);
+      continue;
+    }
+    entry = entry.trim().toLowerCase().replace(/\.+$/, '');
+    if (entry.startsWith('*.')) entry = entry.slice(2);
+    if (!entry || entry.includes('*') || entry.includes('/')) continue;
+    if (value.length > 1) {
+      if (!seen) seen = new Set();
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+    }
+    out.push(entry);
+  }
+  if (out.length === 0) return null;
+  return out;
+}
+
+function addHostRule(hostMap, key, rule) {
+  const existing = hostMap.get(key);
+  if (existing === undefined) {
+    hostMap.set(key, rule);
+  } else if (Array.isArray(existing)) {
+    existing.push(rule);
+  } else {
+    hostMap.set(key, [existing, rule]);
+  }
+}
+
+function normalizeMethods(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  for (let i = 0; i < value.length; i += 1) {
+    if (typeof value[i] === 'string' && value[i]) out.push(value[i].toUpperCase());
+  }
+  return out.length ? out : null;
+}
+
+function resourceMask(types) {
+  if (!Array.isArray(types)) return ALL_RESOURCE_MASK;
+  let mask = 0;
+  for (let i = 0; i < types.length; i += 1) {
+    const bit = RESOURCE_BITS.get(types[i]);
+    if (bit) mask |= bit;
+  }
+  return mask;
+}
+
+function escapeRegexChar(ch) {
+  return /[\\^$.*+?()[\]{}|/]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function compileUrlFilter(source, caseSensitive) {
+  let pattern = source;
+  let domainAnchor = false;
+  let startAnchor = false;
+  let endAnchor = false;
+  if (pattern.startsWith('||')) {
+    domainAnchor = true;
+    pattern = pattern.slice(2);
+  } else if (pattern.startsWith('|')) {
+    startAnchor = true;
+    pattern = pattern.slice(1);
+  }
+  if (pattern.endsWith('|')) {
+    endAnchor = true;
+    pattern = pattern.slice(0, -1);
+  }
+  let out = '';
+  if (domainAnchor) out += '^[a-zA-Z][a-zA-Z0-9+.\\-]*:\\/\\/(?:[^\\/?#@]*@)?(?:[^\\/?#]*\\.)?';
+  else if (startAnchor) out += '^';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '*') out += '.*';
+    else if (ch === '^') out += '(?:[^A-Za-z0-9_\\-.%]|$)';
+    else out += escapeRegexChar(ch);
+  }
+  if (endAnchor) out += '$';
+  return new RegExp(out, caseSensitive ? '' : 'i');
+}
+
+function longestLiteralToken(source) {
+  const parts = source.split(/[*^|]+/);
+  let best = '';
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.length > best.length) best = part;
+  }
+  return best;
+}
+
+function regexLiteralPrefix(source) {
+  let i = 0;
+  if (source.startsWith('^')) i = 1;
+  let out = '';
+  for (; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '\\') {
+      const next = source[i + 1];
+      if (!next || /[dDwWsSbB1-9]/.test(next)) break;
+      out += next;
+      i += 1;
+      continue;
+    }
+    if ('.*+?^$()[]{}|'.includes(ch)) break;
+    out += ch;
+  }
+  if (out.length < 4) return '';
+  if (/^(?:https?|www|com|net|org|html?)$/i.test(out)) return '';
+  return out;
+}
+
+function compileRedirect(action) {
+  if (!action || typeof action !== 'object') return null;
+  const redirect = action.redirect;
+  if (!redirect || typeof redirect !== 'object') return null;
+  for (const key of Object.keys(redirect)) {
+    if (!SUPPORTED_REDIRECT_KEYS.has(key)) return null;
+  }
+  const out = {};
+  let usable = false;
+  if (typeof redirect.url === 'string' && redirect.url) {
+    out.url = redirect.url;
+    usable = true;
+  }
+  if (typeof redirect.extensionPath === 'string' && redirect.extensionPath) {
+    out.extensionPath = redirect.extensionPath;
+    usable = true;
+  }
+  if (typeof redirect.regexSubstitution === 'string') {
+    out.regexSubstitution = redirect.regexSubstitution;
+    usable = true;
+  }
+  if (redirect.transform && typeof redirect.transform === 'object') {
+    out.transform = redirect.transform;
+    usable = true;
+  }
+  return usable ? out : null;
+}
+
+function compileRule(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const actionRaw = raw.action;
+  if (!actionRaw || typeof actionRaw.type !== 'string') return null;
+  const action = actionRaw.type;
+  if (action !== 'block' && action !== 'allow' && action !== 'allowAllRequests' && action !== 'redirect' && action !== 'upgradeScheme') {
+    return null;
+  }
+  const condition = raw.condition;
+  if (!condition || typeof condition !== 'object') return null;
+  for (const key of Object.keys(condition)) {
+    if (!SUPPORTED_CONDITION_KEYS.has(key)) return null;
+  }
+  if (condition.responseHeaders || condition.excludedResponseHeaders || condition.tabIds || condition.excludedTabIds) return null;
+  // Chrome requires requestMethods only with certain resource types (e.g. not
+  // main_frame); our matcher simply honours the field when present.
+  const compiled = {
+    id: raw.id,
+    priority: Number.isFinite(raw.priority) ? raw.priority : 1,
+    action,
+    rtMask: ALL_RESOURCE_MASK,
+    methods: normalizeMethods(condition.requestMethods),
+    excludedMethods: normalizeMethods(condition.excludedRequestMethods),
+    reqDomains: normalizeDomainList(condition.requestDomains),
+    excludedReqDomains: normalizeDomainList(condition.excludedRequestDomains),
+    initDomains: normalizeDomainList(condition.initiatorDomains),
+    excludedInitDomains: normalizeDomainList(condition.excludedInitiatorDomains),
+    domainType: condition.domainType === 'firstParty' ? 1 : condition.domainType === 'thirdParty' ? 2 : 0,
+    kind: 'noUrl',
+    regex: null,
+    literal: null,
+    hostKey: null,
+    redirect: null,
+    regexSource: null,
+    regexSubstitution: null,
+    runtimeId: '',
+    stamp: 0,
+  };
+  if (condition.domainType && !compiled.domainType) return null;
+  if (Array.isArray(condition.resourceTypes)) {
+    compiled.rtMask = resourceMask(condition.resourceTypes);
+    if (!compiled.rtMask) return null;
+  }
+  if (Array.isArray(condition.excludedResourceTypes)) {
+    const excluded = resourceMask(condition.excludedResourceTypes);
+    compiled.rtMask &= ~excluded;
+    if (!compiled.rtMask) return null;
+  }
+  if (action === 'redirect') {
+    compiled.redirect = compileRedirect(actionRaw);
+    if (!compiled.redirect) return null;
+  }
+  const caseSensitive = condition.isUrlFilterCaseSensitive === true;
+  if (typeof condition.regexFilter === 'string' && condition.regexFilter) {
+    try {
+      compiled.regex = new RegExp(condition.regexFilter, caseSensitive ? '' : 'i');
+    } catch {
+      return null;
+    }
+    compiled.regexSource = condition.regexFilter;
+    if (compiled.redirect && compiled.redirect.regexSubstitution !== undefined) {
+      compiled.regexSubstitution = compiled.redirect.regexSubstitution;
+    }
+    const prefix = caseSensitive ? '' : regexLiteralPrefix(condition.regexFilter);
+    if (prefix.length >= 4) {
+      compiled.kind = 'tokenRegex';
+      compiled.literal = prefix.toLowerCase();
+    } else {
+      compiled.kind = 'scanRegex';
+    }
+    return compiled;
+  }
+  const urlFilter = typeof condition.urlFilter === 'string' ? condition.urlFilter : null;
+  if (!urlFilter) {
+    compiled.kind = 'noUrl';
+    return compiled;
+  }
+  if (urlFilter === '*') {
+    compiled.kind = 'anyUrl';
+    return compiled;
+  }
+  const simpleMatch = /^\|\|([A-Za-z0-9.-]+)\^$/.exec(urlFilter);
+  if (simpleMatch && !caseSensitive) {
+    const hostKey = simpleMatch[1].toLowerCase();
+    if (hostKey && !hostKey.startsWith('.') && !hostKey.endsWith('.')) {
+      compiled.kind = 'simpleDomain';
+      compiled.hostKey = hostKey;
+      return compiled;
+    }
+  }
+  try {
+    compiled.regex = compileUrlFilter(urlFilter, caseSensitive);
+  } catch {
+    return null;
+  }
+  if (caseSensitive) {
+    compiled.kind = 'scanRegex';
+    compiled.regexSource = urlFilter;
+    return compiled;
+  }
+  if (urlFilter.startsWith('||')) {
+    let end = 2;
+    while (end < urlFilter.length && !/[/^*|?]/.test(urlFilter[end])) end += 1;
+    const hostPart = urlFilter.slice(2, end).toLowerCase();
+    const hostComplete = urlFilter[end] !== '*';
+    if (hostComplete && /^[a-z0-9.-]+$/.test(hostPart) && hostPart && !hostPart.startsWith('.') && !hostPart.endsWith('.')) {
+      compiled.kind = 'hostRegex';
+      compiled.hostKey = hostPart;
+      return compiled;
+    }
+  }
+  if (!/[*^|]/.test(urlFilter)) {
+    compiled.kind = 'literal';
+    compiled.literal = urlFilter.toLowerCase();
+    return compiled;
+  }
+  const token = longestLiteralToken(urlFilter).toLowerCase();
+  if (token.length >= 2) {
+    compiled.kind = 'tokenRegex';
+    compiled.literal = token;
+    return compiled;
+  }
+  compiled.kind = 'scanRegex';
+  compiled.regexSource = urlFilter;
+  return compiled;
+}
+
+function buildAhoCorasick(groups) {
+  // groups: [{ token, rules }]
+  const next = [new Map()];
+  const fail = [0];
+  const out = [null];
+  for (let g = 0; g < groups.length; g += 1) {
+    const token = groups[g].token;
+    let node = 0;
+    for (let i = 0; i < token.length; i += 1) {
+      const ch = token[i];
+      let child = next[node].get(ch);
+      if (child === undefined) {
+        child = next.length;
+        next[node].set(ch, child);
+        next.push(new Map());
+        fail.push(0);
+        out.push(null);
+      }
+      node = child;
+    }
+    if (!out[node]) out[node] = [];
+    out[node].push(g);
+  }
+  const queue = [];
+  for (const child of next[0].values()) {
+    fail[child] = 0;
+    queue.push(child);
+  }
+  for (let q = 0; q < queue.length; q += 1) {
+    const node = queue[q];
+    const transitions = next[node];
+    for (const [ch, child] of transitions) {
+      let f = fail[node];
+      while (f && !next[f].has(ch)) f = fail[f];
+      const candidate = next[f].get(ch);
+      fail[child] = candidate !== undefined && candidate !== child ? candidate : 0;
+      if (out[fail[child]]) {
+        if (!out[child]) out[child] = out[fail[child]].slice();
+        else out[child] = out[child].concat(out[fail[child]]);
+      }
+      queue.push(child);
+    }
+  }
+  return { next, fail, out, groups };
+}
+
+function matchesDomainList(host, list) {
+  if (!host || !list) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    const domain = list[i];
+    if (host === domain || (host.length > domain.length && host.endsWith(`.${domain}`))) return true;
+  }
+  return false;
+}
+
+function ruleMatches(rule, ctx) {
+  if (!(rule.rtMask & ctx.rtBit)) return false;
+  if (rule.methods && rule.methods.indexOf(ctx.method) === -1) return false;
+  if (rule.excludedMethods && rule.excludedMethods.indexOf(ctx.method) !== -1) return false;
+  if (rule.reqDomains && !matchesDomainList(ctx.host, rule.reqDomains)) return false;
+  if (rule.excludedReqDomains && matchesDomainList(ctx.host, rule.excludedReqDomains)) return false;
+  if (rule.initDomains && !matchesDomainList(ctx.initiatorHost, rule.initDomains)) return false;
+  if (rule.excludedInitDomains && matchesDomainList(ctx.initiatorHost, rule.excludedInitDomains)) return false;
+  if (rule.domainType) {
+    const same = siteKey(ctx.host) === siteKey(ctx.initiatorHost || ctx.host);
+    if (rule.domainType === 1 ? !same : same) return false;
+  }
+  if (rule.kind === 'simpleDomain' || rule.kind === 'noUrl' || rule.kind === 'anyUrl') return true;
+  if (rule.kind === 'literal') return true;
+  if (rule.kind === 'regex' || rule.kind === 'hostRegex' || rule.kind === 'tokenRegex' || rule.kind === 'scanRegex') {
+    return rule.regex.test(ctx.url);
+  }
+  return false;
+}
+
+function betterRule(current, candidate) {
+  if (!current) return candidate;
+  if (candidate.priority > current.priority) return candidate;
+  if (candidate.priority < current.priority) return current;
+  if (ACTION_RANK[candidate.action] > ACTION_RANK[current.action]) return candidate;
+  return current;
+}
+
+class CompiledRuleSet {
+  constructor(options) {
+    this.meta = options.meta || {};
+    this.hostMap = options.hostMap;
+    this.initiatorMap = options.initiatorMap || new Map();
+    this.ac = options.ac;
+    this.scanRules = options.scanRules;
+    this.alwaysRules = options.alwaysRules;
+    this.stats = options.stats;
+    this._stamp = 0;
+  }
+
+  count() {
+    return this.stats.compiled;
+  }
+
+  match(ctx) {
+    if (!this.stats.compiled) return null;
+    const stamp = ++this._stamp;
+    let best = null;
+    const consider = (rule) => {
+      if (!rule || rule.stamp === stamp) return;
+      rule.stamp = stamp;
+      if (!ruleMatches(rule, ctx)) return;
+      best = betterRule(best, rule);
+    };
+
+    const host = ctx.host;
+    const considerDomainMap = (map, domain) => {
+      if (map.size === 0 || !domain) return;
+      let start = 0;
+      let key = domain;
+      for (;;) {
+        const entry = map.get(key);
+        if (entry) {
+          if (Array.isArray(entry)) {
+            for (let i = 0; i < entry.length; i += 1) consider(entry[i]);
+          } else {
+            consider(entry);
+          }
+        }
+        const dot = domain.indexOf('.', start);
+        if (dot < 0) break;
+        start = dot + 1;
+        key = domain.slice(start);
+      }
+    };
+    considerDomainMap(this.hostMap, host);
+    considerDomainMap(this.initiatorMap, ctx.initiatorHost);
+
+    if (this.ac) {
+      const text = ctx.urlLower;
+      const ac = this.ac;
+      let state = 0;
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        while (state && !ac.next[state].has(ch)) state = ac.fail[state];
+        const nextState = ac.next[state].get(ch);
+        state = nextState === undefined ? 0 : nextState;
+        const output = ac.out[state];
+        if (output) {
+          for (let o = 0; o < output.length; o += 1) {
+            const rules = ac.groups[output[o]].rules;
+            for (let r = 0; r < rules.length; r += 1) consider(rules[r]);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < this.scanRules.length; i += 1) consider(this.scanRules[i]);
+    for (let i = 0; i < this.alwaysRules.length; i += 1) consider(this.alwaysRules[i]);
+    return best;
+  }
+}
+
+function createCompileState(rawRules, meta) {
+  return {
+    meta,
+    rawRules: Array.isArray(rawRules) ? rawRules : null,
+    hostMap: new Map(),
+    initiatorMap: new Map(),
+    tokenMap: new Map(),
+    scanRules: [],
+    alwaysRules: [],
+    stats: {
+      total: Array.isArray(rawRules) ? rawRules.length : 0,
+      compiled: 0,
+      dropped: 0,
+      simpleDomain: 0,
+      hostRegex: 0,
+      literal: 0,
+      tokenRegex: 0,
+      scan: 0,
+      always: 0,
+      indexedDomains: 0,
+    },
+    runtimeId: meta && meta.runtimeId ? meta.runtimeId : '',
+  };
+}
+
+function addRuleToCompileState(state, rawRule) {
+  const rule = compileRule(rawRule);
+  if (!rule) {
+    state.stats.dropped += 1;
+    return;
+  }
+  rule.runtimeId = state.runtimeId;
+  state.stats.compiled += 1;
+  if (rule.kind === 'simpleDomain' || rule.kind === 'hostRegex') {
+    addHostRule(state.hostMap, rule.hostKey, rule);
+    if (rule.kind === 'simpleDomain') state.stats.simpleDomain += 1;
+    else state.stats.hostRegex += 1;
+  } else if (rule.kind === 'literal' || rule.kind === 'tokenRegex') {
+    const token = rule.literal;
+    let group = state.tokenMap.get(token);
+    if (!group) {
+      group = { token, rules: [] };
+      state.tokenMap.set(token, group);
+    }
+    group.rules.push(rule);
+    if (rule.kind === 'literal') state.stats.literal += 1;
+    else state.stats.tokenRegex += 1;
+  } else if (rule.kind === 'scanRegex') {
+    state.scanRules.push(rule);
+    state.stats.scan += 1;
+  } else if (rule.reqDomains) {
+    const domains = rule.reqDomains;
+    for (let d = 0; d < domains.length; d += 1) {
+      addHostRule(state.hostMap, domains[d], rule);
+    }
+    // The host-map lookup already verified one of these domains matched.
+    rule.reqDomains = null;
+    state.stats.indexedDomains += domains.length;
+    state.stats.always += 1;
+  } else if (rule.initDomains) {
+    const domains = rule.initDomains;
+    for (let d = 0; d < domains.length; d += 1) {
+      addHostRule(state.initiatorMap, domains[d], rule);
+    }
+    rule.initDomains = null;
+    state.stats.indexedDomains += domains.length;
+    state.stats.always += 1;
+  } else {
+    state.alwaysRules.push(rule);
+    state.stats.always += 1;
+  }
+}
+
+function finishCompileState(state) {
+  const groups = Array.from(state.tokenMap.values());
+  const ac = groups.length ? buildAhoCorasick(groups) : null;
+  return new CompiledRuleSet({
+    meta: state.meta,
+    hostMap: state.hostMap,
+    initiatorMap: state.initiatorMap,
+    ac,
+    scanRules: state.scanRules,
+    alwaysRules: state.alwaysRules,
+    stats: state.stats,
+  });
+}
+
+function compileRuleSet(rawRules, meta) {
+  const state = createCompileState(rawRules, meta);
+  if (!state.rawRules) return finishCompileState(state);
+  for (let i = 0; i < state.rawRules.length; i += 1) {
+    addRuleToCompileState(state, state.rawRules[i]);
+  }
+  return finishCompileState(state);
+}
+
+// Compiles large rulesets in small slices so the main process stays responsive
+// while extensions (and their ad-block filters) initialize in the background.
+function compileRuleSetAsync(rawRules, meta, options) {
+  const state = createCompileState(rawRules, meta);
+  if (!state.rawRules) return Promise.resolve(finishCompileState(state));
+  const sliceMs = Math.max(2, (options && options.sliceMs) || 10);
+  const raw = state.rawRules;
+  let index = 0;
+  return new Promise((resolve, reject) => {
+    const step = () => {
+      try {
+        const started = Date.now();
+        while (index < raw.length) {
+          addRuleToCompileState(state, raw[index]);
+          index += 1;
+          // Check the clock periodically instead of per rule; giant rules
+          // (e.g. a 150k-entry requestDomains list) still run as one unit.
+          if ((index & 63) === 0 && Date.now() - started >= sliceMs) break;
+          if (index >= raw.length) break;
+        }
+        if (index < raw.length) {
+          setImmediate(step);
+          return;
+        }
+        state.rawRules = null;
+        resolve(finishCompileState(state));
+      } catch (error) {
+        reject(error);
+      }
+    };
+    setImmediate(step);
+  });
+}
+
+function electronResourceType(type) {
+  return ELECTRON_RESOURCE_MAP[type] || 'other';
+}
+
+function resourceBitForType(type) {
+  const mapped = ELECTRON_RESOURCE_MAP[type] || type;
+  return RESOURCE_BITS.get(mapped) || RESOURCE_BITS.get('other');
+}
+
+function applyTransform(urlString, transform) {
+  let url;
+  try {
+    url = new URL(urlString);
+  } catch {
+    return null;
+  }
+  if (typeof transform.scheme === 'string' && transform.scheme) {
+    url.protocol = transform.scheme.endsWith(':') ? transform.scheme : `${transform.scheme}:`;
+  }
+  if (typeof transform.host === 'string' && transform.host) url.hostname = transform.host;
+  if (typeof transform.port === 'string') url.port = transform.port;
+  if (typeof transform.path === 'string') {
+    url.pathname = transform.path.startsWith('/') ? transform.path : `/${transform.path}`;
+  }
+  if (typeof transform.query === 'string') {
+    url.search = transform.query ? (transform.query.startsWith('?') ? transform.query : `?${transform.query}`) : '';
+  }
+  if (typeof transform.fragment === 'string') {
+    url.hash = transform.fragment ? (transform.fragment.startsWith('#') ? transform.fragment : `#${transform.fragment}`) : '';
+  }
+  if (typeof transform.username === 'string') url.username = transform.username;
+  if (typeof transform.password === 'string') url.password = transform.password;
+  if (transform.queryTransform && typeof transform.queryTransform === 'object') {
+    const qt = transform.queryTransform;
+    if (Array.isArray(qt.removeParams)) {
+      for (let i = 0; i < qt.removeParams.length; i += 1) {
+        try { url.searchParams.delete(String(qt.removeParams[i])); } catch { /* ignore */ }
+      }
+    }
+    if (Array.isArray(qt.addParams)) {
+      for (let i = 0; i < qt.addParams.length; i += 1) {
+        const param = qt.addParams[i];
+        if (!param || typeof param.key !== 'string') continue;
+        try { url.searchParams.set(param.key, typeof param.value === 'string' ? param.value : ''); } catch { /* ignore */ }
+      }
+    }
+  }
+  return url.href;
+}
+
+function dnrSubstitutionToJs(substitution) {
+  let out = '';
+  for (let i = 0; i < substitution.length; i += 1) {
+    const ch = substitution[i];
+    if (ch === '\\' && i + 1 < substitution.length && /[0-9]/.test(substitution[i + 1])) {
+      const digit = substitution[i + 1];
+      out += digit === '0' ? '$&' : `$${digit}`;
+      i += 1;
+    } else if (ch === '$') {
+      out += '$$';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function resolveRedirect(rule, ctx) {
+  const redirect = rule.redirect;
+  if (!redirect) return null;
+  let target = null;
+  if (typeof redirect.url === 'string') {
+    target = redirect.url;
+  } else if (typeof redirect.extensionPath === 'string') {
+    const pathPart = redirect.extensionPath.replace(/^\/+/, '');
+    target = `chrome-extension://${rule.runtimeId}/${pathPart}`;
+  } else if (typeof redirect.regexSubstitution === 'string' && rule.regex) {
+    target = ctx.url.replace(rule.regex, dnrSubstitutionToJs(redirect.regexSubstitution));
+  } else if (redirect.transform) {
+    target = ctx.url;
+  }
+  if (!target) return null;
+  if (redirect.transform) {
+    try {
+      target = new URL(target, ctx.url).href;
+    } catch {
+      return null;
+    }
+    target = applyTransform(target, redirect.transform);
+    if (!target) return null;
+  } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
+    try {
+      target = new URL(target, ctx.url).href;
+    } catch {
+      return null;
+    }
+  }
+  if (!target || target === ctx.url) return null;
+  if (!/^(?:https?|chrome-extension|ftp):/i.test(target)) return null;
+  return target;
+}
+
+function resolveUpgrade(rule, ctx) {
+  if (ctx.url.startsWith('http://')) return `https://${ctx.url.slice(7)}`;
+  if (ctx.url.startsWith('ws://')) return `wss://${ctx.url.slice(5)}`;
+  return null;
+}
+
+function createContext(details) {
+  const url = String(details && details.url ? details.url : '');
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  let initiatorHost = '';
+  const rawInitiator = (details && (details.initiatorOrigin || details.referrer)) || '';
+  if (rawInitiator) {
+    try {
+      const parsedInitiator = new URL(rawInitiator);
+      if (parsedInitiator.hostname) initiatorHost = parsedInitiator.hostname.toLowerCase().replace(/\.+$/, '');
+    } catch { /* no initiator */ }
+  }
+  const method = String((details && details.method) || 'GET').toUpperCase();
+  const resourceType = (details && details.resourceType) || 'other';
+  return {
+    url,
+    urlLower: url.toLowerCase(),
+    host,
+    initiatorHost,
+    method,
+    resourceType,
+    rtBit: resourceBitForType(resourceType),
+    webContentsId: details && details.webContentsId != null ? details.webContentsId : 0,
+    requestId: details && details.id != null ? details.id : 0,
+  };
+}
+
+module.exports = {
+  CompiledRuleSet,
+  compileRule,
+  compileRuleSet,
+  compileRuleSetAsync,
+  compileUrlFilter,
+  createContext,
+  resolveRedirect,
+  resolveUpgrade,
+  siteKey,
+  electronResourceType,
+  RESOURCE_TYPES,
+  ACTION_RANK,
+};

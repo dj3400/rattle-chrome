@@ -185,6 +185,21 @@ function startSite() {
       });
       return;
     }
+    if (url.pathname === '/dnr-page') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html('DNR Smoke', `<h1 id="dnrTitle">Declarative Net Request smoke page</h1>
+        <script src="/dnr-blocked.js"></script>
+        <script src="/dnr-dynamic.js"></script>
+        <script src="/dnr-ok.js"></script>`));
+      return;
+    }
+    if (url.pathname === '/dnr-blocked.js' || url.pathname === '/dnr-dynamic.js' || url.pathname === '/dnr-ok.js') {
+      const flag = url.pathname === '/dnr-blocked.js' ? '__dnrBlockedLoaded'
+        : url.pathname === '/dnr-dynamic.js' ? '__dnrDynamicLoaded' : '__dnrOkLoaded';
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(`window.${flag} = true;`);
+      return;
+    }
     if (url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html('Smoke Home', `<h1 id="home-title">Welcome to the local smoke site</h1>
@@ -1021,8 +1036,42 @@ async function main() {
     ok('profile.json persists favicon cache and AI config; vault + AI key files contain no plaintext secrets');
 
     // ------------------------------------------------------------------
-    console.log('15. Chrome default startup and Restore tabs prompt');
+    console.log('15. Chrome default startup, Restore tabs prompt and declarativeNetRequest ad blocking');
     const restorableSaved = profile.session.tabs.filter((tab) => !/^rattle:\/\/(newtab|unknown)/i.test(tab.url || '')).length;
+    // Seed a small MV3 ad-blocker-style extension into <userData>/extensions so the
+    // second launch restores it through the real extension path. Its static ruleset
+    // blocks /dnr-blocked.js; its service worker adds a dynamic rule for
+    // /dnr-dynamic.js. Both should be enforced by the main-process DNR engine.
+    const dnrExtDir = path.join(PROFILE_DIR, 'extensions', 'dnrsmoke');
+    fs.mkdirSync(dnrExtDir, { recursive: true });
+    fs.writeFileSync(path.join(dnrExtDir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Rattle DNR Smoke',
+      version: '1.0',
+      description: 'Declarative Net Request smoke fixture',
+      permissions: ['declarativeNetRequest'],
+      host_permissions: ['<all_urls>'],
+      background: { service_worker: 'sw.js' },
+      declarative_net_request: {
+        rule_resources: [{ id: 'smoke_static', enabled: true, path: 'rules.json' }],
+      },
+    }, null, 2));
+    fs.writeFileSync(path.join(dnrExtDir, 'rules.json'), JSON.stringify([
+      { id: 1, priority: 1, action: { type: 'block' }, condition: { urlFilter: '/dnr-blocked.js', resourceTypes: ['script'] } },
+    ], null, 2));
+    fs.writeFileSync(path.join(dnrExtDir, 'sw.js'), `chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: [2],
+      addRules: [{ id: 2, priority: 1, action: { type: 'block' }, condition: { urlFilter: '/dnr-dynamic.js', resourceTypes: ['script'] } }],
+    }).catch(() => {});\n`);
+    profile.extensions = [{
+      id: 'rattleSmokeDnrExtension0000000000',
+      name: 'Rattle DNR Smoke',
+      version: '1.0',
+      path: dnrExtDir,
+      enabled: true,
+      loadedAt: Date.now(),
+    }];
+    fs.writeFileSync(path.join(PROFILE_DIR, 'profile.json'), JSON.stringify(profile, null, 2));
     const cdpPort2 = await freePort();
     const child2 = spawn(ELECTRON, [APP_DIR, `--remote-debugging-port=${cdpPort2}`, `--user-data-dir=${PROFILE_DIR}`], {
       env,
@@ -1060,6 +1109,25 @@ async function main() {
       await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'previous session restored', timeout: 10000 });
       await waitFor(async () => (await shell2.evaluate(`document.querySelector('#restorePrompt').hidden`)) === true, { label: 'restore prompt hidden after restore' });
       ok('default startup opens New Tab and the top-right Restore prompt restores previous tabs', `${restorableSaved} tabs restored`);
+
+      // Declarative Net Request enforcement: the seeded extension's static and
+      // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.
+      // Give the restored extension's service worker a moment to register its
+      // state provider and for its dynamic rules to compile in the background.
+      await delay(3000);
+      const dnrUrl = `http://127.0.0.1:${sitePort}/dnr-page`;
+      await shell2.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(dnrUrl)} }); true`);
+      const dnrTarget = await tabTarget(cdpPort2, (target) => target.url === dnrUrl, 'dnr page target');
+      const dnrTab = track(await connectTarget(dnrTarget, 'dnr page'));
+      await waitFor(async () => (await dnrTab.evaluate(`document.readyState === 'complete' && window.__dnrOkLoaded === true`)) === true, { label: 'DNR page scripts settled' });
+      const dnrResult = await dnrTab.evaluate(`({ blocked: window.__dnrBlockedLoaded === true, dynamic: window.__dnrDynamicLoaded === true, ok: window.__dnrOkLoaded === true })`);
+      assertEqual(dnrResult.ok, true, 'DNR page control script loaded');
+      assertEqual(dnrResult.blocked, false, 'static declarativeNetRequest block rule enforced');
+      assertEqual(dnrResult.dynamic, false, 'dynamic declarativeNetRequest block rule enforced');
+      ok('extension declarativeNetRequest static and dynamic rules block matching requests', JSON.stringify(dnrResult));
+      await chord(dnrTab, 'w', { ctrl: true }).catch(() => {});
+      await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'DNR tab closed' });
+
       await shell2.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
       await waitFor(async () => child2Exited, { label: 'second app exit', timeout: 8000 });
       const afterRestore = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));

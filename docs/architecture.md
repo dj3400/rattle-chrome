@@ -18,6 +18,9 @@ data) is implemented in the files listed below.
 | Update feed check + SHA-256 verified download | `chrome-clone/src/main/update-service.js` |
 | Google account ListAccounts response parser + account sanitizer | `chrome-clone/src/main/google-account.js` |
 | Safe extension-folder copying (size/file limits) | `chrome-clone/src/main/extension-files.js` |
+| Extension compatibility shims + DNR bridge hooks | `chrome-clone/src/main/extension-compat.js` |
+| Extension declarativeNetRequest compiler/matcher | `chrome-clone/src/main/dnr-filter.js`, `chrome-clone/src/main/dnr-engine.js` |
+| Service-worker preload bridge for runtime DNR state | `chrome-clone/src/preload/extension-bridge-preload.js` |
 | Live two-way bookmark + extension mirror with installed Google Chrome | `chrome-clone/src/main/chrome-sync.js` (uses `chrome-import.js`) |
 | Omnibox resolver (JS twin) and `chrome://` URL helpers | `chrome-clone/src/shared/url.js` |
 | TSV decoder for the Rattle-dialect core | `chrome-clone/src/shared/core-protocol.js` |
@@ -463,6 +466,29 @@ warning page; `safety.continue` adds the URL to the controller's `safetyBypass` 
   writes its service-worker/content shims only when their content fingerprint marker is
   missing or changed, so unchanged extensions are not rewritten on every launch. CRX
   signatures are not verified (see [`extensions-store.md`](extensions-store.md)).
+- **Extension declarativeNetRequest enforcement (`dnr-engine.js`, `dnr-filter.js`).**
+  Electron exposes `chrome.declarativeNetRequest` to extensions but its network stack does
+  not enforce static `rule_resources`, dynamic rules or session rules. `DnrEngine` (installed
+  lazily on `persist:rattle-chrome` when the first extension with DNR permission loads) hooks
+  `session.webRequest.onBeforeRequest` and evaluates all enabled extensions' compiled rules
+  together using Chrome's global precedence (highest priority, then action precedence
+  `allow`/`allowAllRequests` > `redirect`/`upgradeScheme` > `block`). Static rulesets are read
+  from each extension's manifest and compiled incrementally with 10 ms slices so large filter
+  lists do not block the main process; manifest-enabled rulesets are activated before the
+  extension's service worker finishes booting. Runtime dynamic/session rules are retrieved by
+  a preload script registered for `chrome-extension://*/*` service workers
+  (`extension-bridge-preload.js`): `rattle-sw-shim.js` registers a state provider and wraps
+  `updateEnabledRulesets`/`updateDynamicRules`/`updateSessionRules`/`updateStaticRules` to
+  notify the main process, and logs enabled-ruleset changes to
+  `<userData>/dnr-ruleset-state.json`. Extensions whose worker cannot be queried fall back to
+  a hidden extension page, and dormant extensions without static rules stop that bridge.
+  `dnr-filter.js` supports `urlFilter`/`regexFilter`/`regexSubstitution`, request/initiator
+  domain and exclusion lists (indexed in hash maps), resource types, methods, first/third
+  party, case sensitivity, `block`, `allow`, `allowAllRequests` (per-tab frame tracking),
+  `redirect` (URL, extension path, URL transform) and `upgradeScheme` for http/https/ws/wss
+  requests; `modifyHeaders`, response-header and tab-id-scoped rules are dropped. The engine is
+  registered/unregistered whenever extensions restore, install, load, toggle or are removed;
+  `RATTLE_DISABLE_DNR=1` disables it and `RATTLE_DNR_DEBUG=1` logs compilation/query stats.
 - **Favicons.** `page-favicon-updated` → `cacheFaviconFromPage` → `net.fetch` the icon URL,
   accept image bytes ≤24 KB (checked via `content-length` and streamed with a hard cap, so an
   oversized or endless response is cancelled), build a `data:` URL and store it in

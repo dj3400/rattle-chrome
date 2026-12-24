@@ -291,6 +291,102 @@ const SHIM_FILES = {
     } catch {}
   }
 
+  // declarativeNetRequest: Electron exposes the API but does not enforce rules.
+  // Notify the main-process DNR engine whenever rules change so it can refresh
+  // its compiled snapshot (the actual rules live in Electron's extension store).
+  if (chromeApi.declarativeNetRequest) {
+    const dnrBridge = globalThis.__rattleDnrBridge || null;
+    const notifyDnr = (kind, detail) => {
+      try {
+        if (dnrBridge && typeof dnrBridge.notifyChanged === 'function') {
+          dnrBridge.notifyChanged(kind, detail || null);
+          return;
+        }
+        if (!chromeApi.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
+        chromeApi.runtime.sendMessage({ __rattleCompat: 'dnr-changed', kind, detail: detail || null }, () => {
+          try { void chromeApi.runtime.lastError; } catch {}
+        });
+      } catch {}
+    };
+    const markEnabledTouched = () => {
+      try {
+        if (chromeApi.storage && chromeApi.storage.local && typeof chromeApi.storage.local.set === 'function') {
+          chromeApi.storage.local.set({ __rattle_dnr_enabled_touched__: true });
+        }
+      } catch {}
+    };
+    if (dnrBridge && typeof dnrBridge.registerStateProvider === 'function') {
+      try {
+        dnrBridge.registerStateProvider(async () => {
+          const dnrApi = chromeApi.declarativeNetRequest;
+          const safe = async (fn, fallback) => { try { return await fn(); } catch { return fallback; } };
+          const enabled = await safe(() => dnrApi.getEnabledRulesets(), []);
+          const dynamicRules = await safe(() => dnrApi.getDynamicRules(), []);
+          const sessionRules = await safe(() => dnrApi.getSessionRules(), []);
+          let touched = false;
+          try {
+            if (chromeApi.storage && chromeApi.storage.local) {
+              const stored = await chromeApi.storage.local.get('__rattle_dnr_enabled_touched__');
+              touched = Boolean(stored && stored.__rattle_dnr_enabled_touched__);
+            }
+          } catch {}
+          const disabledByRuleset = {};
+          if (typeof dnrApi.getDisabledRuleIds === 'function') {
+            for (const id of (Array.isArray(enabled) ? enabled : [])) {
+              const ids = await safe(() => dnrApi.getDisabledRuleIds({ rulesetId: id }), []);
+              if (Array.isArray(ids) && ids.length) disabledByRuleset[id] = ids;
+            }
+          }
+          return {
+            enabled: Array.isArray(enabled) ? enabled : [],
+            dynamicRules: Array.isArray(dynamicRules) ? dynamicRules : [],
+            sessionRules: Array.isArray(sessionRules) ? sessionRules : [],
+            touched,
+            disabledByRuleset,
+          };
+        });
+      } catch {}
+    }
+    const wrapDnr = (name, kind) => {
+      const original = chromeApi.declarativeNetRequest[name];
+      if (typeof original !== 'function' || original.__rattleWrapped) return;
+      const wrapped = function (...args) {
+        let detail = null;
+        if (kind === 'enabled-changed') {
+          const options = args[0] || {};
+          detail = {
+            enableRulesetIds: Array.isArray(options.enableRulesetIds) ? options.enableRulesetIds.map(String) : [],
+            disableRulesetIds: Array.isArray(options.disableRulesetIds) ? options.disableRulesetIds.map(String) : [],
+          };
+        }
+        let result;
+        try {
+          result = original.apply(this, args);
+        } catch (error) {
+          throw error;
+        }
+        const after = () => {
+          if (kind === 'enabled-changed') markEnabledTouched();
+          notifyDnr(kind, detail);
+        };
+        if (result && typeof result.then === 'function') {
+          result.then(after, () => {});
+        } else {
+          setTimeout(after, 30);
+        }
+        return result;
+      };
+      wrapped.__rattleWrapped = true;
+      try {
+        chromeApi.declarativeNetRequest[name] = wrapped;
+      } catch {}
+    };
+    wrapDnr('updateEnabledRulesets', 'enabled-changed');
+    wrapDnr('updateDynamicRules', 'rules-changed');
+    wrapDnr('updateSessionRules', 'rules-changed');
+    wrapDnr('updateStaticRules', 'rules-changed');
+  }
+
   try {
     const browserApi = globalThis.browser;
     if (browserApi && browserApi !== chromeApi) {

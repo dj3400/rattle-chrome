@@ -203,6 +203,47 @@ const controllerByShell = new Map();
 const controllerByWindow = new Map();
 const tabRegistry = new Map(); // webContents.id -> { controller, tab }
 const configuredSessions = new WeakSet();
+let dnrEngineInstance = null;
+
+function ensureDnrEngine() {
+  if (!dnrEngineInstance) {
+    const { DnrEngine } = require('./dnr-engine');
+    dnrEngineInstance = new DnrEngine({
+      partition: PERSIST_PARTITION,
+      preloadPath: path.join(PRELOAD_DIR, 'extension-bridge-preload.js'),
+    });
+  }
+  return dnrEngineInstance;
+}
+
+function dnrDisabledByEnv() {
+  return process.env.RATTLE_DISABLE_DNR === '1';
+}
+
+function dnrRegisterExtension(dir, loaded, meta) {
+  if (dnrDisabledByEnv()) return;
+  try {
+    const engine = ensureDnrEngine();
+    engine.install(session.fromPartition(PERSIST_PARTITION));
+    engine.registerExtension(dir, loaded, meta).catch((error) => {
+      console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
+    });
+  } catch (error) {
+    console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
+  }
+}
+
+function dnrUnregisterExtension(...ids) {
+  if (dnrDisabledByEnv()) return;
+  try {
+    const engine = ensureDnrEngine();
+    for (const id of ids) {
+      if (id) engine.unregisterExtension(id);
+    }
+  } catch (error) {
+    console.warn('[adblock] extension unregistration failed:', error && error.message ? error.message : error);
+  }
+}
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)
 const permissionDecisions = new Map(); // `${partition}|${origin}|${permission}` -> 'allow' | 'deny'
@@ -690,6 +731,13 @@ function ensureSession(partition) {
   // restarted shortly afterwards, waiting for Chromium's periodic flush can
   // leave stale tokens on disk and sign the user out.
   if (partition === PERSIST_PARTITION) {
+    if (!dnrDisabledByEnv()) {
+      try {
+        ensureDnrEngine().install(ses);
+      } catch (error) {
+        console.warn('[adblock] could not install DNR engine:', error && error.message ? error.message : error);
+      }
+    }
     let cookieFlushTimer = null;
     let lastCookieFlushAt = 0;
     let cookieFlushDirty = false;
@@ -1480,15 +1528,19 @@ const syncExtensionRuntime = {
     for (const candidate of [runtimeId, id]) {
       if (!candidate) continue;
       try { ses.removeExtension(candidate); } catch { /* not loaded */ }
+      dnrUnregisterExtension(candidate);
     }
     prepareExtensionForLoad(dir);
-    return ses.loadExtension(dir, { allowFileAccess: true });
+    const loaded = await ses.loadExtension(dir, { allowFileAccess: true });
+    dnrRegisterExtension(dir, loaded, { id, runtimeId: loaded && loaded.id ? loaded.id : runtimeId });
+    return loaded;
   },
   removeExtension: async (id, runtimeId) => {
     const ses = session.fromPartition(PERSIST_PARTITION);
     for (const candidate of [runtimeId, id]) {
       if (!candidate) continue;
       try { ses.removeExtension(candidate); } catch { /* not loaded */ }
+      dnrUnregisterExtension(candidate);
     }
   },
 };
@@ -1707,6 +1759,7 @@ async function restorePersistedExtensions() {
         ext.runtimeId = loaded.id;
         changed = true;
       }
+      dnrRegisterExtension(ext.path, loaded, ext);
     } catch (error) {
       console.warn(`[extensions] could not restore ${ext.name || ext.id}:`, error.message);
       ext.enabled = false;
@@ -4539,6 +4592,7 @@ class BrowserWindowController {
           const ses = session.fromPartition(PERSIST_PARTITION);
           prepareExtensionForLoad(dir);
           const loaded = await ses.loadExtension(dir, { allowFileAccess: true });
+          dnrRegisterExtension(dir, loaded, { id: loaded.id, runtimeId: loaded.id });
           if (!store.data.extensions.some((ext) => ext.id === loaded.id)) {
             store.upsertExtension({
               id: loaded.id,
@@ -4575,6 +4629,7 @@ class BrowserWindowController {
           const manifest = JSON.parse(fs.readFileSync(path.join(destDir, 'manifest.json'), 'utf8'));
           if (existing) {
             try { ses.removeExtension(existing.runtimeId || extensionId); } catch { /* not loaded yet */ }
+            dnrUnregisterExtension(existing.runtimeId, extensionId);
           }
           prepareExtensionForLoad(destDir);
           const loaded = await ses.loadExtension(destDir, { allowFileAccess: true });
@@ -4591,6 +4646,7 @@ class BrowserWindowController {
             source: 'store',
           };
           store.upsertExtension(entry);
+          dnrRegisterExtension(destDir, loaded, entry);
         } catch (error) {
           if (existing) {
             store.setExtensionEnabled(existing.id, false);
@@ -4608,6 +4664,7 @@ class BrowserWindowController {
           for (const candidate of [ext && ext.runtimeId, payload.id]) {
             if (!candidate) continue;
             try { ses.removeExtension(candidate); } catch { /* extension may already be gone */ }
+            dnrUnregisterExtension(candidate);
           }
         } catch { /* extension may already be gone */ }
         store.removeExtension(payload.id);
@@ -4627,11 +4684,13 @@ class BrowserWindowController {
             const ses = session.fromPartition(PERSIST_PARTITION);
             if (ext.enabled) {
               ses.removeExtension(ext.runtimeId || ext.id);
+              dnrUnregisterExtension(ext.runtimeId, ext.id);
               store.setExtensionEnabled(ext.id, false);
             } else {
               prepareExtensionForLoad(ext.path);
               const loaded = await ses.loadExtension(ext.path, { allowFileAccess: true });
               if (loaded && loaded.id) ext.runtimeId = loaded.id;
+              dnrRegisterExtension(ext.path, loaded, ext);
               store.setExtensionEnabled(ext.id, true);
             }
           } catch (error) {

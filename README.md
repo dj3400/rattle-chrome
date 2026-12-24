@@ -84,6 +84,19 @@ Read this before anything else in this repository.
     runtime; installed store extensions are restored on startup. Signature verification and
     full Chrome extension API compatibility are not provided (see
     [`docs/extensions-store.md`](docs/extensions-store.md)).
+  - **Ad blocking extensions (declarativeNetRequest)** — Electron exposes the
+    `chrome.declarativeNetRequest` API but does not enforce any of its rules, so AdGuard,
+    Ad Block Ghost and similar MV3 blockers previously had no network effect. Rattle Chrome
+    now has a main-process DNR compiler and matcher (`src/main/dnr-filter.js`,
+    `src/main/dnr-engine.js`) fed by each enabled extension's static rulesets plus runtime
+    dynamic/session rules queried through a service-worker preload bridge. It enforces
+    `block`, `allow`, `allowAllRequests`, `redirect` (URL, extension path, regex substitution,
+    query transform) and `upgradeScheme` with Chrome's cross-extension priority/action
+    precedence, and supports request/initiator domain lists and exclusions, resource types,
+    methods, first/third-party and case-sensitivity conditions. Rulesets compile incrementally
+    off the startup hot path; `modifyHeaders`, response-header and tab-id-scoped rules are
+    skipped, and `RATTLE_DISABLE_DNR=1` disables the engine (`RATTLE_DNR_DEBUG=1` logs rule
+    loading and query statistics).
   - **AI Mode** (`chrome://ai-mode/`) — a bring-your-own-key chat page for Google Gemini or
     any OpenAI-compatible endpoint. The API key is encrypted at rest when OS encryption is
     available. This is not Google's AI Mode service and has no live web search.
@@ -364,8 +377,8 @@ Run these from `chrome-clone/`.
 | Command | What it does |
 |---|---|
 | `npm.cmd start` | Starts Rattle Chrome (`electron .`). |
-| `npm.cmd test` | Node test runner across the unit, parity, CRX store, password vault, translate, safety, update-service, AI-service, Chrome-import and Chrome-sync suites: **100 tests** (all passing), including resolver/URL/store tests, Google account response parsing, JS ↔ core parity, CRX header/ZIP parsing and installs, vault encryption/CRUD, translate parsing, Safe Browsing/download classification, version comparison/download hash verification, AI request/response handling, Google Chrome bookmark/extension import, and live two-way Chrome bookmark/extension mirroring (edits, moves, deletions, pending writes, checksum, toggles/removals). Parity tests skip themselves if `rattle-core/bin/rattle-browser-core.exe` is missing. |
-| `npm.cmd smoke` | End-to-end test. Launches the real Electron app with a throw-away profile (`test/.smoke-profile`) and isolated Chrome-data directory, plus a local HTTP test site (including local mock endpoints for Translate, AI, updates and permissions), drives the shell and tabs over the Chrome DevTools Protocol, asserts on the results (**45 checks**, including all new capabilities), and saves screenshots to `test-output/`. See [`docs/chrome-ui-reverse-engineering.md`](docs/chrome-ui-reverse-engineering.md#7-testing-strategy). |
+| `npm.cmd test` | Node test runner across the unit, parity, CRX store, password vault, translate, safety, update-service, AI-service, Chrome-import, Chrome-sync and declarativeNetRequest suites: **110 tests** (all passing), including resolver/URL/store tests, Google account response parsing, JS ↔ core parity, CRX header/ZIP parsing and installs, vault encryption/CRUD, translate parsing, Safe Browsing/download classification, version comparison/download hash verification, AI request/response handling, Google Chrome bookmark/extension import, live two-way Chrome bookmark/extension mirroring (edits, moves, deletions, pending writes, checksum, toggles/removals), and DNR URL-filter/regex/domain/resource-type/redirect/upgrade/precedence compiler tests. Parity tests skip themselves if `rattle-core/bin/rattle-browser-core.exe` is missing. |
+| `npm.cmd smoke` | End-to-end test. Launches the real Electron app with a throw-away profile (`test/.smoke-profile`) and isolated Chrome-data directory, plus a local HTTP test site (including local mock endpoints for Translate, AI, updates and permissions), drives the shell and tabs over the Chrome DevTools Protocol, asserts on the results (**54 checks**, including all new capabilities and a seeded MV3 extension whose static and dynamic DNR block rules must stop matching scripts), and saves screenshots to `test-output/`. See [`docs/chrome-ui-reverse-engineering.md`](docs/chrome-ui-reverse-engineering.md#7-testing-strategy). |
 | `npm.cmd run sync-rattle` | Regenerates `rattle-core/rattle/src/lib.rt` and `main.rt` from the canonical `rattle-core/src/core.rs` and `main.rs` (regions between the `// <rattle-sync:begin>` / `// <rattle-sync:end>` markers). `node scripts/sync-rattle.mjs --check` fails if the generated files are stale. |
 | `npm.cmd run package` | Packages a Windows x64 build into `chrome-clone/dist/Rattle Chrome-win32-x64/` with `@electron/packager` (a dev dependency installed by `npm.cmd install`): asar archive, `assets/icon.ico`, the Castlabs ECS runtime from `vendor/ecs` (`--electron-version=45.5.0+wvcus --electron-zip-dir=./vendor/ecs`), and the core binary copied to `resources/rattle-browser-core.exe` (`--extra-resource=../rattle-core/bin/rattle-browser-core.exe`); `test/`, `test-output/`, `dist/`, `vendor/` and `scripts/` are excluded from the app. `npm.cmd install` runs `scripts/use-ecs-runtime.mjs` (also `postinstall`) to install the same vendored ECS runtime into `node_modules/electron/dist` for `npm.cmd start`/`npm.cmd smoke`. The automated tests run against the development entry point; the packaged `Rattle Chrome.exe` was also launched manually with the real profile, confirmed its bundled core binary, and verified Widevine EME on `netflix.com`. |
 | `npm.cmd run sign` | Runs the Castlabs EVS client (`scripts/evs-sign.mjs`) on `dist/Rattle Chrome-win32-x64/` to add the production VMP signature Netflix playback requires. Requires the free `castlabs-evs` Python package and a signed-up EVS account (`python -m castlabs_evs.account signup`; e-mail confirmation required). Re-run after every `npm.cmd run package`. |
@@ -491,6 +504,12 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
   extension system.** The CRX header is parsed only to locate the ZIP payload — its signature
   is not verified. Installed extensions are limited to the APIs Electron supports, and some
   store extensions will not run. See [`docs/extensions-store.md`](docs/extensions-store.md).
+- **Ad blockers are enforced by Rattle Chrome's own main-process declarativeNetRequest engine.**
+  Static/dynamic/session `block`, `allow`, `allowAllRequests`, `redirect` and `upgradeScheme`
+  rules are supported; `modifyHeaders`, response-header and tab-id-scoped rules are skipped.
+  Filter lists compile incrementally after extension restore, and the compiled AdGuard +
+  Ad Block Ghost rulesets cost about 80 MB of main-process private memory on the test profile
+  (roughly 0.2 ms per checked request on top of normal network handling).
 - **Translate** uses the public Google Translate web endpoint (`translate.googleapis.com`);
   it translates visible text nodes (up to 80 per pass), not shadow DOM/iframes/canvas, and
   depends on network access. Tests use a local mock endpoint.
@@ -647,12 +666,15 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
 │   │   ├── main/update-service.js update feed check + verified download
 │   │   ├── main/google-account.js Google ListAccounts response parser + account sanitizer
 │   │   ├── main/extension-files.js safe extension-folder copy helpers (512 MB / 25000 files)
+│   │   ├── main/extension-compat.js extension shims (service-worker/content) + DNR bridge hooks
 │   │   ├── main/chrome-import.js  reads bookmarks + user extensions from installed Google Chrome
 │   │   ├── main/chrome-sync.js    live two-way Chrome bookmark/extension mirror + checksum write-back
+│   │   ├── main/dnr-filter.js     declarativeNetRequest compiler/matcher and redirect resolver
+│   │   ├── main/dnr-engine.js     per-extension ruleset loader, SW preload bridge, request enforcement
 │   │   ├── shared/url.js          JS twin of the core resolver + chrome:// URL helpers
 │   │   ├── shared/core-protocol.js  TSV parser/decoder for the Rattle-dialect core
 │   │   ├── shared/protocol.js     IPC channel names
-│   │   ├── preload/               shell-preload.js, tab-preload.js, find-preload.js
+│   │   ├── preload/               shell-preload.js, tab-preload.js, find-preload.js, extension-bridge-preload.js
 │   │   ├── renderer/              shell UI: index.html, app.js, styles.css, find.html/js/css
 │   │   └── pages/                 internal pages: newtab, history, bookmarks, downloads, settings,
 │   │                              extensions, passwords, ai-mode, safe-browsing, version, error,
@@ -668,7 +690,8 @@ The same list is shown in the app on `chrome://version/` under **Honest remainin
 │   │   ├── ai-service.test.js     Gemini/OpenAI request + response tests
 │   │   ├── chrome-import.test.js  Chrome bookmark/extension import parsing and copy/load tests
 │   │   ├── chrome-sync.test.js    live Chrome mirror, pending write-back and extension toggle/removal tests
-│   │   ├── smoke.mjs              end-to-end CDP test of the real app (45 checks)
+│   │   ├── dnr.test.js            declarativeNetRequest compiler/matcher and precedence tests
+│   │   ├── smoke.mjs              end-to-end CDP test of the real app (54 checks, incl. DNR blocking)
 │   │   ├── capture-screenshots.mjs / capture-window.ps1   regenerates docs/screenshots/
 │   │   └── cdp-client.mjs         minimal Chrome DevTools Protocol client
 │   ├── test-output/               screenshots and logs written by the smoke test (generated)
