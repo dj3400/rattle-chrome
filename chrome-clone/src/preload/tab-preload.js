@@ -7,18 +7,28 @@ const { contextBridge, ipcRenderer } = require('electron');
 // Chrome's audible-autoplay policy: muted media may always autoplay; audible
 // media is allowed after the user interacts with the page, or on sites the
 // user has engaged with repeatedly (for example YouTube). Chromium's own gate
-// is relaxed in main.js so engaged sites start playing straight away instead
-// of being replaced by a paused play overlay; unfamiliar sites get the same
-// NotAllowedError behavior Chrome gives them until the user clicks.
+// is relaxed in main.js so engaged sites can start playing without a paused
+// play overlay. Engaged media opened in a background tab (new tab from a link,
+// bookmark, middle-click, etc.) is deferred until the user switches to that
+// tab, matching Chrome: no audio/video plays in the background, and selecting
+// the tab starts playback automatically instead of leaving a paused play
+// button. Unfamiliar sites still get Chrome's NotAllowedError until a gesture.
 if (/^https?:$/.test(window.location.protocol)) {
-  let mediaEngaged = false;
+  let autoplayMode = 'block';
   try {
-    if (typeof ipcRenderer.sendSync === 'function') mediaEngaged = Boolean(ipcRenderer.sendSync('tab:autoplay-engaged', window.location.href));
+    if (typeof ipcRenderer.sendSync === 'function') {
+      const policy = ipcRenderer.sendSync('tab:autoplay-engaged', window.location.href);
+      if (policy && typeof policy === 'object') {
+        if (policy.engaged) autoplayMode = policy.active ? 'allow' : 'defer';
+      } else if (policy === true) {
+        autoplayMode = 'allow';
+      }
+    }
   } catch { /* treat as not engaged */ }
-  if (!mediaEngaged) {
+  if (autoplayMode !== 'allow') {
     try {
       contextBridge.executeInMainWorld({
-        func: () => {
+        func: (deferUntilVisible) => {
           let unlocked = false;
           const hasActivation = () => unlocked || Boolean(
             typeof navigator !== 'undefined'
@@ -28,21 +38,66 @@ if (/^https?:$/.test(window.location.protocol)) {
           const isMuted = (media) => {
             try { return Boolean(media.muted) || Number(media.volume) === 0; } catch { return false; }
           };
+          const isHidden = () => {
+            try { return document.visibilityState === 'hidden' || document.hidden === true; } catch { return false; }
+          };
+          let nativePlay = null;
+          let becameVisible = !isHidden();
+          const pendingPlays = new Map();
+          const pendingAuto = new Set();
+          const runPlay = (media, args) => {
+            try {
+              const result = nativePlay.apply(media, args);
+              return Promise.resolve(result);
+            } catch (error) {
+              return Promise.reject(error);
+            }
+          };
+          const flushDeferred = (force = false) => {
+            if (!deferUntilVisible) return;
+            if (!force && isHidden()) return;
+            const queued = [...pendingPlays.entries()];
+            pendingPlays.clear();
+            for (const [media, waiters] of queued) {
+              const args = waiters[waiters.length - 1].args || [];
+              runPlay(media, args).then(
+                () => { for (const waiter of waiters) waiter.resolve(); },
+                (error) => { for (const waiter of waiters) waiter.reject(error); }
+              );
+            }
+            const autos = [...pendingAuto];
+            pendingAuto.clear();
+            for (const media of autos) {
+              runPlay(media, []).catch(() => {});
+            }
+          };
           const unlock = () => {
             unlocked = true;
             for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
               window.removeEventListener(type, unlock, true);
             }
+            flushDeferred(true);
           };
           for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
             window.addEventListener(type, unlock, { capture: true, passive: true });
           }
           try {
-            const nativePlay = HTMLMediaElement.prototype.play;
+            nativePlay = HTMLMediaElement.prototype.play;
             HTMLMediaElement.prototype.play = function patchedPlay(...args) {
               if (isMuted(this) || hasActivation()) {
                 if (!unlocked && hasActivation()) unlock();
                 return nativePlay.apply(this, args);
+              }
+              if (deferUntilVisible) {
+                if (!isHidden()) becameVisible = true;
+                if (becameVisible) return nativePlay.apply(this, args);
+                // Engaged site opened in a background tab: remember the play
+                // request and resolve it when the tab becomes visible.
+                return new Promise((resolve, reject) => {
+                  const waiters = pendingPlays.get(this) || [];
+                  waiters.push({ args, resolve, reject });
+                  pendingPlays.set(this, waiters);
+                });
               }
               try { this.pause(); } catch { /* ignore */ }
               return Promise.reject(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError'));
@@ -51,18 +106,38 @@ if (/^https?:$/.test(window.location.protocol)) {
           const stopMedia = (event) => {
             const media = event.target;
             if (!media || typeof media.pause !== 'function' || isMuted(media) || hasActivation()) return;
+            if (deferUntilVisible) {
+              if (!isHidden()) { becameVisible = true; return; }
+              if (becameVisible) return;
+              // Autoplay attribute/site script started while hidden: hold it
+              // until the tab is activated instead of showing a paused state.
+              pendingAuto.add(media);
+              try { media.pause(); } catch { /* ignore */ }
+              return;
+            }
             try { media.pause(); } catch { /* ignore */ }
           };
           document.addEventListener('play', stopMedia, true);
           document.addEventListener('playing', stopMedia, true);
+          if (deferUntilVisible) {
+            document.addEventListener('visibilitychange', () => {
+              if (!isHidden()) {
+                becameVisible = true;
+                flushDeferred();
+              }
+            }, true);
+            if (becameVisible) flushDeferred();
+          }
           document.addEventListener('DOMContentLoaded', () => {
             if (hasActivation()) return;
+            if (deferUntilVisible && becameVisible) return;
             for (const media of document.querySelectorAll('video,audio')) {
               if (isMuted(media)) continue;
               try { media.pause(); } catch { /* ignore */ }
             }
           }, true);
         },
+        args: [autoplayMode === 'defer'],
       });
     } catch { /* executeInMainWorld unavailable */ }
   }

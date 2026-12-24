@@ -5380,8 +5380,9 @@ function registerIpc() {
   // Approximate Chrome's Media Engagement Index from the local history: an
   // origin the user has visited repeatedly is allowed to autoplay audible
   // media (for example YouTube), while unfamiliar origins wait for a click.
-  // Tabs opened from links/bookmarks/window.open in a new tab are never
-  // treated as engaged until the user interacts with that tab.
+  // Engaged sites opened in a background tab get `active: false` so the tab
+  // preload defers playback until the user tabs into it (no background audio,
+  // and no paused play-button overlay on activation).
   ipcMain.on('tab:compat-inject-failed', (event) => {
     const entry = tabRegistry.get(event.sender.id);
     if (entry && entry.tab) entry.tab.needsCompatInject = true;
@@ -5389,16 +5390,19 @@ function registerIpc() {
 
   ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {
     let engaged = false;
+    let active = true;
     try {
       const entry = tabRegistry.get(event.sender.id);
-      if (entry && entry.controller && entry.controller.incognito) {
+      const controller = entry && entry.controller
+        ? entry.controller
+        : controllerByWindow.get(BrowserWindow.fromWebContents(event.sender)?.id);
+      if (controller && controller.incognito) {
         // Incognito windows have no media engagement history.
-        event.returnValue = false;
+        event.returnValue = { engaged: false, active: true };
         return;
       }
-      if (entry && entry.tab && entry.tab.blockAudibleAutoplay) {
-        event.returnValue = false;
-        return;
+      if (entry && entry.controller && entry.tab) {
+        active = entry.controller.activeTabId === entry.tab.id;
       }
       const senderUrl = typeof pageUrl === 'string' && pageUrl
         ? pageUrl
@@ -5407,7 +5411,7 @@ function registerIpc() {
       const base = host.split('.').slice(-2).join('.');
       engaged = mediaEngagedBases().has(base);
     } catch { /* ignore */ }
-    event.returnValue = engaged;
+    event.returnValue = { engaged, active };
   });
 
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {

@@ -57,10 +57,13 @@ Read this before anything else in this repository.
     controlled in Settings → You and Google with a toggle and **Sync now** button.
   - **Chrome autoplay rules** — muted media may autoplay, and engaged sites (visited
     repeatedly in history, e.g. YouTube) may autoplay on same-tab navigation and when opened
-    as a new window URL (e.g. right-click "Open link in new window" or `window:new-url`), while
-    links, bookmarks and `window.open` pages opened in a new tab stay paused until the user
-    clicks or types in the page, matching Chrome instead of starting videos automatically.
-    Incognito windows have no engagement history and stay paused until interaction.
+    as a new window URL (e.g. right-click "Open link in new window" or `window:new-url`).
+    When an engaged site is opened in a **background new tab** (link, bookmark, middle-click,
+    `window.open`), its audible media request is deferred instead of playing in the background
+    or showing a paused play-button overlay: no audio plays while the tab is hidden, and
+    selecting the tab starts playback automatically. Unfamiliar origins and Incognito windows
+    (no media engagement history) stay on Chrome's NotAllowedError behavior until a real user
+    gesture.
   - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
     Bookmarks and New Tab shortcuts; restored session tabs reuse cached icons immediately and
     missing/dead-site icons fall back to a crisp deterministic coloured initial tile (never the
@@ -173,6 +176,12 @@ Read this before anything else in this repository.
     background; quit flushes only the persistent browsing partition; bookmark-bar measurement is
     batched; new-window and second-instance URL opens keep Chrome media-engagement autoplay
     instead of forcing the paused/play-overlay state.
+    Follow-up polish: engaged media opened in a background tab is deferred (pending play
+    promise + autoplay/intent capture) and automatically started on tab activation, so no
+    audio plays in background tabs and YouTube no longer shows its paused play-button overlay
+    after tabbing in; non-engaged/Incognito tabs still require a gesture. Popup windows now
+    resolve their owning controller via `controllerByWindow` so Incognito popups also stay
+    unengaged.
   - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
     Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
     at startup so Chromium's component updater installs/updates Google's Widevine CDM. This

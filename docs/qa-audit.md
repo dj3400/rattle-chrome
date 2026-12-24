@@ -501,3 +501,30 @@ while retaining the 2 saved session tabs for Restore.
 **Pass-4 verification:** `npm.cmd test` passes **101 tests**; `npm.cmd run smoke` (with
 `RATTLE_DISABLE_WIDEVINE=1`) passes **52 checks**; the packaged build was rebuilt, production
 VMP-signed and relaunched.
+
+## Follow-up: no paused play-button overlay for new-tab video opens
+
+- **Deferred engaged autoplay in background tabs:** `tab:autoplay-engaged` now returns
+  `{ engaged, active }` (with popup windows resolved through `controllerByWindow` so
+  Incognito popups are unengaged). For engaged origins opened in an inactive tab,
+  `tab-preload.js` installs a deferring `HTMLMediaElement.play` patch: audible `play()`
+  calls return a pending Promise instead of rejecting with NotAllowedError, and
+  `play`/`playing` events or autoplay attributes are paused and recorded. On the first
+  `visibilitychange` to visible after the user tabs in, queued play requests are run with the
+  native `play()` and their promises settled, so video starts automatically with no paused
+  play-button overlay. Once the tab has been visible, normal playback (including continuing
+  audio when switching away) is allowed. Unengaged origins and Incognito keep the strict
+  NotAllowedError + user-gesture unlock path.
+- **Smoke coverage:** phase 12 verifies Incognito (unengaged) media stays blocked until a
+  click; phase 13 verifies an engaged new background tab stays paused with a pending play
+  request and then starts automatically when the tab is activated, plus the new-window
+  engaged autoplay check.
+
+**Follow-up verification:** `npm.cmd test` passes **101 tests**; `npm.cmd run smoke` (with
+`RATTLE_DISABLE_WIDEVINE=1`) passes **53 checks**. A live YouTube probe (fixture real
+profile) opened `youtube.com/watch?v=aqz-KE-bpKQ` in a background tab: while hidden the video
+stayed `paused: true` at `currentTime: 0`; after clicking its tab the video played
+(`paused: false`, `currentTime` advancing to ~3.9 s → 6.5 s) and the large play-button overlay
+had a 0×0 rect (no paused play-button screen; screenshot in
+`test-output/youtube-after-activate.png`). The packaged build was rebuilt, production VMP-signed
+and relaunched, and `main` was pushed.
