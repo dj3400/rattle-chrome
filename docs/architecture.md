@@ -941,3 +941,67 @@ window.
   `Resend code`). Chrome's extra options for the user are tied to that profile's Amazon
   session/recognized-device cookies and passkey setup; Rattle's fresh profile has no Chrome
   cookies (Chrome cookie/session import is not implemented).
+
+## Optimization pass 8 — whole-app responsiveness
+
+### Shell renderer (`src/renderer/app.js`)
+
+- **Omnibox overlay reuse:** `scheduleSuggestions()` no longer calls `closeDropdown()` on every
+  input. While typing, the existing dropdown stays visible and rows are flagged `stale`
+  (ignored by mouseenter/click/arrow/Tab/Enter); local suggestions are requested after 15 ms.
+  Enter with stale rows submits the typed query. Because the dropdown's `hidden` attribute no
+  longer flickers, `popupVisible()`/`syncPageOverlay()` keep a single snapshot for the whole
+  focus session instead of calling `setOverlay(true)` + `capturePage()` per character.
+- **Resize coalescing:** the resize listener schedules one `requestAnimationFrame` for
+  `updateTabWidths()` and debounces the bookmarks-bar rebuild by 110 ms instead of forcing a
+  full chip rebuild/measure on every native resize event.
+- **Popup re-render:** media/extensions/downloads/menu code remains signature-gated where it
+  already was; no new per-state DOM rebuilds were introduced.
+
+### Main process (`src/main/main.js`, `src/main/dnr-engine.js`, `src/main/dnr-filter.js`, `src/main/store.js`, `src/main/chrome-favicons.js`)
+
+- **Tab views:** tab switches hide the previous `WebContentsView` with `setVisible(false)` and
+  show the activated one with `setVisible(true)`, keeping views attached to the window. Closing,
+  discarding, and overlay snapshotting still detach views. This removes the ~80 ms native
+  remove/add work per switch.
+- **Extension startup:** `restorePersistedExtensions()` loads extensions with a 35 ms yield between
+  light extensions and defers extensions with >2 MB of DNR rule files (plus known AdGuard/Ghost
+  IDs) until 0.9 s after restore begins, with 200 ms spacing between heavy extensions.
+  `extensionStartupWeight()` is heuristic; static rules still compile as each extension loads.
+- **DNR:** `queryWorkerState()` returns `DNR_WORKER_PENDING` during the first 15 s when a
+  worker is still booting (wait 1 s, 2 query attempts) so `refreshExtension()` re-schedules a
+  check instead of creating a hidden fallback `BrowserWindow`; after the boot window the
+  previous retry/bridge/dormant logic applies. `compileRuleSetAsync()` checks elapsed time on
+  every rule, yields with `setTimeout(step, 0)` (allowing native events between slices), and
+  `normalizeDomainList()` uses character-code validation instead of a regex per domain.
+- **Extension content shims:** `prepareExtension()` only injects `rattle-content-shim.js`
+  into content scripts/synthetic `<all_urls>` entries when `permissions` contains
+  `webNavigation`; existing prepared manifests are normalized (old shim entries removed).
+  The content shim defines the `chrome.webNavigation` stub in every frame but returns before
+  reporting/hooking history in sub-frames.
+- **Store persistence:** `save()` now debounces 180 ms and calls `saveAsync()`, which
+  stringifies and writes `.async.tmp` with `fs.promises`, then synchronously renames only if
+  its sequence number is still current. `saveNow()` stays synchronous for `before-quit` and
+  `window-all-closed`. A `.tmp`/`.async.tmp` race cannot overwrite a newer synchronous save.
+- **Chrome sync:** first automatic `syncChromeProfileNow()` + watcher starts ~9 s after launch
+  instead of ~2.6 s; `syncChromeFavicons()` returns early without copying/querying the
+  Favicons SQLite DB when every bookmarked host already has cached favicon data. Manual Sync
+  now is unaffected.
+- **Startup tasks:** `registerUserTasks` moved from 1.2 s to 5.5 s; `setShellOverlay()`
+  captures at most 5 attempts instead of 24.
+
+### Internal pages (`src/pages/pages-common.js`, `src/pages/history.js`)
+
+- `Intl.DateTimeFormat` instances for time and day labels are cached at module scope.
+- History rows are cached by entry id + content/favicon signature, appended via a
+  `DocumentFragment`, and use one delegated click listener on `#historyList` for open/remove
+  instead of two listeners per row. Row nodes are reused across search re-renders and data
+  updates; stale cache entries are pruned.
+
+### Verified limitations
+
+- Heavy extension service workers still run their own initialization CPU (fresh-profile
+  AdGuard+Ghost ~46 CPU-s over 45 s versus ~1.25 CPU-s with both disabled). DNR static rule
+  compilation still runs on the main thread in sliced tasks; very large requestDomains lists
+  remain a single long slice. Blocking tabs/view overlay snapshots still pause the live page
+  while a popup is open (now once per popup/focus session instead of per keystroke).

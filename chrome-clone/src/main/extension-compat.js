@@ -460,6 +460,14 @@ const SHIM_FILES = {
     };
   }
 
+  // Navigation relay only makes sense for the top document. Sub-frames used to
+  // message the service worker twice each on every page load (and patch their
+  // own history) even though the relay reports frameId 0, waking every ad-block
+  // / dark-mode worker for no benefit.
+  let isTopFrame = false;
+  try { isTopFrame = window.top === window; } catch (e) { isTopFrame = false; }
+  if (!isTopFrame) return;
+
   const report = (kind) => {
     try {
       if (chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function') {
@@ -648,26 +656,50 @@ function prepareExtension (dir) {
     }
   }
 
-  // Content scripts
-  if (Array.isArray(manifest.content_scripts)) {
+  // Content scripts: only extensions that actually request webNavigation need
+  // the navigation relay shim. Previously every extension with <all_urls> host
+  // access (including ad blockers and Dark Mode) got this script injected into
+  // every page and frame, sending messages that woke its service worker on
+  // every navigation. Normalize existing prepared extensions too so upgrades
+  // remove the old shim injections.
+  const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+  const needsWebNav = permissions.includes('webNavigation');
+  const isSyntheticShim = (entry) => Boolean(
+    entry && Array.isArray(entry.js) && entry.js.length === 1 && entry.js[0] === 'rattle-content-shim.js'
+    && Array.isArray(entry.matches) && entry.matches.length === 1 && entry.matches[0] === '<all_urls>'
+    && entry.run_at === 'document_start' && entry.all_frames === true
+    && Object.keys(entry).sort().join(',') === 'all_frames,js,matches,run_at'
+  );
+  const hadContentScripts = Array.isArray(manifest.content_scripts);
+  const nextContentScripts = [];
+  let hasBroadContentScript = false;
+  if (hadContentScripts) {
     for (const entry of manifest.content_scripts) {
-      if (!entry || !Array.isArray(entry.js)) continue;
-      if (entry.js[0] !== 'rattle-content-shim.js') {
-        entry.js = ['rattle-content-shim.js', ...entry.js];
-        changed = true;
-      }
+      if (!entry || !Array.isArray(entry.js)) { nextContentScripts.push(entry); continue; }
+      if (isSyntheticShim(entry)) continue;
+      const baseJs = entry.js.filter((file) => file !== 'rattle-content-shim.js');
+      const nextJs = needsWebNav ? ['rattle-content-shim.js', ...baseJs] : baseJs;
+      const nextEntry = { ...entry, js: nextJs };
+      if (Array.isArray(entry.matches) && entry.matches.includes('<all_urls>')) hasBroadContentScript = true;
+      if (JSON.stringify(nextEntry) !== JSON.stringify(entry)) changed = true;
+      nextContentScripts.push(nextEntry);
     }
   }
-
-  // Add a synthetic content script for navigation relay if a service worker needs
-  // webNavigation and no broad content script is declared.
-  if (manifest.background && manifest.background.service_worker && Array.isArray(manifest.host_permissions)) {
+  if (manifest.background && manifest.background.service_worker && needsWebNav && Array.isArray(manifest.host_permissions)) {
     const hostPerms = manifest.host_permissions.join(' ');
     const broad = /<all_urls>|\*:\/\/\*\/\*|http:\/\/\*\/\*|https:\/\/\*\/\*/.test(hostPerms);
-    const hasAllUrlsContent = Array.isArray(manifest.content_scripts) && manifest.content_scripts.some((entry) => Array.isArray(entry.matches) && entry.matches.includes('<all_urls>'));
-    if (broad && !hasAllUrlsContent) {
-      if (!Array.isArray(manifest.content_scripts)) manifest.content_scripts = [];
-      manifest.content_scripts.push({ matches: ['<all_urls>'], js: ['rattle-content-shim.js'], run_at: 'document_start', all_frames: true });
+    if (broad && !hasBroadContentScript) {
+      nextContentScripts.push({ matches: ['<all_urls>'], js: ['rattle-content-shim.js'], run_at: 'document_start', all_frames: true });
+    }
+  }
+  if (hadContentScripts || nextContentScripts.length > 0) {
+    if (nextContentScripts.length > 0) {
+      if (JSON.stringify(nextContentScripts) !== JSON.stringify(manifest.content_scripts)) {
+        manifest.content_scripts = nextContentScripts;
+        changed = true;
+      }
+    } else if (manifest.content_scripts !== undefined) {
+      delete manifest.content_scripts;
       changed = true;
     }
   }

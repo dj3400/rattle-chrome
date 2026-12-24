@@ -178,6 +178,18 @@ function syncChromeFavicons({ store, chromeDataDir, now = Date.now() } = {}) {
   let stat;
   try { stat = fs.statSync(dbFile); } catch { return { changed: false, count: 0 }; }
   const bookmarks = Array.isArray(store.data.bookmarks) ? store.data.bookmarks : [];
+  // Skip the SQLite copy/query when every bookmarked host already has an icon
+  // cached in the profile; Chrome's 4 MB+ Favicons DB otherwise made startup
+  // and bookmark-heavy syncs block the main process.
+  const cachedFavicons = store.data.favicons || {};
+  let missingFavicon = false;
+  for (const bookmark of bookmarks) {
+    const host = faviconHostFor(bookmark && bookmark.url);
+    if (!host) continue;
+    const cached = cachedFavicons[host];
+    if (!cached || typeof cached.data !== 'string' || !cached.data) { missingFavicon = true; break; }
+  }
+  if (!missingFavicon) return { changed: false, count: 0 };
   const bookmarkHash = crypto.createHash('md5')
     .update(bookmarks.map((entry) => String(entry && entry.url || '')).join('\n'))
     .digest('hex');

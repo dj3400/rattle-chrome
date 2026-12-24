@@ -479,6 +479,44 @@ A/B runs, V8 GC traces and Chromium mechanism.
   post-build absolute timings are not comparable to earlier idle-machine numbers; the runtime
   code changes themselves restore pass-5 responsiveness and remove the periodic sync stalls.
 
+### Optimization pass 8 — whole-app responsiveness (omnibox, tabs, pages, startup, saves)
+
+Pass 8 profiled the shell renderer, internal pages, extension service workers and the main
+process to find what still made the app feel sluggish. The host was again under unrelated load,
+so findings use interleaved before/after runs and direct instrumentation rather than absolute
+timings.
+
+| Issue found | Evidence | Fix in pass 8 |
+|---|---|---|
+| Omnibox re-captured the page on every keystroke | `scheduleSuggestions()` called `closeDropdown()` on each input; the dropdown hid/reopened, closing and reopening the shell overlay. Measured on a heavy page: 12 typed characters caused **12 overlay open/close cycles**, ~35–45 ms `capturePage` each, ~1.48 CPU-s in 1.6 s and visible page flicker. | Keep the dropdown open while typing; mark old rows stale (ignored for mouse/arrow/Enter) and refresh local suggestions after 15 ms. The overlay now opens **once** per focus session; ignoring Enter on stale rows still submits the typed query. Direct probe: 12 chars → **1 overlay open, 0 closes, 1 dropdown change**, shell task 0.097 s. |
+| Tab switches detached/re-attached native `WebContentsView`s | Main profile: `removeChildView`/`addChildView` cost ~80 ms per switch (44.6 + 40.1 ms) plus layout. | Background tab views stay attached but hidden with `setVisible(false)`; activation shows the target view and re-layouts. Views are still removed when closing/discarding/overlay-snapshotting. |
+| Window resizing rebuilt the bookmarks bar every event | 40 synthetic resizes caused **165 bookmark-list mutations** (~33 full rebuilds) and 31.8 ms of `getBoundingClientRect`. | Tab-width pass coalesced into one `requestAnimationFrame`; bookmarks-bar rebuild debounced 110 ms until resizing pauses. Same probe: **31 mutations**, no forced rebuild per event. |
+| History/bookmarks internal pages were expensive to open/search | History built every row synchronously, re-created all rows on each search/update, attached 2 listeners per row and constructed a new `Intl.DateTimeFormat` per timestamp/day label (~350+ formatter constructions per render); CDP showed ~20k Nodes / 4.2k listeners. | Cache `Intl.DateTimeFormat` instances in `pages-common.js`; cache history row nodes by id/content signature; render through a `DocumentFragment`; use one delegated click listener for all open/remove actions. Rows are reused during search and data refreshes. |
+| Extension content shim injected on every page and frame | Every extension with `<all_urls>` host access got `rattle-content-shim.js`, and every frame sent two `webNavigation` messages per load, waking ad-block/Dark Mode workers on every navigation even without `webNavigation` permission. | Only inject/prepend the navigation shim for extensions whose manifest requests `webNavigation`; the shim also exits early in sub-frames (still defining the API stub). Existing prepared extensions are normalized on next load (old synthetic shims removed). |
+| Heavy extension startup + DNR bridge windows | Fresh-profile probe: AdGuard + Ghost service workers consumed ~46 CPU-s in 45 s; browser process ~18.6 CPU-s mainly native storage/GC. DNR worker queries timed out while heavy workers parsed their bundles and fell back to hidden bridge `BrowserWindow`s. | Restore lightweight extensions first with short yields; defer heavy rule-heavy extensions ~0.9 s after restore starts; DNR worker-state queries return a “pending” state during the first 15 s of worker boot and retry (static manifest rules already active) instead of spawning hidden bridge windows; DNR async compile yields with `setTimeout(0)` and checks time per rule; domain normalization uses character checks instead of regex per domain. |
+| Synchronous whole-profile writes during browsing | `Store.saveNow()` ran `JSON.stringify` + `writeFileSync` (~38–52 ms) on the main thread 120 ms after edits/session changes. | Normal debounced saves (180 ms) now stringify and write asynchronously to a separate `.async.tmp` and do a fast sync rename guarded by a write sequence number (a newer save or `saveNow()` wins). `saveNow()` remains synchronous for window close/app quit. |
+| Chrome profile sync stalled the first seconds | First auto reconciliation ran ~2.6 s after launch; it read Chrome bookmarks/extensions and copied/queried the Favicons SQLite DB. | First auto sync and watcher startup deferred to ~9 s after launch; favicon SQLite sync is skipped when every bookmarked host already has a cached favicon; manual **Sync now** remains immediate. |
+| Startup side tasks | `app.setUserTasks` cost 78–99 ms at 1.2 s; overlay capture retried 24×50 ms before first paint; 3 s tasks timer. | `setUserTasks` delayed to 5.5 s; overlay snapshot retries capped at 5 attempts. |
+
+#### Honest remaining limits after pass 8
+
+- Extension service workers (especially AdGuard/Ghost) still burn significant CPU when they
+  first boot on a fresh profile; Electron exposes no supported API to pause or lazily attach
+  them. Static DNR rules are compiled in slices on the main thread, not a worker thread, so very
+  large filter lists can still cause brief main-thread busy slices while compiling.
+- No literal 10×/185×/8× claims are made; the improvements above are measured targeted fixes.
+- Pass 7's Chrome-sync throttling, spare renderer, and Amazon/AI/Translate/etc. behavior are
+  unchanged.
+
+### Optimization pass 8 verification
+
+- `npm.cmd test`: **112/112 pass**; syntax checks pass for all modified files.
+- Smoke test: **54/54 checks pass** (run after the shell/DNR/store changes; final heavy-delay
+  constant only shortened the deferral window).
+- Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.07 MB**,
+  `Rattle Chrome.exe` **239.5 MB**, production VMP signature verified (1301 days remaining),
+  app reopened with the updated build.
+
 ## Screenshots
 
 All captures below were taken from the running Electron app by

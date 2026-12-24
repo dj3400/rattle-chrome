@@ -1860,12 +1860,42 @@ function startChromeWatcher() {
   if (chromeWatcherTimer.unref) chromeWatcherTimer.unref();
 }
 
+function extensionStartupWeight(ext) {
+  // AdGuard / Ghost-style content blockers compile tens of thousands of DNR
+  // rules in their service worker on first boot. Deferring those heavy workers
+  // keeps the first few seconds after launch responsive; lightweight extensions
+  // (toolbar actions, password manager, etc.) still restore immediately.
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ext.path, 'manifest.json'), 'utf8'));
+    let ruleBytes = 0;
+    const resources = manifest && manifest.declarative_net_request && manifest.declarative_net_request.rule_resources;
+    if (Array.isArray(resources)) {
+      for (const resource of resources) {
+        if (!resource || typeof resource.path !== 'string') continue;
+        try { ruleBytes += fs.statSync(path.join(ext.path, resource.path)).size; } catch { /* missing */ }
+      }
+    }
+    if (ruleBytes > 2 * 1024 * 1024) return 100;
+    if (ruleBytes > 512 * 1024) return 10;
+  } catch { /* fall through */ }
+  const id = String(ext.runtimeId || ext.id || '');
+  if (id === 'bgnkhhnnamicmpeenaelnjfhikgbkllg' || id === 'donodhjdnkockalocpljpfahelbfoacc') return 100;
+  return 0;
+}
+
 async function restorePersistedExtensions() {
   if (!store) return;
   const ses = session.fromPartition(PERSIST_PARTITION);
+  const enabled = (store.data.extensions || []).filter((ext) => ext && ext.enabled && ext.path && ext.id);
+  const light = [];
+  const heavy = [];
+  for (const ext of enabled) {
+    (extensionStartupWeight(ext) >= 100 ? heavy : light).push(ext);
+  }
   let changed = false;
-  for (const ext of store.data.extensions || []) {
-    if (!ext || !ext.enabled || !ext.path || !ext.id) continue;
+  const startedAt = Date.now();
+  const HEAVY_EXTENSION_DELAY_MS = 900;
+  const loadOne = async (ext) => {
     try {
       if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) throw new Error('manifest.json is missing');
       prepareExtensionForLoad(ext.path);
@@ -1879,6 +1909,21 @@ async function restorePersistedExtensions() {
       console.warn(`[extensions] could not restore ${ext.name || ext.id}:`, error.message);
       ext.enabled = false;
       changed = true;
+    }
+  };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  for (const ext of light) {
+    await loadOne(ext);
+    // Let the main process service UI/IPC work between extension inits instead
+    // of running every loadExtension/DNR registration back-to-back.
+    await sleep(35);
+  }
+  if (heavy.length) {
+    const wait = HEAVY_EXTENSION_DELAY_MS - (Date.now() - startedAt);
+    if (wait > 0) await sleep(wait);
+    for (let i = 0; i < heavy.length; i += 1) {
+      await loadOne(heavy[i]);
+      if (i < heavy.length - 1) await sleep(200);
     }
   }
   if (changed) store.save();
@@ -2540,7 +2585,7 @@ class BrowserWindowController {
     // being shown and the Restore prompt appears over the New Tab page) may
     // not have painted its first frame yet. Retry for up to ~1.2s before
     // falling back to a blank page-colored backdrop.
-    const maxAttempts = 24;
+    const maxAttempts = 5;
     for (let attempt = 0; attempt < maxAttempts && !dataUrl; attempt += 1) {
       if (token !== this._overlayToken || !this._overlayDesired || !this.win || this.win.isDestroyed()) return null;
       if (!tab.wc || tab.wc.isDestroyed()) return null;
@@ -2914,7 +2959,10 @@ class BrowserWindowController {
     if (this.findOpen) this.closeFind({ refocus: false });
 
     if (previous && previous.id !== id && previous.view) {
-      try { this.win.contentView.removeChildView(previous.view); } catch { /* ignore */ }
+      // Keep background tab views attached but hidden. Detaching and
+      // re-attaching a WebContentsView on every tab switch cost ~80ms of
+      // native main-thread work per switch and made tab changes feel laggy.
+      try { previous.view.setVisible(false); } catch { /* ignore */ }
       previous.lastActiveAt = Date.now();
     }
     if (!tab.wc) this.ensureTabView(tab, { initialLoad: true });
@@ -2926,7 +2974,10 @@ class BrowserWindowController {
     this.applyActiveTabThrottling();
 
     if (changed || !previous) {
-      try { this.win.contentView.addChildView(tab.view); } catch { /* ignore */ }
+      try {
+        if (!this.win.contentView.children.includes(tab.view)) this.win.contentView.addChildView(tab.view);
+        tab.view.setVisible(true);
+      } catch { /* ignore */ }
       this.layout();
       // A brand-new WebContentsView queues focus for when its renderer is ready,
       // which would steal focus back from the omnibox a few milliseconds after a
@@ -2958,12 +3009,10 @@ class BrowserWindowController {
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
     if (tab.wc) tabRegistry.delete(tab.wc.id);
-    if (wasActive) {
-      if (tab.view) {
-        try { this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
-      }
-      this.activeTabId = null;
+    if (tab.view) {
+      try { this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     }
+    if (wasActive) this.activeTabId = null;
     if (tab.wc) {
       cancelPermissionRequests((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
@@ -3054,12 +3103,10 @@ class BrowserWindowController {
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
     if (tab.wc) tabRegistry.delete(tab.wc.id);
-    if (wasActive) {
-      if (tab.view) {
-        try { this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
-      }
-      this.activeTabId = null;
+    if (tab.view) {
+      try { this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
     }
+    if (wasActive) this.activeTabId = null;
     if (tab.wc) {
       cancelPermissionRequests((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
@@ -5998,11 +6045,15 @@ if (!gotLock) {
     // recent history rows that have no cached favicon yet.
     // Defer background network/disk work until after the first window and its
     // first page have had a chance to load without competing for CPU/network.
-    setTimeout(registerUserTasks, 1200);
+    setTimeout(registerUserTasks, 5500);
     setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 3400);
     setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 3900);
     setTimeout(async () => {
+      // First Chrome-profile reconciliation reads bookmarks/extension state and
+      // the Favicons SQLite database; defer it past initial startup so it cannot
+      // stall the first few seconds of browsing.
       try { await restoreExtensionsPromise; } catch { /* ignore */ }
+      await new Promise((resolve) => setTimeout(resolve, 6500));
       try { await syncChromeProfileNow(); } catch { /* ignore */ }
       startChromeWatcher();
       try { await refreshGoogleAccount(); } catch { /* ignore */ }

@@ -14,6 +14,59 @@
   let data = { history: [] };
   let query = '';
   const requestedFavicons = new Set();
+  // Rows are cached by entry id + content signature so filtering/searching and
+  // data refreshes reuse existing nodes instead of rebuilding hundreds of rows
+  // (and their favicons) on every keystroke.
+  const rowCache = new Map();
+
+  function historyRow(entry) {
+    const fav = P.faviconData(entry.url, data.favicons);
+    const signature = `${entry.id}|${entry.title || ''}|${entry.url || ''}|${entry.lastVisitTime || 0}|${entry.visitCount || 0}|${fav ? `${fav.length}:${fav.slice(0, 24)}` : ''}`;
+    const cached = rowCache.get(entry.id);
+    if (cached && cached._rattleSignature === signature) return cached;
+    const row = P.el('div', 'row');
+    row._rattleSignature = signature;
+    row.appendChild(P.faviconIcon(entry.url, data.favicons));
+
+    const main = P.el('div', 'row-main');
+    const title = P.el('button', 'row-title', entry.title || entry.url);
+    title.type = 'button';
+    title.title = entry.url;
+    title.dataset.historyUrl = entry.url;
+    main.appendChild(title);
+    let host;
+    try { host = new URL(entry.url).hostname; } catch { host = entry.url; }
+    main.appendChild(P.el('div', 'row-sub', `${host} · ${P.formatTime(entry.lastVisitTime)}${entry.visitCount > 1 ? ` · ${entry.visitCount} visits` : ''}`));
+    row.appendChild(main);
+
+    const actions = P.el('div', 'row-actions');
+    const remove = P.el('button', 'btn icon');
+    remove.type = 'button';
+    remove.title = 'Remove from history';
+    remove.setAttribute('aria-label', `Remove ${entry.title || entry.url} from history`);
+    remove.innerHTML = P.icon('close', 18);
+    remove.dataset.historyRemove = entry.id;
+    actions.appendChild(remove);
+    row.appendChild(actions);
+    rowCache.set(entry.id, row);
+    return row;
+  }
+
+  listEl.addEventListener('click', async (event) => {
+    const target = event.target && event.target.closest ? event.target.closest('[data-history-url],[data-history-remove]') : null;
+    if (!target) return;
+    if (target.dataset.historyUrl) {
+      bridge.openUrl(target.dataset.historyUrl);
+      return;
+    }
+    if (target.dataset.historyRemove) {
+      const updated = await bridge.action('history.remove', { ids: [target.dataset.historyRemove] });
+      if (updated) {
+        data = updated;
+        render();
+      }
+    }
+  });
 
   function requestMissingFavicons() {
     if (!bridge.action) return;
@@ -57,47 +110,24 @@
       return;
     }
 
+    const fragment = document.createDocumentFragment();
     let currentKey = '';
     let card = null;
     for (const entry of entries) {
       const key = P.dayKey(entry.lastVisitTime);
       if (key !== currentKey) {
         currentKey = key;
-        listEl.appendChild(P.el('div', 'group-label', P.dayLabel(entry.lastVisitTime)));
+        fragment.appendChild(P.el('div', 'group-label', P.dayLabel(entry.lastVisitTime)));
         card = P.el('div', 'card');
-        listEl.appendChild(card);
+        fragment.appendChild(card);
       }
-
-      const row = P.el('div', 'row');
-      row.appendChild(P.faviconIcon(entry.url, data.favicons));
-
-      const main = P.el('div', 'row-main');
-      const title = P.el('button', 'row-title', entry.title || entry.url);
-      title.type = 'button';
-      title.title = entry.url;
-      title.addEventListener('click', () => bridge.openUrl(entry.url));
-      main.appendChild(title);
-      let host;
-      try { host = new URL(entry.url).hostname; } catch { host = entry.url; }
-      main.appendChild(P.el('div', 'row-sub', `${host} · ${P.formatTime(entry.lastVisitTime)}${entry.visitCount > 1 ? ` · ${entry.visitCount} visits` : ''}`));
-      row.appendChild(main);
-
-      const actions = P.el('div', 'row-actions');
-      const remove = P.el('button', 'btn icon');
-      remove.type = 'button';
-      remove.title = 'Remove from history';
-      remove.setAttribute('aria-label', `Remove ${entry.title || entry.url} from history`);
-      remove.innerHTML = P.icon('close', 18);
-      remove.addEventListener('click', async () => {
-        const updated = await bridge.action('history.remove', { ids: [entry.id] });
-        if (updated) {
-          data = updated;
-          render();
-        }
-      });
-      actions.appendChild(remove);
-      row.appendChild(actions);
-      card.appendChild(row);
+      card.appendChild(historyRow(entry));
+    }
+    listEl.appendChild(fragment);
+    // Drop cached rows that no longer exist (history cleared/trimmed).
+    if (rowCache.size > entries.length * 2 + 32) {
+      const live = new Set((data.history || []).map((entry) => entry.id));
+      for (const id of [...rowCache.keys()]) if (!live.has(id)) rowCache.delete(id);
     }
   }
 

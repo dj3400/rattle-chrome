@@ -733,3 +733,29 @@ all timings; absolute post-build timings are not comparable to earlier idle-mach
 - Smoke test: **54/54 checks pass**.
 - Packaged build: **310.8 MB / 20 files**, `resources/app.asar` **1.05 MB**, production VMP
   signature verified (1302 days remaining), app reopened.
+
+## Optimization pass 8 — whole-app responsiveness
+
+**Scope:** user reported the app still felt super slow and sluggish; profiled the shell,
+internal pages, extension workers and main process.
+
+### Findings and fixes
+
+| Area | Evidence | Fix |
+|---|---|---|
+| Omnibox typing | `scheduleSuggestions()` hid/reopened the dropdown every keystroke → 12 characters caused 12 overlay snapshot open/close cycles, ~35–45 ms `capturePage` each, ~1.48 CPU-s/1.6 s on a heavy page. | Keep dropdown open with stale rows ignored until 15 ms local refresh; overlay opens once. Probe after fix: 12 chars → 1 overlay open, 0 closes, 1 dropdown hidden change, shell task 0.097 s. |
+| Tab switching | Main profile: remove/add child view ~80 ms per switch. | Keep background tab views attached but hidden (`setVisible(false/true)`); remove on close/discard/overlay. |
+| Resize | 40 synthetic resizes → 165 bookmark-list mutations, 31.8 ms rect reads. | rAF tab-width update + 110 ms bookmarks bar debounce; probe 31 mutations. |
+| History/bookmarks pages | History full rebuild per render/search, 2 listeners/row, 350+ `Intl.DateTimeFormat` constructions; ~20k Nodes/4.2k listeners in CDP. | Cached formatters; cached history rows by signature; fragment rendering; one delegated listener; rows reused on search/update. |
+| Extension shims | Every extension with `<all_urls>` got content shim; every frame sent nav messages, waking workers on every page load. | Inject only for `webNavigation` extensions; top-frame-only reporting; normalize existing manifests. |
+| Startup / DNR / sync / saves | Fresh-profile AdGuard+Ghost workers ~46 CPU-s/45 s; hidden bridge windows; sync `saveNow` ~40–50 ms; first Chrome sync + Favicons SQLite copy at 2.6 s; `setUserTasks` 78–99 ms. | Stagger light extensions, defer heavy ones 0.9 s; DNR pending boot state avoids hidden bridge windows; sliced DNR compile yields via `setTimeout(0)` and char-code domain normalization; async profile saves with sync `saveNow` on quit; first auto Chrome sync deferred ~9 s and favicon DB skipped when cached; user tasks at 5.5 s; overlay capture retries capped at 5. |
+
+### Verification
+
+- `npm.cmd test`: **112/112 pass**; syntax checks pass.
+- Smoke: **54/54 checks pass** (before shortening the heavy-extension deferral constant from 2.2 s to 0.9 s; no behavior logic changed).
+- Packaged build: **310.8 MB / 21 files**, `resources/app.asar` **1.07 MB**, `Rattle Chrome.exe`
+  239.5 MB; production VMP signature valid (1301 days remaining); app reopened with the new build.
+- Remaining limitation: heavy extension service workers still consume CPU during first boot on
+  a fresh profile; Electron has no API to pause them, and DNR compilation remains main-thread
+  sliced rather than worker-thread offloaded.

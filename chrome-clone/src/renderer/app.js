@@ -87,6 +87,7 @@
   let suggestionSeq = 0;
   let suggestionTimer = null;
   let suggestionText = '';
+  let suggestionsStale = false;
 
   let menuOpen = false;
   let menuStack = [];
@@ -991,8 +992,9 @@
       return;
     }
     omniboxDropdown.hidden = false;
+    omniboxDropdown.classList.toggle('stale', suggestionsStale);
     omniboxInput.setAttribute('aria-expanded', 'true');
-    omniboxInput.setAttribute('aria-activedescendant', `omni-row-${selectedSuggestion}`);
+    if (!suggestionsStale) omniboxInput.setAttribute('aria-activedescendant', `omni-row-${selectedSuggestion}`);
 
     suggestionItems.forEach((item, index) => {
       const row = el('button', 'omni-row');
@@ -1019,10 +1021,14 @@
 
       row.addEventListener('mousedown', (event) => event.preventDefault());
       row.addEventListener('mouseenter', () => {
+        if (suggestionsStale) return;
         selectedSuggestion = index;
         updateSelectedRow();
       });
-      row.addEventListener('click', () => chooseSuggestion(item));
+      row.addEventListener('click', () => {
+        if (suggestionsStale || suggestionText !== omniboxInput.value.trim()) return;
+        chooseSuggestion(item);
+      });
       omniboxDropdown.appendChild(row);
     });
   }
@@ -1042,7 +1048,9 @@
     dropdownOpen = false;
     suggestionItems = [];
     selectedSuggestion = 0;
+    suggestionsStale = false;
     omniboxDropdown.hidden = true;
+    omniboxDropdown.classList.remove('stale');
     omniboxInput.setAttribute('aria-expanded', 'false');
     omniboxInput.removeAttribute('aria-activedescendant');
   }
@@ -1061,6 +1069,7 @@
     if (omniboxInput.value.trim() !== text.trim()) return;
     suggestionItems = buildSuggestionItems(result, text);
     selectedSuggestion = 0;
+    suggestionsStale = false;
     dropdownOpen = suggestionItems.length > 0;
     renderDropdown();
     // Fetch Google's live suggestions after the local rows are already on
@@ -1088,16 +1097,28 @@
   function scheduleSuggestions(text) {
     const trimmed = text.trim();
     if (suggestionTimer) clearTimeout(suggestionTimer);
-    // Never leave rows for the previous query clickable/selectable while the
-    // debounced request for the new text is in flight: pressing Enter in that
-    // window must act on what the user actually typed.
-    if (dropdownOpen) closeDropdown();
+    // Keep the dropdown/overlay open while typing. Hiding and reopening it on
+    // every keystroke re-attached the native tab view and re-captured a page
+    // screenshot each character, which made omnibox typing visibly stutter.
+    // Rows from the previous query are marked stale and ignored until the new
+    // local suggestions arrive (~15 ms), and Enter submits the typed text.
+    suggestionSeq += 1;
+    if (dropdownOpen) {
+      suggestionsStale = true;
+      omniboxDropdown.classList.add('stale');
+      omniboxInput.setAttribute('aria-expanded', 'false');
+      omniboxInput.removeAttribute('aria-activedescendant');
+    }
     if (!trimmed) {
-      suggestionSeq += 1;
+      suggestionTimer = null;
+      suggestionText = '';
       closeDropdown();
       return;
     }
-    suggestionTimer = setTimeout(() => requestSuggestions(trimmed), 55);
+    suggestionTimer = setTimeout(() => {
+      suggestionTimer = null;
+      requestSuggestions(trimmed);
+    }, 15);
   }
 
   function chooseSuggestion(item) {
@@ -1190,6 +1211,7 @@
   omniboxInput.addEventListener('keydown', (event) => {
     const key = event.key;
     if (key === 'ArrowDown' || key === 'ArrowUp') {
+      if (suggestionsStale) return;
       if (!dropdownOpen || suggestionItems.length === 0) {
         if (key === 'ArrowDown' && omniboxInput.value.trim()) {
           event.preventDefault();
@@ -1205,7 +1227,9 @@
     }
     if (key === 'Enter') {
       event.preventDefault();
-      if (dropdownOpen && suggestionItems[selectedSuggestion]) {
+      const currentText = omniboxInput.value.trim();
+      if (!suggestionsStale && dropdownOpen && suggestionItems[selectedSuggestion]
+        && suggestionText === currentText) {
         chooseSuggestion(suggestionItems[selectedSuggestion]);
       } else {
         submitRawInput();
@@ -1224,7 +1248,7 @@
       const tab = activeTab();
       // Chrome 159 shows an AI Mode hint on an empty New Tab omnibox; Tab there
       // merely leaves the address bar in this prototype.
-      if (!dropdownOpen || suggestionItems.length === 0) {
+      if (suggestionsStale || !dropdownOpen || suggestionItems.length === 0) {
         if (tab && tab.isNewTab && omniboxInput.value === '') {
           event.preventDefault();
           omniboxInput.blur();
@@ -2366,14 +2390,29 @@
     }
   }, true);
 
+  let resizeFrame = 0;
+  let resizeBookmarksTimer = null;
   window.addEventListener('resize', () => {
     if (contextMenuOpen) hideContextMenu();
     if (bookmarkOverflowOpen) hideBookmarkOverflow();
-    if (state) {
-      renderBookmarksBar(true);
-      tabLayoutKey = '';
-      updateTabWidths();
+    if (!state) return;
+    // Coalesce the tab-width pass to one animation frame so live window
+    // resizing doesn't force a synchronous layout on every native resize event.
+    if (!resizeFrame) {
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        if (!state) return;
+        tabLayoutKey = '';
+        updateTabWidths();
+      });
     }
+    // Rebuilding/measuring every bookmark chip on every resize event made
+    // dragging the window edge stutter. Wait until resizing pauses briefly.
+    if (resizeBookmarksTimer) clearTimeout(resizeBookmarksTimer);
+    resizeBookmarksTimer = setTimeout(() => {
+      resizeBookmarksTimer = null;
+      if (state) renderBookmarksBar(true);
+    }, 110);
   });
 
   document.addEventListener('keydown', (event) => {

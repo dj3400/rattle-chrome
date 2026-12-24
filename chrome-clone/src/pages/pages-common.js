@@ -159,9 +159,17 @@
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
+  // Intl.DateTimeFormat construction is expensive in Blink; history builds
+  // hundreds of rows per render, so cache the formatters instead of creating a
+  // new one for every timestamp/day label.
+  let timeFormatter = null;
+  let dayFormatterWithYear = null;
+  let dayFormatterNoYear = null;
+
   function formatTime(ts) {
     try {
-      return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(ts));
+      if (!timeFormatter) timeFormatter = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+      return timeFormatter.format(new Date(ts));
     } catch { return ''; }
   }
 
@@ -174,7 +182,12 @@
     if (diffDays === 0) return 'Today';
     if (diffDays === 1) return 'Yesterday';
     try {
-      return new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric' }).format(date);
+      if (date.getFullYear() === today.getFullYear()) {
+        if (!dayFormatterNoYear) dayFormatterNoYear = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+        return dayFormatterNoYear.format(date);
+      }
+      if (!dayFormatterWithYear) dayFormatterWithYear = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+      return dayFormatterWithYear.format(date);
     } catch { return date.toDateString(); }
   }
 

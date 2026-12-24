@@ -14,6 +14,9 @@ const path = require('node:path');
 const { BrowserWindow, ipcMain, app } = require('electron');
 const dnr = require('./dnr-filter');
 
+const DNR_WORKER_PENDING = Symbol('dnrWorkerPending');
+const DNR_WORKER_PENDING_WINDOW_MS = 15000;
+
 const DNR_PERMISSIONS = new Set([
   'declarativeNetRequest',
   'declarativeNetRequestWithHostAccess',
@@ -457,21 +460,25 @@ class DnrEngine {
   async queryWorkerState(ext) {
     if (!ext.manifest || !ext.manifest.background || typeof ext.manifest.background.service_worker !== 'string') return null;
     if (ext.workerBroken) return null;
-    const state = await this.waitForWorker(ext, 1500);
-    if (!state) return null;
+    const booting = Date.now() - (ext.loadedAt || 0) < DNR_WORKER_PENDING_WINDOW_MS;
+    const state = await this.waitForWorker(ext, booting ? 1000 : 1500);
+    if (!state) return booting ? DNR_WORKER_PENDING : null;
     // The shim registers its state provider as soon as the worker script runs.
-    // Right after boot the worker's IPC channel may not be ready yet, so retry
-    // rather than immediately spinning up a fallback bridge renderer.
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      if (!this.workerStateByRuntime.has(ext.runtimeId)) return null;
+    // Right after boot the worker's IPC channel may not be ready yet (heavy
+    // content-blocker workers parse their bundles for several seconds), so
+    // retry or defer rather than spinning up a hidden fallback bridge window.
+    const maxAttempts = booting ? 2 : 5;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (!this.workerStateByRuntime.has(ext.runtimeId)) return booting ? DNR_WORKER_PENDING : null;
       const result = await this.sendWorkerQuery(ext, 1200);
       this.stats.workerQueries += 1;
       debugLog('worker query', ext.id, 'attempt', attempt, result === undefined ? 'timeout' : result === null ? 'null' : result && result.error ? `error ${result.error}` : `enabled=${(result.enabled || []).length} dynamic=${(result.dynamicRules || []).length} session=${(result.sessionRules || []).length}`);
       if (result && !result.error) return result;
       if (result !== undefined && result !== null && result.error) return null;
-      if (!this.workerStateByRuntime.has(ext.runtimeId)) return null;
+      if (!this.workerStateByRuntime.has(ext.runtimeId)) return booting ? DNR_WORKER_PENDING : null;
       await delay(attempt === 0 ? 180 : 320);
     }
+    if (booting) return DNR_WORKER_PENDING;
     ext.workerBroken = true;
     return null;
   }
@@ -893,6 +900,13 @@ class DnrEngine {
       await this.syncStaticRuleSets(ext);
       if (!this.extensions.has(ext.runtimeId)) return;
       let state = await this.queryWorkerState(ext);
+      if (state === DNR_WORKER_PENDING) {
+        // Worker is still booting; manifest-default static rulesets are already
+        // active. Check back shortly instead of creating a hidden bridge window
+        // (which spawns another renderer and competes for CPU at startup).
+        this.scheduleRefresh(ext, 1600);
+        return;
+      }
       let usedBridge = false;
       if (!state) {
         debugLog('falling back to bridge window for', ext.id);

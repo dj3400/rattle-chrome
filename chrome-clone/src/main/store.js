@@ -122,6 +122,9 @@ class Store {
     this.filePath = filePath;
     this.data = defaultState();
     this._saveTimer = null;
+    this._writeSeq = 0;
+    this._asyncWriteInFlight = false;
+    this._asyncDirty = false;
     // Bumped whenever bookmarks or cached favicons change so the shell can
     // avoid re-sending those collections on every tab/navigation update.
     this.collectionsVersion = 0;
@@ -333,6 +336,7 @@ class Store {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
+    this._writeSeq = (this._writeSeq || 0) + 1;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       const tmp = `${this.filePath}.tmp`;
@@ -345,7 +349,57 @@ class Store {
 
   save() {
     if (this._saveTimer) clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => this.saveNow(), 120);
+    // Normal edits persist off the main thread; before-quit / window-close call
+    // saveNow() synchronously so nothing is lost on shutdown.
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.saveAsync();
+    }, 180);
+  }
+
+  saveAsync() {
+    if (this._asyncWriteInFlight) {
+      this._asyncDirty = true;
+      return;
+    }
+    this._asyncWriteInFlight = true;
+    const seq = (this._writeSeq = (this._writeSeq || 0) + 1);
+    const tmp = `${this.filePath}.async.tmp`;
+    let json;
+    try {
+      json = JSON.stringify(this.data);
+    } catch (error) {
+      this._asyncWriteInFlight = false;
+      console.error('[store] save failed:', error.message);
+      return;
+    }
+    fs.promises.mkdir(path.dirname(this.filePath), { recursive: true })
+      .then(() => fs.promises.writeFile(tmp, json, 'utf8'))
+      .then(() => {
+        // A synchronous saveNow() or a newer edit superseded this snapshot.
+        if (seq !== this._writeSeq) return null;
+        // Rename synchronously after the async write: it is a fast metadata
+        // operation and cannot race a saveNow() running on the event loop.
+        fs.renameSync(tmp, this.filePath);
+        return 'renamed';
+      })
+      .catch((error) => {
+        console.error('[store] save failed:', error.message);
+        try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        return null;
+      })
+      .then((outcome) => {
+        if (outcome !== 'renamed') {
+          try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        }
+      })
+      .finally(() => {
+        this._asyncWriteInFlight = false;
+        if (this._asyncDirty) {
+          this._asyncDirty = false;
+          this.saveAsync();
+        }
+      });
   }
 
   bumpCollections() {

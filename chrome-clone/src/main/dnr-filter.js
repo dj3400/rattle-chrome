@@ -182,8 +182,22 @@ function normalizeDomainList(value) {
     let entry = value[i];
     if (typeof entry !== 'string') continue;
     // Fast path: DNR domain arrays from filter compilers are almost always
-    // already lower-case ASCII hostnames.
-    if (/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(entry) && !entry.includes('..')) {
+    // already lower-case ASCII hostnames. Checking characters directly avoids
+    // running a regex on every one of hundreds of thousands of domains.
+    let fast = entry.length > 0;
+    if (fast) {
+      const first = entry.charCodeAt(0);
+      const last = entry.charCodeAt(entry.length - 1);
+      if (!((first >= 97 && first <= 122) || (first >= 48 && first <= 57))
+        || !((last >= 97 && last <= 122) || (last >= 48 && last <= 57))) fast = false;
+    }
+    if (fast) {
+      for (let j = 0; j < entry.length; j += 1) {
+        const c = entry.charCodeAt(j);
+        if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45 || c === 46)) { fast = false; break; }
+      }
+    }
+    if (fast && !entry.includes('..')) {
       if (value.length > 1) {
         if (!seen) seen = new Set();
         if (seen.has(entry)) continue;
@@ -931,13 +945,14 @@ function compileRuleSetAsync(rawRules, meta, options) {
         while (index < raw.length) {
           addRuleToCompileState(state, raw[index]);
           index += 1;
-          // Check the clock periodically instead of per rule; giant rules
-          // (e.g. a 150k-entry requestDomains list) still run as one unit.
-          if ((index & 63) === 0 && Date.now() - started >= sliceMs) break;
-          if (index >= raw.length) break;
+          // Check the clock on every rule so giant requestDomains lists are the
+          // only long unit; yielding with a macrotask (setTimeout 0) instead of
+          // setImmediate lets Chromium/native main-thread events run between
+          // slices so UI interactions are not starved while rules compile.
+          if (Date.now() - started >= sliceMs) break;
         }
         if (index < raw.length) {
-          setImmediate(step);
+          setTimeout(step, 0);
           return;
         }
         state.rawRules = null;
@@ -946,7 +961,7 @@ function compileRuleSetAsync(rawRules, meta, options) {
         reject(error);
       }
     };
-    setImmediate(step);
+    setTimeout(step, 0);
   });
 }
 
