@@ -874,3 +874,27 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - `probe-stuck2.mjs`: omnibox prewarm nav 64 ms; `will-navigate` 584 ms; cancel/stop `loading:false` with 0 Google targets; new example.org tab `loading:false`.
 - Packaged build: 310.9 MB / 21 files incl. `.sig`, app.asar 1.19 MB, exe 239.47 MB, production VMP signature verified (1301 days), app reopened (11 processes / ~639 MB private at ~6 s); packaged `probe-bridge-packaged.mjs` verified bridge APIs and example.com + example.org loading in the signed build.
 - Remaining limits: first page waits ~0.3–0.7 s for deferred blockers (4.5 s safety cap); bridge covers the listed APIs, not full Chrome (`debugger`, offscreen internals, identity OAuth, webRequest filtering-log streams remain partial); registered content scripts are session-only best-effort (start/end/idle, 24-frame cap); idle GC does not shrink retained DNR compiled rules; no literal 10×/185×/8× claims.
+
+## Optimization pass 14 — full audit, performance and correctness fixes
+
+**Scope:** user requested an audit/code review, bug fixes and optimization of the entire app because it still felt slow, with no mistakes. Two read-only audits (main process + renderer/internal pages) were cross-checked against the source and merged.
+
+| Area | Finding | Fix |
+|---|---|---|
+| Renderer state broadcasts | Open menu/extensions/downloads/tab-search panels were fully rebuilt on every 16 ms state flush; media bubble read layout before signature; snapshot styles rewritten every tick; translate bubble reset wiped in-flight status. | Added per-panel content signatures + early returns; media signature before `getBoundingClientRect`; snapshot top cached; translate reset signature + busy guard; removed duplicate `renderTabs` reset. |
+| Omnibox/find IPC | Remote Google suggestions fired per local suggest result; dropdown rebuilt on same rows; find-in-page sent a query per keystroke. | 110 ms debounced/cancellable remote suggestions; dropdown signature; 70 ms find debounce with Enter/F3 flush and no temporary `1/0` reset. |
+| Internal pages | Bookmarks folder counts were O(folders × bookmarks) with regex per folder per render/sidebar rebuild; history re-requested favicons + re-sorted every render; downloads rebuilt rows on progress ticks. | One-pass folder/count/child index + cached bookmark rows; history sorted-view cache + data-change-only favicon requests + full-list prune; downloads row cache. |
+| Favicons and collections | `setFavicons` bumped `collectionsVersion`, invalidating indexes and resending bookmarks+favicons; Chrome favicon sync hashed all bookmarks each tick before memo. | Separate `faviconsVersion` propagated to shell/internal signatures/bookmarks bar; favicon sync memo checked before bookmark scan/hash. |
+| Startup | `profile.json` parsed twice before window; synchronous cache-dir walk before window. | Store reuses early parsed profile; cache cleanup deferred 5.2 s. |
+| Store history search | First search after a visit re-lowercased every history entry. | Incremental reuse of normalized strings for unchanged entries; raw values tracked to catch title edits. |
+| Extension infrastructure | Registered script files re-read and regexes recompiled every navigation; per-URL injection keys accumulated; extension lifecycle maps leaked; tab lifecycle events built payloads with no workers; bridge handler lookup walked prototype. | Caches for patterns/dirs/files; per-tab key/timer clear on navigation; cleanup on disable/remove and download erase; early return with no worker listeners; own-property handler lookup + bridge session cleanup. |
+| Correctness bugs | Periodic `chrome.alarms` fired once (closure compared stale alarm); DNR fingerprint ignored rule content; Chrome sync mutated cached state in place; hidden-tab deferred play queue unbounded. | Fixed periodic reschedule (`fire(current)`); content-hash fingerprint; fresh sync state object; capped pending queues at 32. |
+
+### Verification (pass 14)
+
+- `npm.cmd test`: **121/121 pass** (new unit tests: periodic alarms, DNR content fingerprint, bridge prototype-method rejection + session cleanup, favicon version isolation).
+- Smoke test: **54/54 pass**.
+- Probes: `probe-first-nav` functional checks pass (all 8 SWs, cosmetic/network blocking; single-run shell 558 ms / example 732 ms on this run — timing variance, not a clean A/B); `probe-fast-start` 11 procs / ~620 MB private at 16 s / 6 light SWs only; `probe-bridge` tabs/windows/session/scripting/events pass; `probe-registered` register/update/unregister + injection pass; `probe-adguard-broad` insertCSS + 4 executeScript all ok, blocked/redirected hosts + CSP verified; `probe-stuck2` cancel/stop/navigation all `loading:false`.
+- New internal-pages probe with real-profile data: Bookmarks 146 rows/filter 227 rows, History 387 rows, Downloads 3 files, 25-step search input per page without errors.
+- Packaged build: 310.9 MB / 21 files, app.asar 1.20 MB, exe 239.47 MB, production VMP signature valid (1301 days), app reopened (11 processes / ~639 MB private / ~1210 MB working set); `probe-bridge-packaged.mjs` passed tabs/windows/session/scripting/events.
+- Remaining limits: full-profile JSON stringify on debounced save; full internal payload per slice; DNR header context rebuilt per request and response modifyHeaders limited to frames; settings filter text not cached; no literal 10×/185×/8× claims.

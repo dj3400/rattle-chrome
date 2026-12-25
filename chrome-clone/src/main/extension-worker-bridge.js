@@ -90,7 +90,7 @@ class ExtensionWorkerBridge {
     const id = message.id;
     const method = String(message.method || '');
     const args = Array.isArray(message.args) ? message.args : [];
-    const handler = this.handlers[method];
+    const handler = Object.prototype.hasOwnProperty.call(this.handlers, method) ? this.handlers[method] : null;
     if (typeof handler !== 'function') {
       this.respond(state, { id, error: `Unsupported extension API method: ${method}` });
       return;
@@ -176,6 +176,10 @@ class ExtensionWorkerBridge {
     const state = this.workerByRuntime.get(String(runtimeId || ''));
     if (!state) return false;
     try { state.worker.send('rattle-ext-event', { channel, args }); return true; } catch { return false; }
+  }
+
+  clearRuntimeState(runtimeId) {
+    this.storageSession.delete(String(runtimeId || ''));
   }
 }
 

@@ -10,6 +10,7 @@
 
   let data = { downloads: [] };
   let query = '';
+  const rowCache = new Map();
 
   function extensionOf(filename) {
     const match = /\.([a-z0-9]{1,8})$/i.exec(String(filename || ''));
@@ -66,6 +67,52 @@
     return button;
   }
 
+  function downloadRow(item) {
+    const signature = `${item.id}|${item.filename || ''}|${item.url || ''}|${item.path || ''}|${item.state || ''}|${item.receivedBytes || 0}|${item.totalBytes || 0}|${item.paused ? 1 : 0}|${item.startTime || 0}|${item.endTime || 0}`;
+    const cached = rowCache.get(item.id);
+    if (cached && cached._rattleSignature === signature) return cached;
+    const row = P.el('div', 'row');
+    row._rattleSignature = signature;
+    row.appendChild(fileBadge(item.filename));
+
+    const main = P.el('div', 'row-main');
+    const title = P.el('button', 'row-title', item.filename);
+    title.type = 'button';
+    title.title = item.path || item.filename;
+    title.addEventListener('click', () => {
+      if (item.state === 'completed') bridge.action('downloads.open', { id: item.id });
+    });
+    main.appendChild(title);
+    main.appendChild(P.el('div', 'row-sub', statusLine(item)));
+
+    if (item.state === 'progressing') {
+      const bar = document.createElement('progress');
+      bar.className = 'dl-progress';
+      bar.max = 100;
+      bar.value = item.totalBytes > 0 ? Math.min(100, Math.round((item.receivedBytes / item.totalBytes) * 100)) : 12;
+      main.appendChild(bar);
+    }
+    row.appendChild(main);
+
+    const actions = P.el('div', 'row-actions');
+    if (item.state === 'progressing') {
+      if (item.paused) {
+        actions.appendChild(iconButton('play', 'Resume', () => bridge.action('downloads.resume', { id: item.id })));
+      } else {
+        actions.appendChild(iconButton('pause', 'Pause', () => bridge.action('downloads.pause', { id: item.id })));
+      }
+      actions.appendChild(iconButton('close', 'Cancel', () => bridge.action('downloads.cancel', { id: item.id }), true));
+    } else {
+      if (item.state === 'completed') {
+        actions.appendChild(iconButton('folderOpen', 'Show in folder', () => bridge.action('downloads.show', { id: item.id })));
+      }
+      actions.appendChild(iconButton('close', 'Remove from Chrome', () => bridge.action('downloads.remove', { id: item.id }), true));
+    }
+    row.appendChild(actions);
+    rowCache.set(item.id, row);
+    return row;
+  }
+
   function render() {
     const all = data.downloads || [];
     const items = filtered();
@@ -97,45 +144,11 @@
         card = P.el('div', 'card dl-card');
         listEl.appendChild(card);
       }
-
-      const row = P.el('div', 'row');
-      row.appendChild(fileBadge(item.filename));
-
-      const main = P.el('div', 'row-main');
-      const title = P.el('button', 'row-title', item.filename);
-      title.type = 'button';
-      title.title = item.path || item.filename;
-      title.addEventListener('click', () => {
-        if (item.state === 'completed') bridge.action('downloads.open', { id: item.id });
-      });
-      main.appendChild(title);
-      main.appendChild(P.el('div', 'row-sub', statusLine(item)));
-
-      if (item.state === 'progressing') {
-        const bar = document.createElement('progress');
-        bar.className = 'dl-progress';
-        bar.max = 100;
-        bar.value = item.totalBytes > 0 ? Math.min(100, Math.round((item.receivedBytes / item.totalBytes) * 100)) : 12;
-        main.appendChild(bar);
-      }
-      row.appendChild(main);
-
-      const actions = P.el('div', 'row-actions');
-      if (item.state === 'progressing') {
-        if (item.paused) {
-          actions.appendChild(iconButton('play', 'Resume', () => bridge.action('downloads.resume', { id: item.id })));
-        } else {
-          actions.appendChild(iconButton('pause', 'Pause', () => bridge.action('downloads.pause', { id: item.id })));
-        }
-        actions.appendChild(iconButton('close', 'Cancel', () => bridge.action('downloads.cancel', { id: item.id }), true));
-      } else {
-        if (item.state === 'completed') {
-          actions.appendChild(iconButton('folderOpen', 'Show in folder', () => bridge.action('downloads.show', { id: item.id })));
-        }
-        actions.appendChild(iconButton('close', 'Remove from Chrome', () => bridge.action('downloads.remove', { id: item.id }), true));
-      }
-      row.appendChild(actions);
-      card.appendChild(row);
+      card.appendChild(downloadRow(item));
+    }
+    if (rowCache.size > all.length * 2 + 32) {
+      const live = new Set(all.map((item) => item.id));
+      for (const id of [...rowCache.keys()]) if (!live.has(id)) rowCache.delete(id);
     }
   }
 

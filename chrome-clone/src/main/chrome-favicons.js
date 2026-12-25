@@ -176,11 +176,20 @@ function syncChromeFavicons({ store, chromeDataDir, now = Date.now() } = {}) {
   const dbFile = faviconFileFor(chromeDataDir);
   if (!dbFile) return { changed: false, count: 0 };
   let stat;
-  try { stat = fs.statSync(dbFile); } catch { return { changed: false, count: 0 }; }
+  try { fs.statSync(dbFile); } catch { return { changed: false, count: 0 }; }
+  // Reading/copying Chrome's Favicons SQLite database is expensive (hundreds
+  // of ms on large profiles). It only matters when the bookmark set changes,
+  // not every time Chrome adds an icon while browsing. Key the memo by the
+  // bookmark collections version and check it before scanning or hashing the
+  // bookmark list, so an unchanged profile does O(1) work per sync tick.
+  const realNow = Date.now();
+  const key = `${dbFile}:${store.collectionsVersion || 0}`;
+  if (key === memoKey && (!memoFailed || realNow < memoRetryAfter)) {
+    return { changed: false, count: 0 };
+  }
   const bookmarks = Array.isArray(store.data.bookmarks) ? store.data.bookmarks : [];
   // Skip the SQLite copy/query when every bookmarked host already has an icon
-  // cached in the profile; Chrome's 4 MB+ Favicons DB otherwise made startup
-  // and bookmark-heavy syncs block the main process.
+  // cached in the profile.
   const cachedFavicons = store.data.favicons || {};
   let missingFavicon = false;
   for (const bookmark of bookmarks) {
@@ -189,17 +198,10 @@ function syncChromeFavicons({ store, chromeDataDir, now = Date.now() } = {}) {
     const cached = cachedFavicons[host];
     if (!cached || typeof cached.data !== 'string' || !cached.data) { missingFavicon = true; break; }
   }
-  if (!missingFavicon) return { changed: false, count: 0 };
-  const bookmarkHash = crypto.createHash('md5')
-    .update(bookmarks.map((entry) => String(entry && entry.url || '')).join('\n'))
-    .digest('hex');
-  // Reading/copying Chrome's Favicons SQLite database is expensive (hundreds
-  // of ms on large profiles). It only matters when the bookmark set changes
-  // or on an explicit/manual sync, not every time Chrome adds an icon while
-  // browsing. Key the memo by bookmarks and retry failures at most every 5 min.
-  const realNow = Date.now();
-  const key = `${dbFile}:${bookmarkHash}`;
-  if (key === memoKey && (!memoFailed || realNow < memoRetryAfter)) {
+  if (!missingFavicon) {
+    memoKey = key;
+    memoFailed = false;
+    memoRetryAfter = 0;
     return { changed: false, count: 0 };
   }
   memoKey = key;

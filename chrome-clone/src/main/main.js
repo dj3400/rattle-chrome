@@ -296,6 +296,9 @@ const extensionInsertedCss = new Map(); // numerical tab id -> [{ css, key }]
 const extensionRegisteredScripts = new Map(); // runtimeId -> [{ id, matches, excludeMatches, js, css, runAt, allFrames }]
 const extensionScriptInjectTimers = new Map(); // `${tabId}|${runtimeId}|${scriptId}` -> timeout
 const extensionScriptInjectedKeys = new Set(); // `${tabId}|${runtimeId}|${scriptId}|${url}`
+const extensionUrlPatternRegexCache = new Map();
+const extensionInjectionFileCache = new Map();
+const extensionDirRuntimeCache = new Map();
 
 function ensureExtensionWorkerBridge() {
   if (!extensionWorkerBridgeInstance) {
@@ -317,10 +320,16 @@ function installExtensionWorkerBridge(ses) {
   }
 }
 
+function hasExtensionWorkerListeners() {
+  return Boolean(extensionWorkerBridgeInstance
+    && extensionWorkerBridgeInstance.workersByVersion
+    && extensionWorkerBridgeInstance.workersByVersion.size > 0);
+}
+
 function broadcastExtensionEvent(channel, ...args) {
+  if (!hasExtensionWorkerListeners()) return;
   try {
-    const bridge = ensureExtensionWorkerBridge();
-    bridge.broadcast(channel, ...args);
+    extensionWorkerBridgeInstance.broadcast(channel, ...args);
   } catch { /* no listeners yet */ }
 }
 
@@ -459,11 +468,18 @@ function matchExtensionUrlPattern(pattern, url) {
   else if (host.startsWith('*.')) hostRegex = '(?:[^/]+\\.)?' + host.slice(2).replace(/[.+?^${}()|[\]\\]/g, '\\$&');
   else hostRegex = host.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
   const pathRegex = pathPart.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
-  try {
-    return new RegExp('^' + scheme + '://' + hostRegex + pathRegex + '$', 'i').test(value);
-  } catch {
-    return false;
+  const cacheKey = text;
+  let compiled = extensionUrlPatternRegexCache.get(cacheKey);
+  if (compiled === undefined) {
+    try {
+      compiled = new RegExp('^' + scheme + '://' + hostRegex + pathRegex + '$', 'i');
+    } catch {
+      compiled = null;
+    }
+    if (extensionUrlPatternRegexCache.size >= 512) extensionUrlPatternRegexCache.clear();
+    extensionUrlPatternRegexCache.set(cacheKey, compiled);
   }
+  return compiled ? compiled.test(value) : false;
 }
 
 function queryExtensionTabs(query = {}) {
@@ -591,8 +607,17 @@ function emitExtensionDownloadErased(record) {
   broadcastExtensionEvent('downloads.onErased', extensionDownloadId(record.id));
 }
 
+function forgetExtensionDownloadId(recordId) {
+  const key = String(recordId || '');
+  const id = extDownloadIds.get(key);
+  if (id === undefined) return;
+  extDownloadIds.delete(key);
+  extDownloadRecords.delete(id);
+}
+
 function emitExtensionTabUpdated(controller, tab, changeInfo) {
   if (!controller || !tab || !changeInfo) return;
+  if (!hasExtensionWorkerListeners()) return;
   try {
     // Chrome passes (tabId, changeInfo, tab); extensions such as Teleparty
     // read tab.url directly from the third argument.
@@ -604,10 +629,17 @@ function emitExtensionTabUpdated(controller, tab, changeInfo) {
 function extensionDirForRuntime(runtimeId) {
   const id = String(runtimeId || '');
   if (!id || !store || !Array.isArray(store.data.extensions)) return '';
+  const cached = extensionDirRuntimeCache.get(id);
+  if (cached && Date.now() - cached.at < 5000 && fs.existsSync(cached.path)) return cached.path;
+  let found = '';
   const ext = store.data.extensions.find((item) => item && (item.runtimeId === id || item.id === id));
-  if (ext && ext.path && fs.existsSync(ext.path)) return ext.path;
-  const direct = path.join(app.getPath('userData'), 'extensions', id);
-  return fs.existsSync(direct) ? direct : '';
+  if (ext && ext.path && fs.existsSync(ext.path)) found = ext.path;
+  else {
+    const direct = path.join(app.getPath('userData'), 'extensions', id);
+    if (fs.existsSync(direct)) found = direct;
+  }
+  if (found) extensionDirRuntimeCache.set(id, { path: found, at: Date.now() });
+  return found;
 }
 
 function readExtensionInjectionFiles(runtimeId, files) {
@@ -620,10 +652,36 @@ function readExtensionInjectionFiles(runtimeId, files) {
     const file = path.resolve(base, rel.replace(/^\/+/, ''));
     if (!file.startsWith(base + path.sep)) continue;
     try {
-      if (fs.statSync(file).isFile()) out.push(fs.readFileSync(file, 'utf8'));
+      const stat = fs.statSync(file);
+      if (!stat.isFile()) continue;
+      const cacheKey = `${file}|${stat.mtimeMs}|${stat.ctimeMs}|${stat.size}|${stat.ino}`;
+      const cached = extensionInjectionFileCache.get(cacheKey);
+      if (cached !== undefined) {
+        out.push(cached);
+      } else {
+        const text = fs.readFileSync(file, 'utf8');
+        if (extensionInjectionFileCache.size >= 512) extensionInjectionFileCache.clear();
+        extensionInjectionFileCache.set(cacheKey, text);
+        out.push(text);
+      }
     } catch { /* missing file */ }
   }
   return out;
+}
+
+function clearExtensionRuntimeStateFor(runtimeIds) {
+  for (const raw of runtimeIds || []) {
+    const id = String(raw || '');
+    if (!id) continue;
+    extensionRegisteredScripts.delete(id);
+    extensionDirRuntimeCache.delete(id);
+    if (extensionWorkerBridgeInstance) {
+      try { extensionWorkerBridgeInstance.clearRuntimeState(id); } catch { /* ignore */ }
+    }
+    for (const key of [...extensionScriptInjectedKeys]) {
+      if (key.includes(`|${id}|`)) extensionScriptInjectedKeys.delete(key);
+    }
+  }
 }
 
 function framesForExtensionInjection(wc, target) {
@@ -3263,6 +3321,7 @@ class BrowserWindowController {
     this._notifyTimer = null;
     this._lastSessionSignature = '';
     this._sentCollectionsVersion = -1;
+    this._sentFaviconsVersion = -1;
     this._lastShellStateJson = '';
     this._pendingShellCommands = [];
     this._omniboxFocusWanted = false;
@@ -4727,10 +4786,15 @@ class BrowserWindowController {
   async downloadAction(action, payload) {
     if (action === 'clear') {
       if (this.incognito) {
+        const cleared = this.incognitoDownloads.filter((entry) => entry.state !== 'progressing');
         this.incognitoDownloads = this.incognitoDownloads.filter((entry) => entry.state === 'progressing');
+        for (const entry of cleared) forgetExtensionDownloadId(entry.id);
       } else {
         for (const entry of store.data.downloads) {
-          if (entry.state !== 'progressing') emitExtensionDownloadErased(entry);
+          if (entry.state !== 'progressing') {
+            emitExtensionDownloadErased(entry);
+            forgetExtensionDownloadId(entry.id);
+          }
         }
         store.clearDownloads();
       }
@@ -4764,6 +4828,7 @@ class BrowserWindowController {
         emitExtensionDownloadErased(record);
         store.removeDownload(payload.id);
       }
+      forgetExtensionDownloadId(payload.id);
     }
     this.notifyState();
     broadcastInternalData();
@@ -4851,6 +4916,9 @@ class BrowserWindowController {
 
     wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
+        // A new document replaces the old one; drop per-URL injection keys and
+        // pending idle timers from the page that is going away.
+        clearTabRegisteredScriptState(getExtensionTabId(this, tab));
         if (/^https?:\/\//i.test(String(url || ''))) ensureHeavyExtensionsLoaded('navigation');
         tab.isLoading = true;
         this.syncNav(tab);
@@ -4902,7 +4970,7 @@ class BrowserWindowController {
       try { wc.setZoomFactor(savedZoom); } catch { /* ignore */ }
       tab.isLoading = false;
       tab.translatedLang = null;
-      if (/^https?:\/\//i.test(url)) resetRegisteredScriptInjectionForUrl(getExtensionTabId(this, tab), url);
+      if (/^https?:\/\//i.test(url)) clearTabRegisteredScriptState(getExtensionTabId(this, tab));
       if (tab === this.activeTab()) {
         this.sendToShell({ type: 'ui:translate-state', state: { status: 'idle' } });
       }
@@ -5655,7 +5723,8 @@ class BrowserWindowController {
   shellState() {
     const theme = currentTheme(this);
     const active = this.activeTab();
-    const includeCollections = this._sentCollectionsVersion !== store.collectionsVersion;
+    const includeCollections = this._sentCollectionsVersion !== store.collectionsVersion
+      || this._sentFaviconsVersion !== store.faviconsVersion;
     const allDownloads = this.allDownloads();
     const state = {
       windowId: this.id,
@@ -5667,6 +5736,7 @@ class BrowserWindowController {
       restoreTabsCount: this.restorableTabCount(),
       bookmarksBar: Boolean(store.settings.bookmarksBar),
       collectionsVersion: store.collectionsVersion,
+      faviconsVersion: store.faviconsVersion,
       downloads: allDownloads.slice(0, 6),
       activeDownloads: allDownloads.filter((item) => item.state === 'progressing').length,
       settings: { ...store.settings },
@@ -5705,6 +5775,7 @@ class BrowserWindowController {
       }));
       state.favicons = store.faviconMap();
       this._sentCollectionsVersion = store.collectionsVersion;
+      this._sentFaviconsVersion = store.faviconsVersion;
     }
     return state;
   }
@@ -5807,6 +5878,9 @@ class BrowserWindowController {
     if (internalSliceCache.collectionsVersion !== store.collectionsVersion) {
       internalSliceCache.collectionsVersion = store.collectionsVersion;
       internalSliceCache.bookmarks = [...store.data.bookmarks];
+    }
+    if (internalSliceCache.faviconsVersion !== store.faviconsVersion) {
+      internalSliceCache.faviconsVersion = store.faviconsVersion;
       internalSliceCache.favicons = store.faviconMap();
     }
     let downloads;
@@ -6260,6 +6334,7 @@ class BrowserWindowController {
             dnrUnregisterExtension(candidate);
           }
         } catch { /* extension may already be gone */ }
+        clearExtensionRuntimeStateFor([ext && ext.runtimeId, payload.id]);
         store.removeExtension(payload.id);
         // Store-installed extensions live under <userData>/extensions/<id>; clean up.
         try {
@@ -6278,6 +6353,7 @@ class BrowserWindowController {
             if (ext.enabled) {
               ses.removeExtension(ext.runtimeId || ext.id);
               dnrUnregisterExtension(ext.runtimeId, ext.id);
+              clearExtensionRuntimeStateFor([ext.runtimeId, ext.id]);
               store.setExtensionEnabled(ext.id, false);
             } else {
               prepareExtensionForLoad(ext.path);
@@ -6834,6 +6910,7 @@ function broadcastState() {
 let internalSliceCache = {
   historyVersion: -1,
   collectionsVersion: -1,
+  faviconsVersion: -1,
   downloadsVersion: -1,
   history: null,
   bookmarks: null,
@@ -6859,11 +6936,11 @@ function internalPageHost(tab) {
 function internalPageSignature(host, data, controller) {
   switch (host) {
     case 'history':
-      return `h${store.historyVersion}:c${store.collectionsVersion}`;
+      return `h${store.historyVersion}:f${store.faviconsVersion}`;
     case 'bookmarks':
-      return `c${store.collectionsVersion}`;
+      return `c${store.collectionsVersion}:f${store.faviconsVersion}`;
     case 'newtab':
-      return `c${store.collectionsVersion}:${JSON.stringify(data.shortcuts)}`;
+      return `c${store.collectionsVersion}:f${store.faviconsVersion}:${JSON.stringify(data.shortcuts)}`;
     case 'downloads':
       return controller && controller.incognito ? `i${JSON.stringify(data.downloads)}` : `d${store.downloadsVersion}`;
     case 'extensions':
@@ -7131,13 +7208,15 @@ function cleanupProfileCaches() {
 app.setName('Rattle Chrome');
 app.setAppUserModelId('com.rattle.chrome');
 // Honor the Settings > System graphics-acceleration preference on the next
-// launch. This must run before app.whenReady().
+// launch. This must run before app.whenReady(). The parsed profile is reused
+// when the Store loads so startup does not read and parse profile.json twice.
+let earlyProfileData = null;
 try {
-  const earlyProfile = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'profile.json'), 'utf8'));
-  if (earlyProfile && earlyProfile.settings && earlyProfile.settings.hardwareAcceleration === false) {
+  earlyProfileData = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'profile.json'), 'utf8'));
+  if (earlyProfileData && earlyProfileData.settings && earlyProfileData.settings.hardwareAcceleration === false) {
     app.disableHardwareAcceleration();
   }
-} catch { /* first run or unreadable profile */ }
+} catch { earlyProfileData = null; }
 // Trim Chromium features Rattle does not use (or implements itself) to keep
 // idle process count, memory and background wakeups down.
 app.commandLine.appendSwitch('disable-features', [
@@ -7304,9 +7383,9 @@ if (!gotLock) {
   }
 
   app.whenReady().then(async () => {
-    cleanupProfileCaches();
     const protectedContentPromise = ensureProtectedContentReady();
-    store = new Store(path.join(app.getPath('userData'), 'profile.json'));
+    store = new Store(path.join(app.getPath('userData'), 'profile.json'), { parsed: earlyProfileData });
+    earlyProfileData = null;
     passwordVault = new PasswordVault({
       filePath: path.join(app.getPath('userData'), 'passwords.enc'),
       cryptoBox: {
@@ -7387,6 +7466,9 @@ if (!gotLock) {
     // Defer background network/disk work until after the first window and its
     // first page have had a chance to load without competing for CPU/network.
     setTimeout(registerUserTasks, 5500);
+    // Cache cleanup walks Chromium cache directories synchronously; defer it
+    // past startup so it cannot stall the first window/first page.
+    setTimeout(() => { try { cleanupProfileCaches(); } catch { /* best effort */ } }, 5200);
     setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 3400);
     setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 3900);
     setTimeout(async () => {

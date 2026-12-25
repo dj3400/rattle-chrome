@@ -1319,3 +1319,63 @@ window.
   offscreen internals, identity OAuth or webRequest filtering-log streams.
 - Registered content scripts are best-effort (document_start/end/idle, all-frames cap 24), session-only.
 - Idle GC does not shrink retained DNR compiled rules; no literal 10×/185×/8× claims.
+
+## Optimization pass 14 — audit-driven hot-path and correctness fixes
+
+### Main-process data and lifecycle
+
+- `Store` now takes optional `{ parsed }` so the early startup read of `profile.json`
+  (needed for the graphics-acceleration flag before `app.whenReady()`) is reused instead of
+  read and parsed a second time. Chromium cache cleanup moved behind a 5.2 s timer.
+- Favicons have their own `faviconsVersion`; `Store.setFavicons` no longer bumps
+  `collectionsVersion` or resets the bookmark index. `shellState`, `internalSliceCache`,
+  `internalPageSignature` and the renderer bookmarks-bar cache now track bookmark and favicon
+  versions independently, so an icon fetch no longer re-sends bookmarks or rebuilds the
+  bookmarks list. `internalData()` still ships the full payload when a page slice changes.
+- `Store._historySearchIndex` reuses normalized lower-case URL/title strings for unchanged
+  history entry objects when rebuilding after a visit; title mutations/content changes are
+  detected against the cached raw values.
+- Chrome favicon sync checks its memo (`dbFile:collectionsVersion`) before scanning
+  bookmarks or hashing URLs; the all-cached fast path resets the memo cleanly.
+- Registered content-script injection caches compiled URL-pattern regexes, extension dirs
+  and file contents (keyed by path + mtime/ctime/size/inode); per-tab injection keys and
+  pending idle timers are cleared at navigation start/navigate rather than accumulating per URL.
+- Extension teardown clears registered scripts, cached dirs, injected keys and
+  `storage.session` per runtime id; download ID maps prune on remove/clear; tab lifecycle
+  events return before building payloads when no extension workers are attached.
+- `chrome-sync.js` writes a fresh state object to `chrome-sync-state.json` instead of mutating
+  the cached parse result, so a failed write cannot poison the next tick's signature comparison.
+- DNR `runtimeRulesFingerprint` hashes the actual rule content so same-shape rule edits
+  invalidate the compiled snapshot.
+- `chrome.alarms` periodic timers now fire repeatedly; the old closure compared the new alarm
+  object against the previous one and stopped after the first tick. The worker bridge handler
+  lookup rejects `Object.prototype` names.
+- `tab-preload.js` caps deferred hidden-tab play/auto queues at 32 media elements so detached
+  media walked by background pages cannot be retained without bound.
+
+### Renderer and internal pages
+
+- `applyState` hot path: open menu/extensions menu/downloads bubble/tab-search/omnibox dropdown
+  renders are signature-guarded; media bubble computes its signature before measuring geometry;
+  `updateSnapshotPosition` only writes styles when the bookmarks-bar offset changes; translate
+  reset is guarded by tab/status signature and `translateBusy`, preserving “Translating…” and
+  error text across unrelated state broadcasts.
+- Omnibox remote suggestions are debounced 110 ms, cancelled on new input/close, and identical
+  dropdown rows are not rebuilt.
+- `bookmarks.js` builds folder paths/counts and child lists in one pass and caches bookmark row
+  nodes; `history.js` caches the sorted view, requests favicons only on data changes and prunes
+  its row cache using the full history list; `downloads.js` caches rows by content signature;
+  `find.js` debounces query IPC 70 ms and flushes immediately on Enter/F3.
+- Remaining known opportunities: full-profile JSON stringify in `Store.saveAsync`, full internal
+  data payload per page slice, per-request DNR header URL context rebuild, and settings page
+  filter text caching.
+
+### Verified outcomes (pass 14)
+
+- `npm.cmd test`: **121/121**; smoke **54/54**; new page probe (`probe-pages-pass14.mjs`) renders
+  Bookmarks/History/Downloads from real-profile data and handles rapid search input without errors.
+- `probe-bridge.mjs`, `probe-registered.mjs`, `probe-adguard-broad.mjs`, `probe-stuck2.mjs` pass;
+  first-nav/fast-start remain in the same functional state (single-run timing varies on the dev
+  machine; no clean A/B benchmark claimed).
+- Packaged build: 310.9 MB / 21 files, app.asar 1.20 MB, exe 239.47 MB, production VMP signature
+  valid (1301 days), reopened (11 processes / ~639 MB private); packaged bridge probe passed.

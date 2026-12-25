@@ -118,16 +118,20 @@ function sanitizeUrl(url) {
 }
 
 class Store {
-  constructor(filePath) {
+  constructor(filePath, options = {}) {
     this.filePath = filePath;
+    this._initialParsed = options && options.parsed && typeof options.parsed === 'object' ? options.parsed : null;
     this.data = defaultState();
     this._saveTimer = null;
     this._writeSeq = 0;
     this._asyncWriteInFlight = false;
     this._asyncDirty = false;
-    // Bumped whenever bookmarks or cached favicons change so the shell can
-    // avoid re-sending those collections on every tab/navigation update.
+    // Bumped whenever bookmarks change so the shell can avoid re-sending
+    // those collections on every tab/navigation update.
     this.collectionsVersion = 0;
+    // Favicons have their own version so fetching an icon never re-sends the
+    // whole bookmark list to the shell or internal pages.
+    this.faviconsVersion = 0;
     // Incremental history/bookmark indexes keep per-navigation and
     // per-keystroke work O(1)/O(log n) instead of scanning the whole profile.
     this.historyVersion = 0;
@@ -140,7 +144,9 @@ class Store {
     this._bookmarkIndexVersion = -1;
     // Incremental base-domain visit counts for media engagement (autoplay).
     this._mediaEngagementCounts = null;
-    this.load();
+    const initialParsed = this._initialParsed;
+    this._initialParsed = null;
+    this.load(initialParsed);
   }
 
   _mediaBaseForUrl(url) {
@@ -205,6 +211,8 @@ class Store {
 
   _invalidateHistory() {
     this._historyByUrl = null;
+    this._historySearch = null;
+    this._historySearchVersion = -1;
     this._historySorted = null;
     this._historySortedVersion = -1;
     this._historySearch = null;
@@ -223,10 +231,13 @@ class Store {
     this._bookmarkQueryCacheVersion = -1;
   }
 
-  load() {
+  load(initialParsed = null) {
     try {
-      const raw = fs.readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw);
+      let parsed = initialParsed;
+      if (!parsed) {
+        const raw = fs.readFileSync(this.filePath, 'utf8');
+        parsed = JSON.parse(raw);
+      }
       const base = defaultState();
       const settings = { ...base.settings, ...(parsed.settings || {}) };
       // The old shared-folder (OneDrive/Dropbox) sync settings are no longer
@@ -322,6 +333,7 @@ class Store {
     } catch {
       this.data = defaultState();
     }
+    this._initialParsed = null;
     this._resetHistoryIndex();
     this._resetBookmarkIndex();
     this._mediaEngagementCounts = null;
@@ -406,6 +418,11 @@ class Store {
     this.collectionsVersion = (this.collectionsVersion || 0) + 1;
     this._resetBookmarkIndex();
     return this.collectionsVersion;
+  }
+
+  bumpFavicons() {
+    this.faviconsVersion = (this.faviconsVersion || 0) + 1;
+    return this.faviconsVersion;
   }
 
   get settings() {
@@ -507,14 +524,45 @@ class Store {
     }
     if (!this._historySearch || this._historySearchVersion !== this.historyVersion) {
       const entries = this._historySorted;
+      // Reuse normalized lower-case strings from the previous index when the
+      // same entry object is still present (a new visit only changes the top
+      // entry), so one navigation does not re-lowercase thousands of rows.
+      const previous = this._historySearch;
+      let prevByEntry = null;
+      if (previous && previous.entries && previous.entries.length > 0) {
+        prevByEntry = new Map();
+        for (let i = 0; i < previous.entries.length; i += 1) {
+          const entry = previous.entries[i];
+          if (entry) {
+            prevByEntry.set(entry, {
+              url: previous.urls[i],
+              title: previous.titles[i],
+              titleRaw: previous.titleRaws ? previous.titleRaws[i] : '',
+              urlRaw: previous.urlRaws ? previous.urlRaws[i] : String(entry.url || ''),
+            });
+          }
+        }
+      }
       const urls = new Array(entries.length);
       const titles = new Array(entries.length);
+      const titleRaws = new Array(entries.length);
+      const urlRaws = new Array(entries.length);
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
-        urls[i] = String(entry.url || '').toLowerCase();
-        titles[i] = String(entry.title || '').toLowerCase();
+        const urlRaw = String(entry.url || '');
+        const titleRaw = String(entry.title || '');
+        urlRaws[i] = urlRaw;
+        titleRaws[i] = titleRaw;
+        const cached = prevByEntry ? prevByEntry.get(entry) : null;
+        if (cached && cached.titleRaw === titleRaw && cached.urlRaw === urlRaw) {
+          urls[i] = cached.url;
+          titles[i] = cached.title;
+        } else {
+          urls[i] = urlRaw.toLowerCase();
+          titles[i] = titleRaw.toLowerCase();
+        }
       }
-      this._historySearch = { entries, urls, titles };
+      this._historySearch = { entries, urls, titles, titleRaws, urlRaws };
       this._historySearchVersion = this.historyVersion;
     }
     return this._historySearch;
@@ -822,7 +870,7 @@ class Store {
       changed = true;
     }
     if (!changed) return false;
-    this.bumpCollections();
+    this.bumpFavicons();
     // Keep the cache bounded: drop the oldest entries beyond 250.
     const entriesList = Object.entries(this.data.favicons);
     if (entriesList.length > 250) {

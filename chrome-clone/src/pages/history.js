@@ -14,6 +14,11 @@
   let data = { history: [] };
   let query = '';
   const requestedFavicons = new Set();
+  let sortedEntries = null;
+  let sortedSource = null;
+  let sortedSourceLength = -1;
+  let sortedFirstId = null;
+  let sortedLastId = null;
   // Rows are cached by entry id + content signature so filtering/searching and
   // data refreshes reuse existing nodes instead of rebuilding hundreds of rows
   // (and their favicons) on every keystroke.
@@ -82,7 +87,17 @@
 
   function filteredHistory() {
     const q = query.trim().toLowerCase();
-    const entries = [...(data.history || [])].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+    const source = data.history || [];
+    // History only changes when the data push delivers a new array; cache the
+    // sorted view instead of copying and sorting every entry on each keystroke.
+    if (sortedSource !== source || sortedSourceLength !== source.length || sortedFirstId !== (source[0] && source[0].id) || sortedLastId !== (source[source.length - 1] && source[source.length - 1].id)) {
+      sortedSource = source;
+      sortedSourceLength = source.length;
+      sortedFirstId = source[0] && source[0].id;
+      sortedLastId = source[source.length - 1] && source[source.length - 1].id;
+      sortedEntries = [...source].sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+    }
+    const entries = sortedEntries;
     if (!q) return entries;
     const tokens = q.split(/\s+/).filter(Boolean);
     return entries.filter((entry) => tokens.every((token) =>
@@ -97,7 +112,6 @@
       : `${all.length} ${all.length === 1 ? 'entry' : 'entries'}`;
     clearDataBtn.disabled = all.length === 0;
 
-    requestMissingFavicons();
     listEl.textContent = '';
     if (entries.length === 0) {
       const empty = P.el('div', 'empty');
@@ -125,8 +139,8 @@
     }
     listEl.appendChild(fragment);
     // Drop cached rows that no longer exist (history cleared/trimmed).
-    if (rowCache.size > entries.length * 2 + 32) {
-      const live = new Set((data.history || []).map((entry) => entry.id));
+    if (rowCache.size > all.length * 2 + 32) {
+      const live = new Set(all.map((entry) => entry.id));
       for (const id of [...rowCache.keys()]) if (!live.has(id)) rowCache.delete(id);
     }
   }
@@ -163,6 +177,7 @@
     if (message.theme) P.setTheme(message.theme);
     if (message.data) {
       data = message.data;
+      requestMissingFavicons();
       render();
     }
   });
@@ -172,6 +187,7 @@
       const boot = await bridge.getBootstrap();
       P.setTheme(boot.theme);
       data = boot.data || data;
+      requestMissingFavicons();
       render();
     } catch {
       render();

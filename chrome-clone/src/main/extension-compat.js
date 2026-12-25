@@ -218,19 +218,18 @@ const SHIM_FILES = {
       else if (typeof infoObj.delayInMinutes === 'number') delayMs = Math.max(0, infoObj.delayInMinutes) * 60000;
       const period = typeof infoObj.periodInMinutes === 'number' && infoObj.periodInMinutes > 0 ? infoObj.periodInMinutes : undefined;
       const alarm = { name, scheduledTime: Date.now() + delayMs, periodInMinutes: period };
-      const fire = () => {
-        const current = alarms.get(name);
-        if (!current || current !== alarm) return;
-        try { onAlarm._emit({ name, scheduledTime: alarm.scheduledTime, periodInMinutes: alarm.periodInMinutes }); } catch {}
-        if (alarm.periodInMinutes) {
-          const next = { name, scheduledTime: Date.now() + alarm.periodInMinutes * 60000, periodInMinutes: alarm.periodInMinutes };
+      const fire = (current) => {
+        if (alarms.get(name) !== current) return;
+        try { onAlarm._emit({ name, scheduledTime: current.scheduledTime, periodInMinutes: current.periodInMinutes }); } catch {}
+        if (current.periodInMinutes) {
+          const next = { name, scheduledTime: Date.now() + current.periodInMinutes * 60000, periodInMinutes: current.periodInMinutes };
           alarms.set(name, next);
-          next._timer = setTimeout(fire, alarm.periodInMinutes * 60000);
+          next._timer = setTimeout(() => fire(next), current.periodInMinutes * 60000);
         } else {
           alarms.delete(name);
         }
       };
-      alarm._timer = setTimeout(fire, delayMs);
+      alarm._timer = setTimeout(() => fire(alarm), delayMs);
       alarms.set(name, alarm);
     };
     const publicAlarm = (alarm) => ({ name: alarm.name, scheduledTime: alarm.scheduledTime, periodInMinutes: alarm.periodInMinutes });

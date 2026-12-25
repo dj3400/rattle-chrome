@@ -333,6 +333,99 @@ test('extension worker bridge: storage.session is isolated per extension', async
   assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), { n: 2 });
   await bridge.handleSessionStorage('ext-a', 'storage.session.clear', []);
   assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
+  await bridge.handleSessionStorage('ext-a', 'storage.session.set', [{ token: 'again' }]);
+  bridge.clearRuntimeState('ext-a');
+  assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
+});
+
+test('extension worker bridge: rejects Object.prototype method names', async () => {
+  const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
+  const responses = [];
+  const state = {
+    runtimeId: 'ext-a',
+    worker: { send: (_channel, payload) => responses.push(payload) },
+    ipcListeners: [],
+  };
+  const bridge = new ExtensionWorkerBridge({ handlers: { ping: () => 'pong' } });
+  await bridge.handleRequest(state, { id: 1, method: 'ping', args: [] });
+  assert.equal(responses[0].result, 'pong');
+  await bridge.handleRequest(state, { id: 2, method: 'toString', args: [] });
+  assert.match(responses[1].error, /Unsupported extension API method/);
+  await bridge.handleRequest(state, { id: 3, method: 'constructor', args: [] });
+  assert.match(responses[2].error, /Unsupported extension API method/);
+});
+
+test('dnr: runtime rule fingerprint hashes rule contents, not just lengths', () => {
+  const { runtimeRulesFingerprint } = require('../src/main/dnr-engine');
+  const make = (urlFilter, requestDomains) => [{
+    id: 1,
+    priority: 1,
+    action: { type: 'block' },
+    condition: { urlFilter, requestDomains, resourceTypes: ['script'] },
+  }];
+  const baseline = runtimeRulesFingerprint('dynamic', make('||ads1.example^', ['site.example']));
+  assert.notEqual(
+    runtimeRulesFingerprint('dynamic', make('||ads2.example^', ['site.example'])),
+    baseline,
+    'same-length urlFilter content change must invalidate the snapshot',
+  );
+  assert.notEqual(
+    runtimeRulesFingerprint('dynamic', make('||ads1.example^', ['sitz.example'])),
+    baseline,
+    'same-length domain content change must invalidate the snapshot',
+  );
+  assert.notEqual(runtimeRulesFingerprint('session', make('||ads1.example^', ['site.example'])), baseline);
+  assert.equal(runtimeRulesFingerprint('dynamic', make('||ads1.example^', ['site.example'])), baseline);
+});
+
+test('extension compat: periodic alarms fire repeatedly', async () => {
+  const vm = require('node:vm');
+  const { SHIM_FILES } = require('../src/main/extension-compat');
+  const event = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; } });
+  const context = {
+    chrome: {
+      runtime: {
+        id: 'testext',
+        onMessage: event(),
+        onConnect: event(),
+        onInstalled: event(),
+        onStartup: event(),
+        getManifest() { return { manifest_version: 3 }; },
+        getURL(value) { return `chrome-extension://testext/${value}`; },
+        sendMessage() { return Promise.resolve(); },
+      },
+      storage: { local: { get() {}, set() {} }, session: { get() {}, set() {} } },
+      tabs: {}, windows: {}, downloads: {}, action: {},
+      i18n: { getMessage() { return ''; } },
+    },
+    console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, URL, URLSearchParams, TextEncoder, TextDecoder,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(SHIM_FILES['rattle-sw-shim.js'], context, { filename: 'rattle-sw-shim.js' });
+  let hits = 0;
+  context.chrome.alarms.onAlarm.addListener((alarm) => {
+    hits += 1;
+    if (hits >= 3) context.chrome.alarms.clear(alarm.name);
+  });
+  context.chrome.alarms.create('periodic-test', { delayInMinutes: 0.0001, periodInMinutes: 0.0001 });
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  context.chrome.alarms.clear('periodic-test');
+  assert.ok(hits >= 2, `expected the periodic alarm to fire at least twice, got ${hits}`);
+});
+
+test('store: favicon updates no longer invalidate bookmark collections', () => {
+  const { store, dir } = makeStore();
+  try {
+    const beforeCollections = store.collectionsVersion;
+    assert.equal(store.setFavicon('example.com', 'data:image/png;base64,iVBORw0KGgo='), true);
+    assert.equal(store.faviconsVersion, 1);
+    assert.equal(store.collectionsVersion, beforeCollections);
+    assert.equal(store.setFavicon('example.com', 'data:image/png;base64,iVBORw0KGgo='), false);
+    assert.equal(store.faviconsVersion, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('store: downloads track progress, clear keeps active items', () => {

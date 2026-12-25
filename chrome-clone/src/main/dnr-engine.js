@@ -84,22 +84,21 @@ function pageUrlFor(runtimeId, relPath) {
 function runtimeRulesFingerprint(kind, rules) {
   if (!Array.isArray(rules)) return '';
   let hash = 2166136261;
-  hash = Math.imul(hash ^ rules.length, 16777619) >>> 0;
+  const feed = (text) => {
+    for (let i = 0; i < text.length; i += 1) {
+      hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
+    }
+  };
+  feed(kind);
+  feed(`:${rules.length}:`);
+  // Hash the actual rule contents (filters, domains, headers, redirect targets),
+  // not only field lengths, so an edited rule with the same shape always
+  // invalidates the compiled snapshot.
   for (let i = 0; i < rules.length; i += 1) {
     const rule = rules[i];
-    if (!rule || typeof rule !== 'object') continue;
-    const condition = rule.condition || {};
-    let mix = (Number(rule.id) || 0) + (Number(rule.priority) || 0) * 7919;
-    const actionType = (rule.action && rule.action.type) || '';
-    mix += actionType.length * 131;
-    if (typeof condition.urlFilter === 'string') mix += condition.urlFilter.length * 31;
-    if (typeof condition.regexFilter === 'string') mix += condition.regexFilter.length * 17;
-    if (Array.isArray(condition.requestDomains)) mix += condition.requestDomains.length * 7;
-    if (Array.isArray(condition.initiatorDomains)) mix += condition.initiatorDomains.length * 13;
-    if (Array.isArray(condition.resourceTypes)) mix += condition.resourceTypes.length * 3;
-    if (Array.isArray(condition.excludedRequestDomains)) mix += condition.excludedRequestDomains.length * 5;
-    if (Array.isArray(condition.excludedInitiatorDomains)) mix += condition.excludedInitiatorDomains.length * 11;
-    hash = Math.imul(hash ^ mix, 16777619) >>> 0;
+    if (!rule || typeof rule !== 'object') { feed('null;'); continue; }
+    try { feed(JSON.stringify(rule)); } catch { feed(`${rule.id || ''};`); }
+    feed(';');
   }
   return `${kind}:${rules.length}:${hash}`;
 }
@@ -1300,4 +1299,4 @@ class DnrEngine {
   }
 }
 
-module.exports = { DnrEngine, manifestHasDnr, findExtensionPage };
+module.exports = { DnrEngine, manifestHasDnr, findExtensionPage, runtimeRulesFingerprint };

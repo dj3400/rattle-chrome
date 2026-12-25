@@ -15,6 +15,7 @@
   const tabstrip = $('tabstrip');
   const newTabBtn = $('newTabBtn');
   const tabSearchBtn = $('tabSearchBtn');
+  const tabSearchUse = tabSearchBtn.querySelector('use');
   const restorePrompt = $('restorePrompt');
   const restoreTabsBtn = $('restoreTabsBtn');
   const restorePromptClose = $('restorePromptClose');
@@ -105,6 +106,16 @@
   let accountSignature = null;
   let extensionActionsSignature = null;
   let mediaBubbleSignature = null;
+  let mediaBubbleWidth = 0;
+  let snapshotTopValue = null;
+  let dropdownSignature = null;
+  let remoteSuggestTimer = null;
+  let menuSignature = null;
+  let extensionsMenuSignature = null;
+  let downloadsBubbleSignature = null;
+  let tabSearchListSignature = null;
+  let translateResetSignature = null;
+  let translateTabId = null;
   let bookmarksSignature = null;
   let bookmarkBarCacheRef = null;
   let bookmarkBarCacheVersion = -1;
@@ -290,6 +301,10 @@
   }
 
   function resetTranslateForTab(tab) {
+    if (translateBusy && tab && translateTabId === tab.id) return;
+    const signature = `${tab ? tab.id : ''}|${tab && tab.translatedLang ? tab.translatedLang : ''}`;
+    if (signature === translateResetSignature) return;
+    translateResetSignature = signature;
     const translated = tab && tab.translatedLang;
     translateGo.hidden = Boolean(translated);
     translateRestore.hidden = !translated;
@@ -310,6 +325,8 @@
     closePopups('translate');
     closeDropdown();
     translateOpen = true;
+    translateTabId = activeTab() ? activeTab().id : null;
+    translateResetSignature = null;
     updateSnapshotPosition();
     resetTranslateForTab(activeTab());
     translateBubble.hidden = false;
@@ -318,6 +335,8 @@
   function updateSnapshotPosition() {
     if (!pageSnapshot) return;
     const top = state && state.bookmarksBar ? 120 : 86;
+    if (snapshotTopValue === top) return;
+    snapshotTopValue = top;
     pageSnapshot.style.top = `${top}px`;
     if (permissionPrompt) permissionPrompt.style.top = `${top + 8}px`;
     if (dangerPrompt) dangerPrompt.style.top = `${top + 8}px`;
@@ -457,8 +476,7 @@
     document.documentElement.dataset.theme = state.theme;
     document.body.classList.toggle('incognito', Boolean(state.incognito));
 
-    const stripUse = tabSearchBtn.querySelector('use');
-    if (stripUse) stripUse.setAttribute('href', state.incognito ? '#i-incognito' : '#i-chevron-down');
+    if (tabSearchUse) tabSearchUse.setAttribute('href', state.incognito ? '#i-incognito' : '#i-chevron-down');
     tabSearchBtn.title = state.incognito ? 'Incognito' : 'Tab search';
 
     renderTabs();
@@ -780,7 +798,6 @@
       tabLayoutKey = layoutKey;
       updateTabWidths();
     }
-    if (translateOpen) resetTranslateForTab(activeTab());
   }
 
   function clearDropIndicators() {
@@ -985,8 +1002,9 @@
   }
 
   function renderDropdown() {
-    omniboxDropdown.textContent = '';
     if (!dropdownOpen || suggestionItems.length === 0) {
+      omniboxDropdown.textContent = '';
+      dropdownSignature = null;
       omniboxDropdown.hidden = true;
       omniboxInput.setAttribute('aria-expanded', 'false');
       return;
@@ -995,6 +1013,10 @@
     omniboxDropdown.classList.toggle('stale', suggestionsStale);
     omniboxInput.setAttribute('aria-expanded', 'true');
     if (!suggestionsStale) omniboxInput.setAttribute('aria-activedescendant', `omni-row-${selectedSuggestion}`);
+    const signature = `${suggestionsStale ? 1 : 0}|${selectedSuggestion}|${suggestionItems.map((item) => `${item.type}~${item.primary}~${item.secondary || ''}~${item.value || item.url || ''}`).join('|')}`;
+    if (signature === dropdownSignature) return;
+    dropdownSignature = signature;
+    omniboxDropdown.textContent = '';
 
     suggestionItems.forEach((item, index) => {
       const row = el('button', 'omni-row');
@@ -1045,7 +1067,9 @@
   }
 
   function closeDropdown() {
+    if (remoteSuggestTimer) { clearTimeout(remoteSuggestTimer); remoteSuggestTimer = null; }
     dropdownOpen = false;
+    dropdownSignature = null;
     suggestionItems = [];
     selectedSuggestion = 0;
     suggestionsStale = false;
@@ -1073,30 +1097,38 @@
     dropdownOpen = suggestionItems.length > 0;
     renderDropdown();
     // Fetch Google's live suggestions after the local rows are already on
-    // screen; when they arrive, merge them without resetting the user's
+    // screen; debounce so fast typing issues one request instead of one per
+    // keystroke. When they arrive, merge them without resetting the user's
     // current arrow-key selection.
+    if (remoteSuggestTimer) { clearTimeout(remoteSuggestTimer); remoteSuggestTimer = null; }
     if (typeof api.remoteSuggest === 'function' && (result.searches || []).length > 0) {
-      api.remoteSuggest(text).then((remote) => {
+      remoteSuggestTimer = setTimeout(() => {
+        remoteSuggestTimer = null;
         if (seq !== suggestionSeq || !omniboxFocused) return;
         if (omniboxInput.value.trim() !== text.trim()) return;
-        const extra = Array.isArray(remote) ? remote : [];
-        if (!extra.length) return;
-        const merged = {
-          history: result.history || [],
-          bookmarks: result.bookmarks || [],
-          searches: [...(result.searches || []), ...extra],
-        };
-        suggestionItems = buildSuggestionItems(merged, text);
-        if (selectedSuggestion >= suggestionItems.length) selectedSuggestion = 0;
-        dropdownOpen = suggestionItems.length > 0;
-        renderDropdown();
-      }).catch(() => {});
+        api.remoteSuggest(text).then((remote) => {
+          if (seq !== suggestionSeq || !omniboxFocused) return;
+          if (omniboxInput.value.trim() !== text.trim()) return;
+          const extra = Array.isArray(remote) ? remote : [];
+          if (!extra.length) return;
+          const merged = {
+            history: result.history || [],
+            bookmarks: result.bookmarks || [],
+            searches: [...(result.searches || []), ...extra],
+          };
+          suggestionItems = buildSuggestionItems(merged, text);
+          if (selectedSuggestion >= suggestionItems.length) selectedSuggestion = 0;
+          dropdownOpen = suggestionItems.length > 0;
+          renderDropdown();
+        }).catch(() => {});
+      }, 110);
     }
   }
 
   function scheduleSuggestions(text) {
     const trimmed = text.trim();
     if (suggestionTimer) clearTimeout(suggestionTimer);
+    if (remoteSuggestTimer) { clearTimeout(remoteSuggestTimer); remoteSuggestTimer = null; }
     // Keep the dropdown/overlay open while typing. Hiding and reopening it on
     // every keystroke re-attached the native tab view and re-captured a page
     // screenshot each character, which made omnibox typing visibly stutter.
@@ -1324,6 +1356,7 @@
     if (!mediaOpen || !state) {
       mediaBubble.hidden = true;
       mediaBubbleSignature = null;
+      mediaBubbleWidth = 0;
       return;
     }
     const tabs = (state.tabs || []).filter((tab) => tab && tab.isAudible);
@@ -1331,17 +1364,19 @@
       mediaOpen = false;
       mediaBubble.hidden = true;
       mediaBubbleSignature = null;
+      mediaBubbleWidth = 0;
       return;
     }
+    const tabsSignature = tabs.map((tab) => `${tab.id}~${tab.title || ''}~${tab.favicon || ''}~${tab.muted ? 1 : 0}~${tab.isInternal ? tab.actualUrl || '' : ''}`).join('|');
+    mediaBubble.hidden = false;
+    if (tabsSignature === mediaBubbleSignature && mediaBubbleWidth === window.innerWidth) return;
     let right = 8;
     try {
       const rect = mediaBtn.getBoundingClientRect();
       right = Math.max(8, Math.round(window.innerWidth - rect.right));
     } catch { /* ignore */ }
-    const signature = `${right}:${window.innerWidth}:${tabs.map((tab) => `${tab.id}~${tab.title || ''}~${tab.favicon || ''}~${tab.muted ? 1 : 0}~${tab.isInternal ? tab.actualUrl || '' : ''}`).join('|')}`;
-    mediaBubble.hidden = false;
-    if (signature === mediaBubbleSignature) return;
-    mediaBubbleSignature = signature;
+    mediaBubbleSignature = tabsSignature;
+    mediaBubbleWidth = window.innerWidth;
     mediaBubble.textContent = '';
     mediaBubble.style.right = `${right}px`;
     const head = el('div', 'media-head');
@@ -1573,7 +1608,7 @@
     // filtering/sorting the whole bookmark list on every tab/title/loading
     // state update (profiles can hold thousands of bookmarks).
     let barBookmarks;
-    if (bookmarkBarCacheRef === state.bookmarks && bookmarkBarCacheVersion === state.collectionsVersion) {
+    if (bookmarkBarCacheVersion === state.collectionsVersion && bookmarkBarCacheList) {
       barBookmarks = bookmarkBarCacheList;
     } else {
       const folderOf = (item) => String(item.folder || 'Bookmarks bar').replace(/\\/g, '/').trim() || 'Bookmarks bar';
@@ -1592,8 +1627,8 @@
       bookmarkBarCacheList = barBookmarks;
       bookmarkBarSigBase = barBookmarks.map((item) => `${item.id}~${item.title}~${item.url}~${item.folder}`).join('|');
     }
-    const faviconSig = Number.isFinite(state.collectionsVersion)
-      ? `v${state.collectionsVersion}`
+    const faviconSig = Number.isFinite(state.collectionsVersion) && Number.isFinite(state.faviconsVersion)
+      ? `c${state.collectionsVersion}f${state.faviconsVersion}`
       : Object.keys(state.favicons || {})
         .sort()
         .map((key) => `${key}:${String(state.favicons[key] || '').length}`)
@@ -1812,16 +1847,20 @@
   function renderExtensionsMenu() {
     if (!extensionsMenuOpen) {
       extensionsMenu.hidden = true;
+      extensionsMenuSignature = null;
       return;
     }
+    const exts = (state && Array.isArray(state.extensions) ? state.extensions : []).filter(Boolean);
+    const signature = `${window.innerWidth}|${exts.map((ext) => `${ext.id}~${ext.enabled ? 1 : 0}~${ext.name || ''}~${ext.actionTitle || ''}~${ext.optionsPage || ''}~${ext.hasAction ? 1 : 0}~${ext.actionIcon || ''}`).join('|')}`;
     extensionsMenu.hidden = false;
+    if (signature === extensionsMenuSignature) return;
+    extensionsMenuSignature = signature;
     extensionsMenu.textContent = '';
     // Anchor the bubble under the puzzle button, like Chrome's extensions menu.
     try {
       const rect = extensionsBtn.getBoundingClientRect();
       extensionsMenu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
     } catch { /* ignore */ }
-    const exts = (state && Array.isArray(state.extensions) ? state.extensions : []).filter(Boolean);
     if (exts.length === 0) {
       const empty = el('div', 'extensions-menu-empty');
       empty.appendChild(svgIcon('i-puzzle', 'icon icon-18'));
@@ -1897,9 +1936,14 @@
   function renderMenu() {
     if (!menuOpen) {
       menu.hidden = true;
+      menuSignature = null;
       return;
     }
+    const menuAccount = state.incognito ? null : state.account;
+    const signature = `${menuStack.map((entry) => entry.key).join('/')}|${state.incognito ? 1 : 0}|${menuAccount ? `${menuAccount.name || ''}~${menuAccount.email || ''}` : ''}|${state.activeZoom || 1}|${state.window && state.window.fullScreen ? 1 : 0}`;
     menu.hidden = false;
+    if (signature === menuSignature) return;
+    menuSignature = signature;
     menu.textContent = '';
 
     if (menuStack.length > 0) {
@@ -2037,11 +2081,15 @@
   function renderDownloadsBubble() {
     if (!downloadsOpen) {
       downloadsBubble.hidden = true;
+      downloadsBubbleSignature = null;
       return;
     }
     downloadsBubble.hidden = false;
-    downloadsBubble.textContent = '';
     const downloads = state.downloads || [];
+    const signature = downloads.slice(0, 5).map((item) => `${item.id}~${item.filename || ''}~${item.url || ''}~${item.path || ''}~${item.state || ''}~${item.receivedBytes || 0}~${item.totalBytes || 0}~${item.paused ? 1 : 0}~${item.startTime || 0}~${item.endTime || 0}`).join('|');
+    if (signature === downloadsBubbleSignature) return;
+    downloadsBubbleSignature = signature;
+    downloadsBubble.textContent = '';
 
     const head = el('div', 'downloads-head');
     head.appendChild(el('span', '', 'Downloads'));
@@ -2130,6 +2178,7 @@
   function renderTabSearchList() {
     if (!tabSearchOpen || !state) {
       tabSearchPanel.hidden = true;
+      tabSearchListSignature = null;
       return;
     }
     tabSearchPanel.hidden = false;
@@ -2139,6 +2188,13 @@
       return `${tab.title} ${tab.url}`.toLowerCase().includes(query);
     });
     if (tabSearchSelected >= tabs.length) tabSearchSelected = Math.max(0, tabs.length - 1);
+    const tabsSignature = tabs.map((tab) => `${tab.id}~${tab.title || ''}~${tab.url || ''}~${tab.favicon || ''}~${tab.isInternal ? 1 : 0}~${tab.id === state.activeTabId ? 1 : 0}`).join('|');
+    const signature = `${query}|${tabsSignature}`;
+    if (signature === tabSearchListSignature) {
+      updateTabSearchSelection();
+      return;
+    }
+    tabSearchListSignature = signature;
 
     tabSearchList.textContent = '';
     if (tabs.length === 0) {
@@ -2584,7 +2640,9 @@
       showDangerPrompt(message.prompt || null);
     } else if (message.type === 'ui:translate-state') {
       const info = message.state || {};
+      translateResetSignature = null;
       if (info.status === 'working') {
+        translateTabId = activeTab() ? activeTab().id : translateTabId;
         translateGo.hidden = true;
         translateRestore.hidden = true;
         setTranslateStatus('Translating…', true);
@@ -2597,10 +2655,12 @@
         translateGo.hidden = false;
         translateRestore.hidden = true;
         setTranslateStatus(info.message || 'Translation failed.', false);
+        translateResetSignature = `${translateTabId || ''}|`;
       } else if (info.status === 'idle') {
         translateGo.hidden = false;
         translateRestore.hidden = true;
         setTranslateStatus('', false);
+        translateResetSignature = `${translateTabId || ''}|`;
       }
     }
   });

@@ -830,12 +830,18 @@ async function syncChromeProfile({
   const stateChanged = initial || stateSignature(loadedState && loadedState.bookmarks, loadedState && loadedState.extensions)
     !== stateSignature(nextBookmarksState, nextExtensionsState);
   if (stateChanged) {
-    state.version = STATE_VERSION;
-    state.updatedAt = now;
-    state.bookmarks = nextBookmarksState;
-    state.extensions = nextExtensionsState;
+    // Build a fresh state object instead of mutating the cached parse result;
+    // if the write fails the in-memory cache must still reflect the last
+    // state that was actually persisted.
+    const nextState = {
+      ...(loadedState || {}),
+      version: STATE_VERSION,
+      updatedAt: now,
+      bookmarks: nextBookmarksState,
+      extensions: nextExtensionsState,
+    };
     try {
-      writeJsonAtomic(stateFile, state);
+      writeJsonAtomic(stateFile, nextState);
     } catch (error) {
       warnings.push(`Could not save Chrome sync state: ${error.message}`);
     }

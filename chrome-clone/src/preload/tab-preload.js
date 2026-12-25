@@ -94,6 +94,16 @@ if (/^https?:$/.test(window.location.protocol)) {
                 // Engaged site opened in a background tab: remember the play
                 // request and resolve it when the tab becomes visible.
                 return new Promise((resolve, reject) => {
+                  // Bound the deferred queue so a hidden page cycling through
+                  // many detached media elements cannot retain them forever.
+                  if (!pendingPlays.has(this) && pendingPlays.size >= 32) {
+                    const oldest = pendingPlays.keys().next().value;
+                    const stale = pendingPlays.get(oldest) || [];
+                    pendingPlays.delete(oldest);
+                    for (const waiter of stale) {
+                      try { waiter.reject(new DOMException('The play request was superseded.', 'AbortError')); } catch { /* ignore */ }
+                    }
+                  }
                   const waiters = pendingPlays.get(this) || [];
                   waiters.push({ args, resolve, reject });
                   pendingPlays.set(this, waiters);
@@ -111,6 +121,9 @@ if (/^https?:$/.test(window.location.protocol)) {
               if (becameVisible) return;
               // Autoplay attribute/site script started while hidden: hold it
               // until the tab is activated instead of showing a paused state.
+              if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
+                pendingAuto.delete(pendingAuto.values().next().value);
+              }
               pendingAuto.add(media);
               try { media.pause(); } catch { /* ignore */ }
               return;
