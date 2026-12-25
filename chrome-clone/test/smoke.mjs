@@ -267,6 +267,20 @@ async function pressKey(cdp, key, code, modifiers = 0, vk = 0) {
   await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
 }
 
+// Real browser input via CDP has isTrusted=true, unlike page-dispatched
+// synthetic events, so it exercises the real autoplay unlock path.
+async function trustedClick(cdp, selector) {
+  const rect = await cdp.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+  })()`);
+  if (!rect) throw new Error('trustedClick: missing element ' + selector);
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', buttons: 1, clickCount: 1 });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', buttons: 0, clickCount: 1 });
+}
+
 const KEY = {
   f: ['f', 'KeyF', 70],
   h: ['h', 'KeyH', 72],
@@ -816,13 +830,7 @@ async function main() {
     const incognitoAutoplayTab = track(await connectTarget(incognitoAutoplayTarget, 'incognito autoplay'));
     await waitFor(async () => (await incognitoAutoplayTab.evaluate(`window.__autoplayState`)) === 'blocked:NotAllowedError', { label: 'incognito audible autoplay blocked', timeout: 10000 });
     assertEqual(await incognitoAutoplayTab.evaluate(`window.__tone.paused`), true, 'incognito media paused until click');
-    await incognitoAutoplayTab.evaluate(`(() => {
-      const button = document.querySelector('#playTone');
-      button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true }));
-      button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
-      button.click();
-      return true;
-    })()`);
+    await trustedClick(incognitoAutoplayTab, '#playTone');
     await waitFor(async () => (await incognitoAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'incognito gesture starts media', timeout: 10000 });
     ok('Unengaged incognito media waits for a user gesture');
     await incognitoShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`);
@@ -997,9 +1005,17 @@ async function main() {
     assertEqual(activatedDeferredState.state, 'pending', 'new-tab play request is not started by tab activation alone');
     assertEqual(activatedDeferredState.paused, true, 'new-tab media stays paused after switching to it until user interaction');
     ok('Activating a link-opened new tab does not autoplay media');
+    // Untrusted synthetic events (as dispatched by page scripts or extension
+    // executeJavaScript) must not unlock autoplay; only real browser input does.
     await newAutoplayTab.evaluate(`(() => { window.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); const button = document.querySelector('#playTone'); if (button) button.click(); return true; })()`);
-    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'new-tab media plays after user gesture', timeout: 10000 });
-    ok('First user gesture in an activated new tab starts queued playback');
+    await delay(400);
+    const syntheticState = await newAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
+    assertEqual(syntheticState.state, 'pending', 'synthetic events do not settle the queued play request');
+    assertEqual(syntheticState.paused, true, 'synthetic events do not start playback');
+    ok('Synthetic page events do not unlock queued playback');
+    await trustedClick(newAutoplayTab, '#playTone');
+    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'new-tab media plays after trusted user gesture', timeout: 10000 });
+    ok('Trusted user gesture in an activated new tab starts queued playback');
 
     // A link opened in a foreground new tab must not start audible playback on
     // its own; the first user gesture releases the queued play request.
@@ -1013,8 +1029,8 @@ async function main() {
     assertEqual(fgDeferredState.state, 'pending', 'foreground new-tab play request is deferred, not started');
     assertEqual(fgDeferredState.paused, true, 'foreground new-tab media stays paused until user interaction');
     ok('Opening a video link in a foreground new tab does not autoplay');
-    await fgAutoplayTab.evaluate(`(() => { window.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); const button = document.querySelector('#playTone'); if (button) button.click(); return true; })()`);
-    await waitFor(async () => (await fgAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'foreground new-tab media plays after user gesture', timeout: 10000 });
+    await trustedClick(fgAutoplayTab, '#playTone');
+    await waitFor(async () => (await fgAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'foreground new-tab media plays after trusted user gesture', timeout: 10000 });
     ok('First user gesture in a foreground new tab starts queued playback');
     const fgTabId = await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').includes('newtabfg=1')); return tab ? tab.dataset.id : null; })()`);
     if (fgTabId) await shell.evaluate(`window.browserAPI.command({ type: 'tab:close', id: ${JSON.stringify(fgTabId)} }); true`);

@@ -781,7 +781,9 @@ async function injectRegisteredContentScripts(controller, tab, url, trigger = 'i
           if (code) {
             const frames = framesForExtensionInjection(wc, target);
             for (const frame of frames) {
-              try { await promiseWithTimeout(frame.executeJavaScript(code, true), 2500, undefined); } catch { /* frame gone */ }
+              // Content-script injection is not a page user gesture: never pass
+              // userGesture=true here, or pages get a false userActivation flag.
+              try { await promiseWithTimeout(frame.executeJavaScript(code), 2500, undefined); } catch { /* frame gone */ }
             }
           }
         }
@@ -1039,7 +1041,7 @@ function buildExtensionWorkerHandlers() {
       for (const frame of frames) {
         const frameId = frame === main ? 0 : (Number(frame.frameTreeNodeId) || 0);
         try {
-          const result = await promiseWithTimeout(frame.executeJavaScript(code, true), 3000, undefined);
+          const result = await promiseWithTimeout(frame.executeJavaScript(code), 3000, undefined);
           results.push({ frameId, result: result === undefined ? null : result });
         } catch {
           results.push({ frameId, result: null });
@@ -1069,7 +1071,7 @@ function buildExtensionWorkerHandlers() {
             if (key) entries.push({ frameId, css, key });
           } else {
             const styleCode = '(function(){var s=document.createElement("style");s.setAttribute("data-rattle-ext-css","1");s.textContent=' + JSON.stringify(css) + ';(document.documentElement||document).appendChild(s);return "<style>";})()';
-            const key = await promiseWithTimeout(frame.executeJavaScript(styleCode, true), 1500, null);
+            const key = await promiseWithTimeout(frame.executeJavaScript(styleCode), 1500, null);
             if (key) entries.push({ frameId, css, key: null });
           }
         } catch { /* frame gone */ }
@@ -1104,7 +1106,7 @@ function buildExtensionWorkerHandlers() {
           if (entry.key) await promiseWithTimeout(wc.removeInsertedCSS(entry.key), 1500, undefined);
           else if (wc.mainFrame) {
             const code = '(function(){for(const s of document.querySelectorAll("style[data-rattle-ext-css]")){if(s.textContent===' + JSON.stringify(entry.css) + ')s.remove();}return true;})()';
-            await promiseWithTimeout(wc.mainFrame.executeJavaScript(code, true), 1200, undefined);
+            await promiseWithTimeout(wc.mainFrame.executeJavaScript(code), 1200, undefined);
           }
         } catch { /* ignore */ }
       }
@@ -1601,7 +1603,7 @@ function injectChromeCompatIdentity(wc, options = {}) {
   if (!/^https?:/i.test(current)) return;
   if (!options.skipMainFrame) {
     try {
-      wc.executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT, true).catch(() => {});
+      wc.executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT).catch(() => {});
     } catch { /* ignore */ }
   }
   try {
@@ -3724,7 +3726,7 @@ class BrowserWindowController {
         // attempt skips this check so focus is restored with minimal delay.
         let activeTag = 'BODY';
         try {
-          activeTag = await tab.wc.executeJavaScript('document.activeElement ? document.activeElement.tagName : "BODY"', true);
+          activeTag = await tab.wc.executeJavaScript('document.activeElement ? document.activeElement.tagName : "BODY"');
         } catch { /* page still loading: no user interaction yet */ }
         // The tab may have navigated (or the user may have submitted the
         // omnibox) while executeJavaScript() was pending. Never reclaim focus
@@ -4674,7 +4676,7 @@ class BrowserWindowController {
         window.__rattleTranslation = { nodes, originals, translated: false };
         return originals;
       })()`;
-      const originals = await tab.wc.executeJavaScript(extractScript, true);
+      const originals = await tab.wc.executeJavaScript(extractScript);
       if (!Array.isArray(originals) || originals.length === 0) {
         throw new Error('No translatable text was found on this page.');
       }
@@ -4698,7 +4700,7 @@ class BrowserWindowController {
         state.translated = count > 0;
         return count;
       })()`;
-      const changed = await tab.wc.executeJavaScript(applyScript, true);
+      const changed = await tab.wc.executeJavaScript(applyScript);
       if (!changed) throw new Error('The page text could not be replaced.');
       tab.translatedLang = lang;
       this.sendToShell({

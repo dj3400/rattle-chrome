@@ -72,9 +72,10 @@ Read this before anything else in this repository.
     When an engaged site is opened in a **new tab from a link, bookmark, middle-click or
     `window.open`** (foreground or background), audible media never starts automatically on
     arrival or merely because the tab is activated: the play request is held without a paused
-    play-button overlay and no audio plays in a background tab, then starts on the first user
-    gesture in the page. Unfamiliar origins and Incognito windows (no media engagement history)
-    stay on Chrome's NotAllowedError behavior until a real user gesture.
+    play-button overlay and no audio plays in a background tab, then starts on the first
+    **trusted** user gesture in the page (extension content-script injection and synthetic page
+    events never count as interaction). Unfamiliar origins and Incognito windows (no media
+    engagement history) stay on Chrome's NotAllowedError behavior until a real user gesture.
   - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
     Bookmarks and New Tab shortcuts; restored session tabs reuse cached icons immediately and
     missing/dead-site icons fall back to a crisp deterministic coloured initial tile (never the
@@ -663,7 +664,23 @@ relay overhead.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
 
+### Autoplay fix pass 17 — trusted-input-only gate (extension injection false-activation fix)
+
+| Issue / hotspot | Evidence | Fix in pass 17 |
+|---|---|---|
+| YouTube still autoplayed with the real profile even after pass 16 | Reproduced only with the real profile + extensions: `navigator.userActivation.isActive`/`hasBeenActive` were already `true` on the new hidden YouTube page (minimal no-extension probes had `false`). Extension content-script/CSS injection and helper scripts were injected with `executeJavaScript(code, true)` (`userGesture=true`), which grants page user activation; the autoplay gate treated `navigator.userActivation` as a real user gesture and let audible playback start while the tab was still hidden. | `tab-preload.js` no longer reads `navigator.userActivation`; unlock is driven only by trusted DOM input (`event.isTrusted` pointerdown/mousedown/touchstart/keydown). `reportUserInput` also ignores synthetic events. `main.js` no longer passes `userGesture=true` for programmatic work: registered content scripts, `scripting.executeScript`/`insertCSS`/`removeCSS`, Chrome-compat identity injection, focus-reclaim `activeElement` probe and Translate DOM read/write. Intentional user-action media menu/toolbar scripts keep their gesture flag. |
+
+### Autoplay fix pass 17 verification
+
+- **Real-profile probe with all 9 installed extensions (AdGuard, Ghost, Dark Mode, YTExplore, Claude, Teleparty, etc.)**: YouTube opened via background `tab:new` stayed hidden, `paused: true`, `currentTime: 0` for 10 s — including across YouTube's `themeRefresh=1` reload — then stayed `paused: true` at 0 for another 10 s after tab-strip activation (large play-button `0×0`), and played only after a **trusted CDP key event** (`paused: false`, 2.49 → 7.53 s).
+- Local `probe-bg-autoplay.mjs` with trusted CDP input: background link tab pending/paused while hidden and after activation → plays on trusted input; foreground link tab pending after 700 ms → plays on trusted input.
+- Real YouTube minimal-profile background probe: hidden/paused 10 s, paused after activation 10 s, plays after trusted input (`2.47 → 10.01 s`); foreground probe unchanged (paused 10 s, plays after trusted input).
+- Unit **122/122**; smoke **58/58** — smoke now uses real CDP mouse input for unlock and adds `Synthetic page events do not unlock queued playback`; extension registered-script injection and AdGuard broad probes still pass.
+- Packaged/signed build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, exe **239.47 MB**, VMP signature valid **1301 days**, app reopened (11 processes / ~544 MB private); packaged bridge probe passed; packaged `app.asar` verified to contain the trusted-input gate, with no `navigator.userActivation` in the preload and no `frame.executeJavaScript(code, true)` / compat `userGesture=true` injection left in `main.js`.
+
 ### Autoplay fix pass 16 — link-opened new tabs never auto-start on tab activation
+
+**Note:** Pass 16 fixed the background-link `defer` → `gesture` mode mapping, but was still bypassed when extensions were installed because the gate trusted the page's `navigator.userActivation` flag (see pass 17 above). Pass 17 is the complete fix.
 
 | Issue / hotspot | Evidence | Fix in pass 16 |
 |---|---|---|

@@ -939,3 +939,27 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - No main-process hot-path change in pass 16; pass 15 startup/payload probes remain applicable.
 - Remaining limits unchanged from pass 15 (save JSON stringify ~1 ms; frame-only response `modifyHeaders`; blocking autoplay IPC; full arrays per internal page version; no literal 10×/185×/8× claims).
 - Packaged build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, exe **239.47 MB**, production VMP signature valid (**1301 days**), app reopened (11 processes / **~558 MB private** / ~1210 MB working set shortly after launch); `probe-bridge-packaged.mjs` passed; packaged `app.asar` inspected to confirm `if (policy.blockUntilGesture) autoplayMode = 'gesture';` is present and the old `? 'gesture' : 'defer'` branch is gone.
+
+## Autoplay fix pass 17 — extension injection no longer bypasses the trusted-input gate
+
+**Scope:** user reported the YouTube link-in-new-tab autoplay bug was still present after pass 16. Minimal no-extension probes passed, so the real profile + installed extensions were reproduced.
+
+**Root cause:** with the real profile, the newly opened hidden YouTube page already had `navigator.userActivation.isActive === true` and `hasBeenActive === true` (minimal temp profile had both `false`). The extension bridge and helper injections called `executeJavaScript(code, true)` (`userGesture=true`) for registered content scripts, `scripting.executeScript`, `scripting.insertCSS`/`removeCSS`, `scripting` CSS style injection, Chrome-compat identity injection, the focus-reclaim activeElement read and Translate DOM reads/writes. That grants page user activation without any real user input. `tab-preload.js`'s `hasActivation()` trusted `navigator.userActivation.isActive`, so link-created tabs went straight to native `play()` and YouTube played while the tab was still hidden, before and after pass 16's mode-mapping fix.
+
+| Area | Finding | Fix |
+|---|---|---|
+| Preload autoplay gate | Trusted `navigator.userActivation.isActive` as a user gesture; extension/helper script injection sets it. | Removed `hasActivation()` / all `navigator.userActivation` reads. `unlocked` is set only by trusted DOM `pointerdown`/`mousedown`/`touchstart`/`keydown` (`event.isTrusted`); synthetic page events are ignored. `patchedPlay`, `stopMedia` and `DOMContentLoaded` use `unlocked`. |
+| Tab input reporting | `reportUserInput` sent `tab:user-input` on any `pointerdown`/`keydown`, including synthetic page events, clearing `blockAudibleAutoplay`. | Ignores events with `isTrusted === false`. |
+| Main-process script/CSS injection | `executeJavaScript(..., true)` used for programmatic injection at page load and helper DOM operations. | Removed `userGesture=true` for registered content scripts, `scripting.executeScript`/`insertCSS`/`removeCSS`, Chrome-compat identity, focus-reclaim activeElement probe, and Translate DOM reads/writes. Intentional user-action media menu/toolbar calls keep gesture=true. |
+
+### Verification (pass 17)
+
+- **Real-profile + all 9 installed extensions** (`probe-real-youtube.mjs`, temp copy of `%APPDATA%\Rattle Chrome\profile.json` + extensions, YouTube engagement present): background link-opened YouTube tab hidden `paused: true`, `currentTime: 0` at +2.5 s/+5 s; YouTube `themeRefresh=1` reload at +7.5 s still paused at 0 at +10 s; after tab-strip activation stayed `paused: true`, `currentTime: 0` for 10 s with large play-button `0×0`; after a trusted CDP key event `paused: false`, `currentTime` 2.49 → 7.53 s.
+- Local `probe-bg-autoplay.mjs` with trusted input: background link tab pending/paused while hidden and after activation → played after trusted key; foreground link tab pending after 700 ms → played after trusted key.
+- Real YouTube minimal-profile probes: background hidden/paused 10 s, paused after activation 10 s, played after trusted input (2.47 → 10.01 s); foreground unchanged (paused 10 s → played).
+- `npm.cmd test`: **122/122**.
+- Smoke: **58/58** — updated to send real CDP mouse clicks via `trustedClick()`; new check `Synthetic page events do not unlock queued playback`; foreground/background/new-window checks pass.
+- Extension injection still works: `probe-registered.mjs` (register/update/unregister + injection) passes; `probe-adguard-broad.mjs` passes (CSP `script-src-attr 'none'` crucerba.it, `script-src 'none'` deloplen.com).
+- No change to pass 15 hot-path metrics.
+- Remaining limits unchanged from pass 15 (save JSON stringify ~1 ms; frame-only response `modifyHeaders`; blocking autoplay IPC; full arrays per internal page version; no literal 10×/185×/8× claims). Intentional media context-menu/toolbar actions still pass `userGesture=true` to the page.
+- Packaged build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, exe **239.47 MB**, production VMP signature valid (**1301 days**), app reopened (11 processes / **~544 MB private** / ~1199 MB working set shortly after launch); `probe-bridge-packaged.mjs` passed; packaged `app.asar` inspected to confirm `event.isTrusted === false` gate is present, no `navigator.userActivation` in `tab-preload.js`, and no `frame.executeJavaScript(code, true)` / `executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT, true)` left in `main.js`.

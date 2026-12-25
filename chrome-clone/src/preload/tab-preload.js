@@ -36,11 +36,6 @@ if (/^https?:$/.test(window.location.protocol)) {
           const deferUntilVisible = mode === 'defer';
           const deferUntilGesture = mode === 'gesture';
           let unlocked = false;
-          const hasActivation = () => unlocked || Boolean(
-            typeof navigator !== 'undefined'
-            && navigator.userActivation
-            && navigator.userActivation.isActive
-          );
           const isMuted = (media) => {
             try { return Boolean(media.muted) || Number(media.volume) === 0; } catch { return false; }
           };
@@ -82,18 +77,24 @@ if (/^https?:$/.test(window.location.protocol)) {
           const unlock = () => {
             unlocked = true;
             for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
-              window.removeEventListener(type, unlock, true);
+              window.removeEventListener(type, onGesture, true);
             }
             flushDeferred(true);
           };
+          const onGesture = (event) => {
+            // Only trusted browser input counts. Extension content-script
+            // injection (executeJavaScript with userGesture) and synthetic
+            // page events must not unlock audible autoplay.
+            if (event && event.isTrusted === false) return;
+            unlock();
+          };
           for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
-            window.addEventListener(type, unlock, { capture: true, passive: true });
+            window.addEventListener(type, onGesture, { capture: true, passive: true });
           }
           try {
             nativePlay = HTMLMediaElement.prototype.play;
             HTMLMediaElement.prototype.play = function patchedPlay(...args) {
-              if (isMuted(this) || hasActivation()) {
-                if (!unlocked && hasActivation()) unlock();
+              if (isMuted(this) || unlocked) {
                 return nativePlay.apply(this, args);
               }
               if (deferUntilVisible || deferUntilGesture) {
@@ -124,7 +125,7 @@ if (/^https?:$/.test(window.location.protocol)) {
           } catch { /* prototype frozen */ }
           const stopMedia = (event) => {
             const media = event.target;
-            if (!media || typeof media.pause !== 'function' || isMuted(media) || hasActivation()) return;
+            if (!media || typeof media.pause !== 'function' || isMuted(media) || unlocked) return;
             if (deferUntilVisible || deferUntilGesture) {
               if (deferUntilVisible && !isHidden()) becameVisible = true;
               if (!deferPending()) return;
@@ -152,7 +153,7 @@ if (/^https?:$/.test(window.location.protocol)) {
             if (becameVisible) flushDeferred();
           }
           document.addEventListener('DOMContentLoaded', () => {
-            if (hasActivation()) return;
+            if (unlocked) return;
             if ((deferUntilVisible || deferUntilGesture) && !deferPending()) return;
             for (const media of document.querySelectorAll('video,audio')) {
               if (isMuted(media)) continue;
@@ -378,7 +379,10 @@ if (/^https?:$/.test(window.location.protocol)) {
 // tab opens. The message carries no data and is mapped to a controller via the
 // sender's webContents id in main.
 let userInputReported = false;
-const reportUserInput = () => {
+const reportUserInput = (event) => {
+  // Ignore synthetic pointer/key events dispatched by page scripts; only real
+  // browser input should clear the tab's autoplay block flag.
+  if (event && event.isTrusted === false) return;
   if (userInputReported) return;
   userInputReported = true;
   try { ipcRenderer.send('tab:user-input'); } catch { /* ignore */ }

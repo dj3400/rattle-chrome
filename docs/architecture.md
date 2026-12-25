@@ -1398,6 +1398,18 @@ The `blockAudibleAutoplay` flag is cleared once the user interacts (`tab:user-in
 the omnibox (`nav:go`/`nav:search`). `contextForRequest` in `DnrEngine` separately caches parsed
 request contexts (bounded 1024) across `onBeforeRequest` and header hooks.
 
+**Pass 17 trusted-input-only rule:** the preload gate never reads `navigator.userActivation`
+(which extension/helper `executeJavaScript(..., true)` injections set even though the user did
+not interact). `unlocked` is set only by trusted window `pointerdown`/`mousedown`/`touchstart`/
+`keydown` events (`event.isTrusted`), and `tab:user-input` ignores synthetic page events.
+`main.js` no longer passes `userGesture=true` when injecting registered content scripts,
+`scripting.executeScript`/`insertCSS`/`removeCSS`, the Chrome-compat identity shim, the
+focus-reclaim `activeElement` probe, or Translate DOM read/write; only intentional user-action
+media commands keep their gesture flag. Reproduced failure: with the real profile + extensions,
+YouTube's hidden new tab had `navigator.userActivation.isActive === true` and played while
+hidden; after pass 17 the same probe stayed paused while hidden and after activation until a
+trusted key event.
+
 ### Internal page data slices
 
 - `internalPageKind(host)` canonicalises `password-manager`/`passwords` and
@@ -1429,6 +1441,10 @@ request contexts (bounded 1024) across `onBeforeRequest` and header hooks.
   button 0×0). Real YouTube background probe in pass 16 stayed paused/hidden 10 s, stayed paused
   at 0 for another 10 s after tab activation (large play button 0×0), and played only after
   pointerdown (`currentTime` 2.48 → 10.01 s). Pass 15 had flushed on activation.
+- Pass 17 real-profile + 9-extension probe: hidden YouTube tab paused at 0 for 10 s including
+  `themeRefresh=1` reload, stayed paused 10 s after activation (large play button 0×0), played
+  after trusted key event (2.49 → 7.53 s); smoke 58/58 includes trusted-click and
+  synthetic-event-no-unlock checks; registered-script and broad AdGuard probes pass.
 - Remaining limits are listed in `README.md` (save JSON stringify ~1 ms/save on main thread,
   frame-only response `modifyHeaders`, blocking autoplay IPC, full arrays per internal page
   version change).
