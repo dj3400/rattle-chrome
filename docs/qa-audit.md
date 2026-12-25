@@ -484,6 +484,9 @@ while retaining the 2 saved session tabs for Restore.
   local probe: hidden tab timers dropped from ~120 ticks/s to ~1.5 ticks/s and rAF from ~600/s
   to 0, while the active tab stays unthrottled even when the window is covered
   (`CalculateNativeWinOcclusion` remains disabled so Discord/window shares do not go black).
+  **Superseded by pass 18:** the active tab is now throttled too and native occlusion is
+  enabled, so covered/minimized active pages stop rAF/GPU work; window shares retain the last
+  composited non-black frame instead of going black. See the pass 18 section at the end.
 - **Process-per-site:** `--process-per-site` reuses one renderer per site, including the
   `file://` browser shell. Local packaged probe medians (8 extensions, real-profile copy):
   startup shell target ~256 ms / shell ready ~295–361 ms; new-window shell target ~30 ms,
@@ -963,3 +966,26 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - No change to pass 15 hot-path metrics.
 - Remaining limits unchanged from pass 15 (save JSON stringify ~1 ms; frame-only response `modifyHeaders`; blocking autoplay IPC; full arrays per internal page version; no literal 10×/185×/8× claims). Intentional media context-menu/toolbar actions still pass `userGesture=true` to the page.
 - Packaged build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, exe **239.47 MB**, production VMP signature valid (**1301 days**), app reopened (11 processes / **~544 MB private** / ~1199 MB working set shortly after launch); `probe-bridge-packaged.mjs` passed; packaged `app.asar` inspected to confirm `event.isTrusted === false` gate is present, no `navigator.userActivation` in `tab-preload.js`, and no `frame.executeJavaScript(code, true)` / `executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT, true)` left in `main.js`.
+
+## GPU/occlusion fix pass 18 — heavy tabs stop burning GPU when covered; Discord window shares stay non-black
+
+**Scope:** the live Rattle Chrome session (10 heavy tabs) showed the GPU process out of control while the user was in Discord: GPU process PID 35592 used 69.4 CPU-seconds in 5 s (~1,390% CPU), 1.1 GB working set, and 93.3% GPU 3D-engine utilization; whole-system CPU was 57–66%. Clean-profile page timing parity with Chrome (probe-browser-compare) and the Ethernet stack were healthy, so the bottleneck was the browser's own background GPU work and Discord capture behavior.
+
+**Root cause:** the active tab was kept unthrottled (`setBackgroundThrottling(false)` in the old `applyActiveTabThrottling()`) and `CalculateNativeWinOcclusion` was disabled to keep shares painted. That combination let the covered active tab (the local WebGL game `127.0.0.1:5173`) keep running rAF at full speed behind Discord, saturating the GPU process.
+
+| Area | Finding | Fix |
+|---|---|---|
+| Feature flags | `CalculateNativeWinOcclusion` was in `disable-features`, preventing Chromium from recognizing that the window was covered/minimized. | Removed `CalculateNativeWinOcclusion` from the disable list; native Windows occlusion stays enabled and GPU hardware acceleration remains on (no `disable-gpu`). |
+| Tab throttling | Only background tabs were throttled; active tab was forced unthrottled even when occluded, and same-site shared renderers could keep running. | Replaced `applyActiveTabThrottling()` with `applyTabThrottling()`, which applies `setBackgroundThrottling(true)` to every tab including the active one on activation. `ensureTabView` already defaults to `backgroundThrottling: true`. |
+| Discord/OBS window share | Needed to confirm window capture doesn't black out when the page pauses under native occlusion. | `desktopCapturer`/`getDisplayMedia` window capture of an animated test page while covered: `visibilityState=hidden`, rAF counter frozen at 2962 over 10 one-second ticks, all 40 captured frames non-black (last frame retained); after restore `visibilityState=visible` and rAF resumed (2962 → 3361). |
+| Smoke harness | Native occlusion correctly hid a smoke window launched behind other desktop windows, causing a stale layout `innerHeight` check in the bookmarks-bar toggle test; closing a window could also race the CDP response. | Added `bringWindowToFront(pid)` at shell launch (and second window) using a best-effort PowerShell user32 helper, and `.catch(() => {})` around the expected window-close evaluate socket close. |
+
+### Verification (pass 18)
+
+- `npm.cmd test`: **122/122**.
+- `node test\smoke.mjs`: **58/58** checks pass (all previous autoplay, extension, DNR, UI and sync checks still pass).
+- Packaged window-capture probe (`probe-capture-share.mjs packaged`): 40/40 covered samples non-black, raf frozen while hidden, restored visible/raf 3361.
+- Packaged bridge probe (`probe-bridge-packaged.mjs`): tabs/windows/storage.session/scripting/events all pass.
+- Packaged build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days**), app reopened (11 processes / **~623 MB private** / **~1207 MB working set** shortly after launch).
+- Packaged `app.asar` check: `applyTabThrottling` present, old `applyActiveTabThrottling` absent, `CalculateNativeWinOcclusion` absent, Windows Graphics Capture comment present.
+- Honest behavior limit: when fully covered or minimized, hidden pages pause rAF/timers (external window capture sees the last composited frame, non-black, instead of a live feed); active/visible tabs render at full speed. No literal 10×/185×/8× claims.

@@ -305,12 +305,14 @@ the persistent browsing partition has storage and cookies flushed; `before-quit`
 default once and re-quits only after the flush settles (3 s timeout), so freshly rotated login
 cookies such as Netflix's are on disk before the process exits. The EVS sign/relaunch script
 also asks the app to close gracefully and waits for exit before falling back to a force-kill.
-Background tabs use normal Chromium throttling (`backgroundThrottling: true` by default) and
-only the active tab is switched off via `applyActiveTabThrottling()`; with
-`--process-per-site` tabs of the same site may share a renderer, so the active tab is always
-unthrottled last. Hidden tabs therefore stop rAF and timers run at ~1/s while the active tab
-(and window screen shares of it) stays painted; `CalculateNativeWinOcclusion` remains disabled
-so an occluded window still paints.
+Every tab uses normal Chromium throttling (`backgroundThrottling: true`), including the active
+tab, and `applyTabThrottling()` reasserts it on each tab switch. With `--process-per-site`
+same-site tabs may share a renderer; no WebContents is left unthrottled. Chromium's native
+Windows occlusion detection is enabled (`CalculateNativeWinOcclusion` is not disabled): when
+the window is covered or minimized the active page becomes hidden, rAF stops and timers run
+at ~1/s so heavy WebGL/video tabs cannot keep the GPU process saturated in the background.
+Windows Graphics Capture (Discord/OBS window shares) keeps the last composited frame rather
+than going black; rendering resumes immediately when the window is visible again.
 
 ## IPC channels
 

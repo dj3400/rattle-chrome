@@ -6,7 +6,7 @@
 //
 // Usage: npm run smoke
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -39,6 +39,16 @@ function assertEqual(actual, expected, message) {
   if (actual !== expected) {
     throw new Error(`Assertion failed: ${message} (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`);
   }
+}
+
+function bringWindowToFront(pid) {
+  // Rattle now uses Chromium's native occlusion detection, so a test window
+  // launched behind other desktop apps is legitimately throttled/hidden.
+  // Bring the app window to the foreground before driving UI geometry checks.
+  try {
+    const script = `Add-Type 'using System;using System.Runtime.InteropServices;public class SmokeWin{[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int n);[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool SetWindowPos(IntPtr h,IntPtr a,int x,int y,int cx,int cy,uint f);}'; $p=Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if($p -and $p.MainWindowHandle -ne [IntPtr]::Zero){$h=$p.MainWindowHandle;[SmokeWin]::ShowWindow($h,9)|Out-Null;[SmokeWin]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,3)|Out-Null;[SmokeWin]::SetWindowPos($h,[IntPtr](-2),0,0,0,0,3)|Out-Null;[SmokeWin]::SetForegroundWindow($h)|Out-Null}`;
+    execFileSync('powershell', ['-NoProfile', '-Command', script], { stdio: 'ignore', timeout: 4000 });
+  } catch { /* best effort */ }
 }
 
 async function freePort() {
@@ -400,6 +410,8 @@ async function main() {
     // ------------------------------------------------------------------
     console.log('1. Launch and initial New Tab');
     const shellTarget = await findTarget(cdpPort, isShell, { label: 'shell window', timeout: 20000 });
+    bringWindowToFront(child.pid);
+    await delay(300);
     shell = track(await connectTarget(shellTarget, 'shell'));
     await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'first tab created' });
     const newTabTarget = await tabTarget(cdpPort, (target) => target.url === 'rattle://newtab/', 'new tab target');
@@ -833,7 +845,7 @@ async function main() {
     await trustedClick(incognitoAutoplayTab, '#playTone');
     await waitFor(async () => (await incognitoAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'incognito gesture starts media', timeout: 10000 });
     ok('Unengaged incognito media waits for a user gesture');
-    await incognitoShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`);
+    await incognitoShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`).catch(() => {});
     await waitFor(async () => (await getTargets(cdpPort)).filter(isShell).length === 1, { label: 'incognito window closed', timeout: 8000 });
     ok('closing incognito window leaves the normal window open');
 
@@ -1046,7 +1058,7 @@ async function main() {
     ok('New window navigation keeps Chrome media-engagement autoplay (no forced play overlay)');
     const newWindowShellTarget = await findTarget(cdpPort, (item) => isShell(item) && !shellIdsBefore.has(item.id), { label: 'new window shell' });
     const newWindowShell = track(await connectTarget(newWindowShellTarget, 'shell new window'));
-    await newWindowShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`);
+    await newWindowShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`).catch(() => {});
     await waitFor(async () => !(await getTargets(cdpPort)).some((item) => item.id === newWindowShellTarget.id || item.id === newWindowTabTarget.id), { label: 'new window closed' });
 
     // ------------------------------------------------------------------
@@ -1122,6 +1134,8 @@ async function main() {
     child2.on('exit', () => { child2Exited = true; });
     try {
       const shellTarget2 = await findTarget(cdpPort2, isShell, { label: 'second shell window', timeout: 20000 });
+      bringWindowToFront(child2.pid);
+      await delay(300);
       const shell2 = track(await connectTarget(shellTarget2, 'shell restore'));
       await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'single startup tab' });
       await waitFor(async () => (await shell2.evaluate(`document.querySelector('#restorePrompt') && document.querySelector('#restorePrompt').hidden === false`)) === true, { label: 'restore prompt visible', timeout: 12000 });

@@ -3996,10 +3996,12 @@ class BrowserWindowController {
         // Chrome's audible-autoplay rules (muted autoplay, user gesture, and
         // media-engaged sites allowed) in page context.
         autoplayPolicy: 'no-user-gesture-required',
-        // Background tabs are throttled like Chrome. Only the active tab is
-        // kept unthrottled (applyActiveTabThrottling) so window screen shares
-        // stay painted when the user tabs out, without letting every hidden
-        // tab and extension run timers/animations at full speed.
+        // Every tab, including the active one, uses Chromium's normal
+        // background throttling. Native window occlusion detection marks the
+        // page hidden when the window is covered or minimized, so a heavy
+        // WebGL/video tab cannot keep the GPU process saturated while the user
+        // is in another app. Windows Graphics Capture (Discord/OBS window
+        // shares) holds the last composited frame instead of going black.
         backgroundThrottling: true,
       },
     });
@@ -4167,17 +4169,16 @@ class BrowserWindowController {
     if (discarded) this.notifyState();
   }
 
-  applyActiveTabThrottling() {
-    // With process-per-site, same-site tabs can share one renderer. Apply the
-    // background state first and the active state last so a shared renderer
-    // always ends up unthrottled when one of its tabs is active.
-    const active = this.tabs.get(this.activeTabId);
+  applyTabThrottling() {
+    // Keep Chromium's normal background throttling on every WebContents,
+    // including the active tab. With process-per-site same-site tabs share a
+    // renderer; leaving any WebContents unthrottled would let a shared renderer
+    // keep running rAF/timers at full speed while the window is covered or
+    // minimized. Native occlusion marks the page hidden and stops that work;
+    // the last composited frame remains available to window screen shares.
     for (const tab of this.tabs.values()) {
-      if (!tab || tab === active || !tab.wc || tab.wc.isDestroyed()) continue;
+      if (!tab || !tab.wc || tab.wc.isDestroyed()) continue;
       try { tab.wc.setBackgroundThrottling(true); } catch { /* ignore */ }
-    }
-    if (active && active.wc && !active.wc.isDestroyed()) {
-      try { active.wc.setBackgroundThrottling(false); } catch { /* ignore */ }
     }
   }
 
@@ -4210,7 +4211,7 @@ class BrowserWindowController {
     this.activeTabId = id;
     tab.lastActiveAt = Date.now();
     tab.discarded = false;
-    this.applyActiveTabThrottling();
+    this.applyTabThrottling();
 
     if (changed || !previous) {
       try {
@@ -7338,11 +7339,6 @@ app.commandLine.appendSwitch('disable-features', [
   // Keep Chromium's spare renderer enabled: disabling it saved ~60 MB idle
   // but made every new tab/new window wait for a cold renderer launch, which
   // made the app feel much slower. Speed wins over the idle-memory tradeoff.
-  // Keep the visible window painting when another app covers it so Discord/
-  // window screen shares do not go black when the user tabs out. Background
-  // tabs are still throttled per-WebContents and renderer priorities stay
-  // normal, so this no longer keeps every hidden tab running at full speed.
-  'CalculateNativeWinOcclusion',
 ].join(','));
 // Network and browsing-speed tuning: HTTP/3/QUIC, larger HTTP/media caches,
 // parallel downloads, and Zstandard content decoding where sites support it.

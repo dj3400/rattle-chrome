@@ -185,10 +185,14 @@ Read this before anything else in this repository.
     build) to 470 ms median (~1.29x faster); fresh-profile median is 419 ms. Numbers depend on
     machine, disk cache, network and extensions.
     A fourth speed pass (this build) targets runtime smoothness and new-window speed:
-    background tabs now use Chromium's normal background throttling (hidden tabs drop from
-    ~120 timer ticks/s to ~1.5 ticks/s and rAF stops, cutting CPU dramatically while sites,
-    streams and Discord tab shares stay alive); only the active tab is unthrottled and the
-    occluded-window feature is still disabled so window shares do not go black. `process-per-site`
+    every tab (including the active one) now uses Chromium's normal background throttling
+    (hidden tabs drop from ~120 timer ticks/s to ~1.5 ticks/s and rAF stops, cutting CPU
+    dramatically while streams stay alive). Native Windows occlusion detection stays enabled:
+    covering or minimizing the window marks the active page hidden and stops its rAF/timers
+    so a heavy WebGL/video tab cannot peg the GPU process while the user is in another app;
+    window screen shares (Windows Graphics Capture in Discord/OBS) keep the last composited
+    frame instead of turning black, and rendering resumes as soon as the window is visible
+    again. `process-per-site`
     shares one renderer per site (including the browser shell), so new windows reuse the warm
     shell renderer — new-window ready dropped from ~280–330 ms to ~170–185 ms and new-window URL
     pages from ~280–570 ms to ~40–50 ms in local probes — while keeping sites isolated and
@@ -663,6 +667,23 @@ relay overhead.
 - `probe-stuck2.mjs`: cancel/stop leave `loading:false` with 0 Google targets; new example.org tab loads `Example Domain`, `loading:false`.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
+
+### GPU/occlusion fix pass 18 — heavy tabs stop burning GPU when covered; Discord window shares stay non-black
+
+| Issue / hotspot | Evidence | Fix in pass 18 |
+|---|---|---|
+| GPU process pinned at ~14 cores / 93% GPU 3D engine while the user was in Discord with 10 heavy tabs open (active local WebGL game tab plus Netflix/YouTube/etc.) | Live session: GPU process PID 35592 consumed 69.4 CPU-seconds in 5 s (~1,390% CPU), 1.1 GB working set, 3D-engine utilization 93.3%, system CPU ~57–66%. The active tab was forced unthrottled by `applyActiveTabThrottling()` and `CalculateNativeWinOcclusion` was disabled, so the covered active WebGL page kept running rAF at full speed behind Discord. | Removed `CalculateNativeWinOcclusion` from `disable-features` and replaced `applyActiveTabThrottling()` with `applyTabThrottling()` which keeps `backgroundThrottling: true` on every tab (including the active tab and shared `process-per-site` renderers). Chromium native occlusion now marks a covered/minimized window hidden: rAF stops, timers drop to ~1/s, and the heavy page no longer drives the GPU process. The GPU remains hardware-accelerated (`disable-gpu` is not used). |
+| Discord/OBS window share turns black when the Rattle window is covered or the user tabs out | Window capture must keep presenting a non-black surface while the page is paused. | Verified with Electron/Chromium Windows window capture (`desktopCapturer` + `getDisplayMedia`) of an animated test page while a topmost window covers Rattle. Covered-phase probe: `visibilityState=hidden`, rAF counter stayed frozen at 2962 across 10 one-second ticks, and all **40 captured samples were non-black** (`nonBlack: 1`) holding the last composited frame; after uncovering, `visibilityState=visible` and rAF resumed (2962 → 3361). No black capture frames. |
+| Smoke test layout regression under native occlusion | UI smoke launched behind other desktop windows and was legitimately hidden; bookmark-bar relayout check saw a stale `innerHeight` until the window was foregrounded. | Smoke now brings its test window to the foreground (`bringWindowToFront`) before geometry checks, and ignores the expected CDP socket close when closing incognito/new windows. |
+
+### GPU/occlusion fix pass 18 verification
+
+- Unit: **122/122** pass.
+- Smoke: **58/58 checks pass** (window foregrounded for occlusion-aware layout checks; all autoplay, extension, DNR and UI checks still pass).
+- Packaged window-capture probe: covered phase `visibilityState=hidden`, rAF frozen, **40/40 non-black capture samples**; restored phase visible with rAF resumed at 3361; packaged bridge probe (`tabs`/`windows`/`storage.session`/`scripting`/events) passed.
+- Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.21 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days**), app reopened (11 processes / **~623 MB private** / **~1207 MB working set** shortly after launch).
+- Packaged `app.asar` inspected: `applyTabThrottling` present, old `applyActiveTabThrottling` absent, `CalculateNativeWinOcclusion` no longer in the disabled-features list, and the native-occlusion/WGC comment present.
+- Honest behavior limit: while the window is fully covered or minimized, hidden pages pause rendering (freezing the last painted frame in external window captures rather than going black); active/visible tabs and uncovered windows render at full speed. No literal 10×/185×/8× claims.
 
 ### Autoplay fix pass 17 — trusted-input-only gate (extension injection false-activation fix)
 
