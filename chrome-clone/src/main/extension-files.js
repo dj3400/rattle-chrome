@@ -23,10 +23,40 @@ function hasManifest(dir) {
   }
 }
 
+// Chrome packages extension files with a fixed 1980-01-01 mtime, so a version
+// update can change a file's content while keeping both its size and mtime
+// identical (for example loader files that only swap a hashed asset name).
+// Size+mtime alone therefore cannot prove two files are equal; verify bytes
+// in bounded chunks before treating an existing file as unchanged.
+function filesHaveSameContent(first, second) {
+  let fdA;
+  let fdB;
+  try {
+    fdA = fs.openSync(first, 'r');
+    fdB = fs.openSync(second, 'r');
+    const size = 256 * 1024;
+    const bufA = Buffer.allocUnsafe(size);
+    const bufB = Buffer.allocUnsafe(size);
+    for (;;) {
+      const readA = fs.readSync(fdA, bufA, 0, size, null);
+      const readB = fs.readSync(fdB, bufB, 0, size, null);
+      if (readA !== readB) return false;
+      if (readA === 0) return true;
+      if (!bufA.subarray(0, readA).equals(bufB.subarray(0, readB))) return false;
+    }
+  } catch {
+    return false;
+  } finally {
+    if (fdA !== undefined) { try { fs.closeSync(fdA); } catch { /* ignore */ } }
+    if (fdB !== undefined) { try { fs.closeSync(fdB); } catch { /* ignore */ } }
+  }
+}
+
 function copyDirSafe(src, dest, options = {}) {
   if (!hasManifest(src)) throw new Error('Extension directory has no manifest.json.');
   const previousDir = options && typeof options.previousDir === 'string' ? options.previousDir : '';
   const reusePrevious = Boolean(previousDir) && previousDir !== dest && fs.existsSync(previousDir);
+  const ignore = options && options.ignore instanceof Set ? options.ignore : null;
   let totalBytes = 0;
   let fileCount = 0;
   fs.mkdirSync(dest, { recursive: true });
@@ -46,6 +76,7 @@ function copyDirSafe(src, dest, options = {}) {
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const rel = relDir ? path.join(relDir, entry.name) : entry.name;
+      if (ignore && ignore.has(entry.name.replace(/\\/g, '/')) && !relDir) continue;
       const from = path.join(absDir, entry.name);
       const to = path.join(dest, rel);
       if (entry.isDirectory()) {
@@ -74,7 +105,8 @@ function copyDirSafe(src, dest, options = {}) {
         const oldFile = path.join(previousDir, rel);
         try {
           const oldStat = fs.statSync(oldFile);
-          if (oldStat.isFile() && oldStat.size === stat.size && oldStat.mtimeMs === stat.mtimeMs) {
+          if (oldStat.isFile() && oldStat.size === stat.size && oldStat.mtimeMs === stat.mtimeMs
+            && filesHaveSameContent(oldFile, from)) {
             try {
               fs.linkSync(oldFile, to);
               linked = true;
@@ -188,7 +220,8 @@ function syncDirectoryInPlace(src, dest) {
     if (existing) {
       try {
         const stat = fs.statSync(existing.abs);
-        if (stat.isFile() && stat.size === info.size && stat.mtimeMs === info.mtimeMs) continue;
+        if (stat.isFile() && stat.size === info.size && stat.mtimeMs === info.mtimeMs
+          && filesHaveSameContent(info.abs, existing.abs)) continue;
       } catch { /* rewrite */ }
     }
     const to = path.join(dest, rel);
@@ -209,6 +242,75 @@ function syncDirectoryInPlace(src, dest) {
     try { fs.rmSync(path.join(dest, rel), { recursive: true, force: true }); } catch { /* best effort */ }
   }
   return changed;
+}
+
+// Cheap change stamp for a Chrome extension version directory. Chrome writes
+// package files with a fixed 1980 mtime, but the version directory itself and
+// manifest.json receive the real unpack time, so a same-version re-extract is
+// still detected without hashing hundreds of files on every sync tick.
+function sourceDirStamp(dir) {
+  try {
+    const dirStat = fs.statSync(dir);
+    const manifestStat = fs.statSync(path.join(dir, 'manifest.json'));
+    return `${Math.trunc(dirStat.mtimeMs)}:${manifestStat.size}:${Math.trunc(manifestStat.mtimeMs)}`;
+  } catch {
+    return '';
+  }
+}
+
+// Verify that an installed extension's entry scripts and one level of static
+// relative imports actually exist on disk. Catches stale loader files left by
+// an interrupted/same-version Chrome extension update before Electron tries
+// (and fails) to register the service worker.
+function verifyExtensionFiles(dir) {
+  try {
+    if (!hasManifest(dir)) return false;
+    const base = path.resolve(dir);
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+    if (!manifest || !manifest.manifest_version) return false;
+    const bg = manifest.background && typeof manifest.background === 'object' ? manifest.background : null;
+    if (bg && typeof bg.service_worker === 'string') {
+      const sw = path.resolve(base, String(bg.service_worker).replace(/\\/g, '/'));
+      if (!sw.startsWith(base + path.sep) || !fs.existsSync(sw)) return false;
+      const queue = [sw];
+      const seen = new Set();
+      let checked = 0;
+      while (queue.length && checked < 10) {
+        const file = queue.shift();
+        if (seen.has(file)) continue;
+        seen.add(file);
+        let text = '';
+        try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
+        checked += 1;
+        // Big bundled workers are already verified by existence; avoid reading
+        /// parsing a multi-megabyte JS bundle as a loader.
+        if (text.length > 256 * 1024) continue;
+        const specs = [];
+        for (const match of text.matchAll(/(?:^|[\r\n;])\s*import\s+(?:[^'"\r\n]*?\s+from\s+)?['"]([^'"]+)['"]\s*;?/g)) specs.push(match[1]);
+        for (const match of text.matchAll(/importScripts\(\s*['"]([^'"]+)['"]\s*\)/g)) specs.push(match[1]);
+        for (const spec of specs) {
+          if (!spec || !spec.startsWith('.')) continue;
+          const target = path.resolve(path.dirname(file), spec);
+          if (!target.startsWith(base + path.sep) || !fs.existsSync(target)) return false;
+          queue.push(target);
+        }
+      }
+    }
+    if (bg && Array.isArray(bg.scripts)) {
+      for (const script of bg.scripts) {
+        if (!script) continue;
+        const file = path.resolve(base, String(script));
+        if (!file.startsWith(base + path.sep) || !fs.existsSync(file)) return false;
+      }
+    }
+    if (bg && typeof bg.page === 'string') {
+      const file = path.resolve(base, String(bg.page));
+      if (!file.startsWith(base + path.sep) || !fs.existsSync(file)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function replaceDirFromSource(src, dest) {
@@ -253,4 +355,6 @@ module.exports = {
   hasManifest,
   copyDirSafe,
   replaceDirFromSource,
+  sourceDirStamp,
+  verifyExtensionFiles,
 };

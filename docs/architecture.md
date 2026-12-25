@@ -1208,3 +1208,114 @@ window.
   modifications verified.
 - `npm.cmd test` 113/113; smoke 54/54; packaged 310.8 MB / 20 files, app.asar 1.11 MB, exe 239.47 MB,
   VMP signed (1301 days), app reopened (10 processes / ~582 MB private on real profile).
+
+## Optimization pass 13 — hang-proof navigation, extension API bridge, self-healing extension files
+
+### Hang-proof navigation (`src/main/main.js`)
+
+- Problem in pass 12: `awaitHeavyExtensionsLoaded()` awaited `controller.ensure()` forever, and
+  `restorePersistedExtensions().loadOne` awaited `session.loadExtension` with no timeout and ran
+  the heavy extensions serially. One slow/stuck extension blocked every first web navigation, so
+  the tab spinner never stopped.
+- `awaitHeavyExtensionsLoaded(reason, timeoutMs)` now races the shared controller promise against
+  `HEAVY_EXTENSION_WAIT_TIMEOUT_MS = 4500` ms (timer unref'd); `runAfterHeavyExtensions()` calls
+  the continuation via `.then(run, run)`, so allow/reject/timeout always runs it.
+- `loadOne` races `loadExtension` against `EXTENSION_LOAD_TIMEOUT_MS = 4000` ms. On timeout the
+  extension stays enabled and a late `loadExtension` resolution still calls `dnrRegisterExtension`.
+- Light and heavy restore run in parallel (`Promise.all([lightLoadPromise, ...heavyLoads])`), and
+  each heavy extension load is independent, so a slow blocker no longer delays the rest.
+- Navigation tokens (`bumpTabNavToken`) let `navigateTab`, `ensureTabView`, `will-navigate` and
+  `stopLoading` cancel stale deferred loads. `did-start-navigation`/`did-start-loading` set
+  `isLoading`; `did-stop-loading`, `did-navigate`, `did-fail-load`, renderer-gone and a 250 ms
+  `ERR_ABORTED` reconciliation clear it. Synchronous `loadURL` throws in `ensureTabView` and
+  `showSafetyWarning` also reset `isLoading`.
+- `loadOne` checks `session.extensions.getAllExtensions()` first and reuses an instance already
+  loaded by Chrome-profile sync instead of failing/starting a second worker.
+
+### Extension API bridge (`src/main/extension-worker-bridge.js`, `src/preload/extension-bridge-preload.js`, `src/main/extension-compat.js`)
+
+- `ExtensionWorkerBridge.install(session)` listens to `session.serviceWorkers`
+  (`running-status-changed`, `registration-completed`), scans `getAllRunning()`, resolves each
+  worker's `scope` (`chrome-extension://<id>/...`), and listens on `worker.ipc` for
+  `rattle-ext-api-request`. Responses are sent to that worker as `rattle-ext-api-response`;
+  events are sent as `rattle-ext-event` to every running worker (`broadcast`) or one extension
+  (`sendToExtension`).
+- The SW preload exposes `__rattleExtBridge.invoke(method, ...args)` (promise keyed by request id;
+  guarded `setTimeout` because the service-worker preload scope has no DOM timers) plus
+  `on/off(channel, listener)`. The shim in `extension-compat.js` detects it and implements:
+  - `chrome.tabs`: `query/get/create/update/remove/reload/goBack/goForward/duplicate/highlight/move/discard`,
+    events `onCreated/onUpdated/onRemoved/onActivated/onMoved/onHighlighted` (note `onUpdated`
+    receives `(tabId, changeInfo, tab)`).
+  - `chrome.windows`: `getAll/get/getCurrent/getLastFocused/create/update/remove`, events
+    `onCreated/onRemoved/onFocusChanged`.
+  - `chrome.downloads`: `search/download/cancel/pause/resume/open/show/erase/getFileIcon`, events
+    `onCreated/onChanged/onErased`; main maps download store records to Chrome `DownloadItem`
+    fields (numeric ids, ISO times, `in_progress`/`complete`/`interrupted` states).
+  - `chrome.storage.session`: per-extension in-memory map on the bridge (`get/set/remove/clear/getBytesInUse`).
+  - `chrome.scripting`: `executeScript` (function source + JSON args, or files), `insertCSS`
+    (main frame via `webContents.insertCSS` user origin, subframes via injected `<style>`),
+    `removeCSS` (tracks inserted CSS keys per numeric tab id), and registered content scripts.
+  - `chrome.alarms`: real in-memory timers in the shim.
+- Main handlers in `buildExtensionWorkerHandlers()` read/write real browser state using numeric
+  extension tab ids (`extTabIdByObject` / `extTabRefs`), tab/window lifecycle hooks
+  (`createTab`, `activateTab`, `closeTab`, `moveTab`, `setPinned`, focus/blur, close window)
+  broadcast extension events; download store transitions emit created/changed/erased events.
+- `scripting.executeScript` resolves `target.tabId` → tab, selects frames with
+  `framesForExtensionInjection` (`frameIds` containing 0 ⇒ main frame; `allFrames` capped at 24),
+  runs `WebFrameMain.executeJavaScript` under `promiseWithTimeout` (3 s), and reports the main
+  frame as Chrome `frameId: 0` (previously leaked Chromium's internal `frameTreeNodeId`, e.g. 2).
+- Registered content scripts (`registerContentScripts`/`updateContentScripts`/
+  `unregisterContentScripts`/`getRegisteredContentScripts`) are stored per runtime id in
+  `extensionRegisteredScripts`. On `did-navigate`, `document_start` scripts are injected;
+  on `did-stop-loading`, `document_end` scripts run and `document_idle` is scheduled after
+  350 ms. Matching uses URL patterns; injection reads files from the installed extension dir
+  (`readExtensionInjectionFiles`, path-traversal guarded), and per-tab/URL dedupe keys are reset
+  on navigation/tab close.
+
+### Self-healing extension files (`src/main/extension-files.js`, `src/main/chrome-sync.js`, `src/main/main.js`)
+
+- Chrome packages extension files with fixed 1980 mtimes, so same-size + same-mtime comparisons
+  missed same-version content replacements. `filesHaveSameContent` compares file bytes in
+  256 KB chunks when size+mtime match; both `copyDirSafe` (hard-link reuse) and
+  `syncDirectoryInPlace` use it.
+- `sourceDirStamp(dir)` = truncated directory mtime + manifest size + manifest mtime — a cheap
+  stamp for same-version re-extracts. Extension records persist `sourceStamp`.
+- `verifyExtensionFiles(dir)` checks manifest exists/parses/has `manifest_version`, the MV3
+  `background.service_worker` (or MV2 scripts/page) exists, and resolves relative `import` /
+  `importScripts` up to 10 files and 256 KB each (skips larger bundles after existence check).
+- `main.js ensureExtensionFilesHealthy(ext)` runs before every restore load (light and heavy);
+  on failure it finds the newest Chrome version directory (`findChromeExtensionSource`) and
+  repairs via `replaceDirFromSource`, recording the new stamp.
+- `chrome-sync.js updateExistingExtension` records stamps, repairs when health/stamp/version/
+  source/path differ, adopts healthy legacy records once without recopying, and still applies
+  enabled/disabled toggles during adoption. Initial and non-initial sync both check stamps;
+  unchanged ticks do not copy or reload.
+
+### Verified outcomes (pass 13)
+
+- `npm.cmd test` 117/117 (new unit tests for stale loader health check, bridge session-storage
+  isolation, same-version sync repair/no-reload); smoke 54/54.
+- `probe-first-nav`: shell 366 ms, example target 283 ms, all 8 SWs attached, cosmetic selectors
+  hidden, doubleclick redirected to Ghost `nooptext.js`, amazon-adsystem rejected, no errors.
+- `probe-fast-start`: shell 381 ms; 6 light SWs only through 16 s; total private ~655 MB at
+  4–8 s, ~635 MB at 11 s, ~614 MB at 16 s; browser private ~255 MB.
+- `probe-bridge`: tabs/windows/storage.session/create/pin/get/executeScript
+  (`{frameId:0,result:7}`) and tab events verified.
+- `probe-registered`: register/update/unregister + `document_idle` injection verified on example.org.
+- `probe-adguard-broad`: AdGuard `insertCSS` (256 KB) + 4 `executeScript` callbacks 0 failures;
+  network blocks/redirects and CSP modifications verified; CNN 21–44/200 hidden depending on run.
+- `probe-stuck2`: prewarm nav 64 ms, will-navigate 584 ms, cancel/stop loading:false with 0 stray
+  targets, new example.org tab loads.
+- Packaged build: 310.9 MB / 21 files incl. `.sig`, app.asar 1.19 MB, exe 239.47 MB, production
+  VMP signature verified (1301 days left), app reopened (11 processes, ~639 MB private at ~6 s);
+  packaged `probe-bridge-packaged.mjs` verified tabs/windows/storage.session/scripting and
+  example.com + example.org navigation in the signed build.
+
+### Remaining limits (pass 13)
+
+- First navigation still waits ~0.3–0.7 s for deferred blockers; the 4.5 s cap is a safety net, not
+  the normal path.
+- Bridge covers tabs/windows/downloads/scripting/storage.session/alarms, not `debugger`,
+  offscreen internals, identity OAuth or webRequest filtering-log streams.
+- Registered content scripts are best-effort (document_start/end/idle, all-frames cap 24), session-only.
+- Idle GC does not shrink retained DNR compiled rules; no literal 10×/185×/8× claims.

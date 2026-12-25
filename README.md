@@ -590,6 +590,35 @@ relay overhead.
   `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left),
   app reopened. Running after relaunch: 6 processes / ~825 MB working set on the real profile.
 
+### Optimization pass 13 — hang-proof navigation, real extension API bridge, self-healing extension files
+
+| Issue found | Evidence | Fix in pass 13 |
+|---|---|---|
+| Pages could hang forever on first navigation | Pass-12 deferred heavy-blocker loading used `await controller.ensure()` with no timeout and loaded heavy extensions serially with `await session.loadExtension`; a slow or stuck extension left the tab spinner on forever — the "nothing loads / gets stuck loading" regression. | `awaitHeavyExtensionsLoaded` now races a hard 4.5 s cap and `runAfterHeavyExtensions` always runs the continuation; each `loadExtension` races a 4 s timeout (a late success still registers DNR); light and heavy extensions restore in parallel; nav tokens drop stale deferred loads; `stopLoading`/navigation cancel pending waits; extra guards clear `isLoading` when a programmatic load throws or an `ERR_ABORTED` leaves the webContents stopped. |
+| Extension SW API shims were inert fallbacks | Pass-12 shims returned `[]`/`undefined` for `tabs`, `windows`, `downloads`, `scripting`, `storage.session` and `alarms`, so extensions such as AdGuard, Teleparty and Claude could not query real tabs, inject content or use session storage. | New `src/main/extension-worker-bridge.js` tracks running service workers via `session.serviceWorkers` and routes `__rattleExtBridge` calls from the SW preload (`src/preload/extension-bridge-preload.js`) to main-process handlers: `tabs` (query/get/create/update/remove/reload/goBack/goForward/duplicate/highlight/move/discard + created/updated/removed/activated/moved/highlighted events), `windows` (getAll/get/getCurrent/getLastFocused/create/update/remove + focus events), `downloads` (search/download/cancel/pause/resume/open/show/erase/getFileIcon + created/changed/erased), per-extension `storage.session`, `scripting` (executeScript func/files, insertCSS, removeCSS, register/get/update/unregister content scripts injected by main on navigation), and real in-memory alarms. Events send Chrome-shaped arguments (`tabs.onUpdated(tabId, changeInfo, tab)`, main frame `frameId: 0`). |
+| Stale extension files after same-version Chrome updates | Claude's SW failed to register when Chrome re-extracted loader files with the same size+mtime; the incremental copy skipped them and the SW kept importing a missing hashed chunk. | `extension-files.js` compares bytes when size+mtime match (`filesHaveSameContent`) and adds `sourceDirStamp` + `verifyExtensionFiles` (manifest, SW entry, relative imports up to 10 files/256 KB, background scripts/page). Startup and Chrome sync health-check installed extensions and repair broken ones from Chrome's newest version dir; sync stores `sourceStamp`, repairs on stamp changes, and adopts healthy legacy records once without recopying while still applying enabled/disabled changes. |
+| First navigation could race deferred DNR compilation / slow light restore | Deferred heavy blockers ran through `Promise.all` only after the sequential light loop; heavy `loadExtension` and first nav waited on that chain. | Parallel restore starts light loads immediately and heavy loads together through the shared controller; `ensureExtensionFilesHealthy` repairs before `loadExtension`; `loadOne` reuses an already-loaded extension instance if Chrome sync loaded it first. |
+
+#### Honest remaining limits after pass 13
+
+- The first web page still waits briefly (~0.3–0.7 s in dev probes) for deferred heavy blockers (AdGuard/Ghost) to boot so network and cosmetic filtering are active before the first request; the 4.5 s cap guarantees a broken extension can never hold navigation forever. Features that need the worker (dynamic/session rules, scriptlets that run after boot) finish shortly after.
+- The bridge implements the `tabs`, `windows`, `downloads`, `scripting`, `storage.session` and `alarms` surface used by the bundled and test extensions, not every Chrome extension API. `debugger`, offscreen documents, native messaging, identity OAuth flows and webRequest filtering-log streams remain safe fallbacks/partial.
+- Registered content scripts are injected by the main process at `document_start`/`document_end` and 350 ms after load for `document_idle`; they run best-effort across frames and are session-only (not persisted across restarts like Chrome's dynamic registrations in extension storage).
+- Idle GC reclaims startup compile peaks but does not remove DNR's retained compiled rules.
+- No literal 10×/185×/8× claims are made.
+
+### Optimization pass 13 verification
+
+- `npm.cmd test`: **117/117 pass** (new tests: stale service-worker loader health check, per-extension `storage.session` isolation, same-version Chrome sync repair and unchanged-tick no-reload).
+- Smoke test: **54/54 checks pass**.
+- `probe-first-nav.mjs`: shell ready **366 ms**; example.com target **283 ms** after nav; all 8 workers including AdGuard, Ghost and Claude attached by +1.5 s; injected `#google_ads_iframe_99` and `.sponsored-ad` hidden (`display:none`); doubleclick fetch redirected to Ghost's local `nooptext.js` stub, amazon-adsystem rejected; no Extension Error logs.
+- `probe-fast-start.mjs`: shell ready **381 ms**; only the 6 light workers through 16 s (no AdGuard/Ghost); total private **~655 MB at 4–8 s, ~635 MB at 11 s, ~614 MB at 16 s**; browser private ~255 MB.
+- `probe-bridge.mjs`: Claude SW `chrome.tabs.query` (callback 0–1 ms), `windows.getAll({populate:true})`, `storage.session`, `tabs.create`/`update({pinned:true})`/`get`, `scripting.executeScript` (`{frameId:0,result:7}`) all succeed; tab created/updated events fire with the tab argument.
+- `probe-registered.mjs`: register/update/get/unregister content scripts from Claude SW round-trips; a registered `document_idle` script injected on `example.org` (`window.__rattleRegistered.yes === true`).
+- `probe-adguard-broad.mjs`: AdGuard SW attaches; wrapped `insertCSS` (256 KB) and 4 `executeScript` callbacks succeed with **0 failures**; doubleclick/amazon-adsystem/static.doubleclick blocked, googlesyndication redirected to AdGuard's local resource; CSP responses `script-src-attr 'none'` (cruciverba.it) and `script-src 'none'` (deloplen.com); CNN 21/200 ad candidates hidden (21–44 across runs/timing).
+- `probe-stuck2.mjs`: omnibox prewarm nav 64 ms; `will-navigate` from New Tab 584 ms; cancel/stop keep `loading:false` with 0 Google targets; new example.org tab loads (`loading:false`).
+- Packaged build: **310.9 MB / 21 files** (including `.sig`), `resources/app.asar` **1.19 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1236 MB working set at ~6 s). Packaged `probe-bridge-packaged.mjs` confirmed `tabs`/`windows`/`storage.session`/`scripting` bridge and example.com + example.org navigation in the signed build.
+
 ### Optimization pass 12 — lazy heavy blockers, idle DNR GC, extension shim fixes
 
 | Issue found | Evidence | Fix in pass 12 |
@@ -934,11 +963,15 @@ and [Site compatibility notes (Amazon sign-in)](#site-compatibility-notes-amazon
   and no bundled key.
 - **Chrome Web Store installs work through Electron's extension runtime, not Chrome's full
   extension system.** The CRX header is parsed only to locate the ZIP payload — its signature
-  is not verified. Installed extensions are limited to the APIs Electron supports, and some
-  store extensions will not run. See [`docs/extensions-store.md`](docs/extensions-store.md).
+  is not verified. Installed extensions are limited to the APIs Electron supports; Rattle adds
+  a main-process bridge for `tabs`, `windows`, `downloads`, `scripting`, `storage.session` and
+  `alarms`, but `debugger`, offscreen documents, identity OAuth and filtering-log streams
+  remain partial. Some store extensions will not run. See
+  [`docs/extensions-store.md`](docs/extensions-store.md).
 - **Ad blockers are enforced by Rattle Chrome's own main-process declarativeNetRequest engine.**
-  Static/dynamic/session `block`, `allow`, `allowAllRequests`, `redirect` and `upgradeScheme`
-  rules are supported; `modifyHeaders`, response-header and tab-id-scoped rules are skipped.
+  Static/dynamic/session `block`, `allow`, `allowAllRequests`, `redirect`, `upgradeScheme` and
+  `modifyHeaders` rules are supported; header modifications apply to document/sub-frame
+  requests and responses, and tab-id-scoped rules are not applied.
   Filter lists compile incrementally after extension restore, and the compiled AdGuard +
   Ad Block Ghost rulesets cost about 80 MB of main-process private memory on the test profile
   (roughly 0.2 ms per checked request on top of normal network handling).

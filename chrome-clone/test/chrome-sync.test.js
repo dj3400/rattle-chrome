@@ -316,3 +316,42 @@ test('chrome sync: extension installs, toggles, updates and removals mirror from
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('chrome sync: same-version re-extract repairs changed files and unchanged ticks do not reload', async () => {
+  const root = tempDir('rattle-chrome-ext-stamp-');
+  try {
+    const chromeRoot = path.join(root, 'Chrome User Data');
+    const id = 'd'.repeat(32);
+    const env = setup(root, {
+      extensions: { [id]: extensionSetting(chromeRoot, id, '1.0.0_0', 'Stamp Ext') },
+    });
+    writeJson(path.join(env.profileDir, 'Secure Preferences'), {
+      extensions: { settings: { [id]: extensionSetting(chromeRoot, id, '1.0.0_0', 'Stamp Ext') } },
+    });
+    const opts = syncOptions(env);
+    await chromeSync.syncChromeProfile(opts);
+    assert(opts.loaded.some((entry) => entry.id === id));
+    const destDir = path.join(env.userDataDir, 'extensions', id);
+    const chromeDir = path.join(chromeRoot, 'Default', 'Extensions', id, '1.0.0_0');
+    assert.equal(fs.readFileSync(path.join(destDir, 'background.js'), 'utf8'), `console.log(${JSON.stringify(id)});\n`);
+
+    // Same version, but Chrome re-extracted the folder (new unpack mtime) and
+    // the loader/script content changed in place.
+    fs.writeFileSync(path.join(chromeDir, 'background.js'), `console.log('repaired');\n`);
+    fs.writeFileSync(path.join(chromeDir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3, name: 'Stamp Ext', version: '1.0.0', description: 'Fixture extension',
+    }, null, 2));
+    const opts2 = syncOptions(env);
+    const second = await chromeSync.syncChromeProfile(opts2);
+    assert.equal(second.extensionsChanged, true);
+    assert(opts2.loaded.some((entry) => entry.id === id), 'changed extension files are reloaded');
+    assert.equal(fs.readFileSync(path.join(destDir, 'background.js'), 'utf8'), "console.log('repaired');\n");
+
+    const opts3 = syncOptions(env);
+    const third = await chromeSync.syncChromeProfile(opts3);
+    assert.equal(third.extensionsChanged, false);
+    assert.equal(opts3.loaded.length, 0, 'no file copy or reload when the source stamp is unchanged');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

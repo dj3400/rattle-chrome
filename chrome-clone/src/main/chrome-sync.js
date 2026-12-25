@@ -454,6 +454,7 @@ async function copyAndLoadChromeExtension(ext, { store, userDataDir, loadExtensi
     updatedAt: now,
     source: ext.source,
     importedFromChrome: true,
+    sourceStamp: extensionFiles.sourceDirStamp(ext.sourceDir),
     ...(loadError ? { loadError: String(loadError).slice(0, 300) } : {}),
   });
   return enabled;
@@ -477,10 +478,79 @@ async function syncChromeExtensions({
   let changed = false;
   const failedIds = new Set();
 
+  const updateExistingExtension = async (ext, existing) => {
+    const stamp = extensionFiles.sourceDirStamp(ext.sourceDir);
+    const healthOk = extensionFiles.verifyExtensionFiles(existing.path);
+    // Records written before sourceStamp existed: adopt the stamp when the
+    // installed files are healthy instead of recopying/reloading every
+    // extension once. Broken installs (stale service worker loader, missing
+    // script) are repaired from Chrome immediately.
+    const stampChanged = Boolean(existing.sourceStamp && stamp) && existing.sourceStamp !== stamp;
+    const needsFiles = Boolean(stampChanged)
+      || !healthOk
+      || existing.version !== ext.version
+      || existing.source !== ext.source
+      || !existing.path
+      || !fs.existsSync(path.join(existing.path, 'manifest.json'))
+      || path.resolve(existing.path) !== path.resolve(path.join(userDataDir, 'extensions', ext.id));
+    let runtimeId = String(existing.runtimeId || '');
+    try {
+      if (needsFiles) {
+        if (existing.enabled) await removeExtension(ext.id, runtimeId);
+        extensionFiles.replaceDirFromSource(ext.sourceDir, path.join(userDataDir, 'extensions', ext.id));
+        existing.path = path.join(userDataDir, 'extensions', ext.id);
+        runtimeId = '';
+      }
+      const wasEnabled = existing.enabled !== false;
+      let nowEnabled = ext.enabled;
+      let loadError = '';
+      if (ext.enabled && (!wasEnabled || needsFiles)) {
+        try {
+          const loaded = await loadExtension(existing.path, ext.id, runtimeId);
+          if (loaded && loaded.id) runtimeId = String(loaded.id);
+        } catch (error) {
+          nowEnabled = false;
+          loadError = error && error.message ? error.message : String(error);
+          warnings.push(`Chrome extension ${ext.name} could not load here: ${loadError}`);
+        }
+      } else if (!ext.enabled && wasEnabled) {
+        await removeExtension(ext.id, runtimeId);
+      }
+      store.upsertExtension({
+        ...existing,
+        id: ext.id,
+        runtimeId,
+        name: ext.name,
+        version: ext.version,
+        description: ext.description,
+        source: ext.source,
+        enabled: nowEnabled,
+        importedFromChrome: true,
+        sourceStamp: stamp || existing.sourceStamp,
+        updatedAt: now,
+        ...(loadError ? { loadError: String(loadError).slice(0, 300) } : {}),
+      });
+      return needsFiles || !wasEnabled !== !nowEnabled;
+    } catch (error) {
+      failedIds.add(ext.id);
+      warnings.push(`Chrome extension ${ext.name} could not be updated: ${error.message}`);
+      return false;
+    }
+  };
+
   if (initial) {
     for (const ext of chromeExtensions) {
       const existing = (store.data.extensions || []).find((item) => item.id === ext.id);
-      if (existing) continue;
+      if (existing) {
+        if (existing.sourceStamp && existing.sourceStamp === extensionFiles.sourceDirStamp(ext.sourceDir)) continue;
+        try {
+          if (await updateExistingExtension(ext, existing)) changed = true;
+        } catch (error) {
+          failedIds.add(ext.id);
+          warnings.push(`Chrome extension ${ext.name} could not be checked: ${error.message}`);
+        }
+        continue;
+      }
       if (tombstones[ext.id]) continue;
       try {
         await copyAndLoadChromeExtension(ext, { store, userDataDir, loadExtension, removeExtension, now, warnings });
@@ -494,8 +564,15 @@ async function syncChromeExtensions({
     for (const ext of chromeExtensions) {
       const previous = baseExtensions[ext.id];
       const signature = extensionSignature(ext);
-      if (previous && extensionSignaturesEqual(previous, signature)) continue;
       const existing = (store.data.extensions || []).find((item) => item.id === ext.id);
+      const stamp = extensionFiles.sourceDirStamp(ext.sourceDir);
+      const filesMayHaveChanged = Boolean(existing && stamp && existing.sourceStamp !== stamp);
+      if (previous && extensionSignaturesEqual(previous, signature) && !filesMayHaveChanged) {
+        if (existing && !existing.sourceStamp && stamp) {
+          try { await updateExistingExtension(ext, existing); } catch { /* non-fatal */ }
+        }
+        continue;
+      }
       if (!existing) {
         if (tombstones[ext.id]) continue;
         try {
@@ -507,48 +584,8 @@ async function syncChromeExtensions({
         }
         continue;
       }
-      const needsFiles = existing.version !== ext.version
-        || existing.source !== ext.source
-        || !existing.path
-        || !fs.existsSync(path.join(existing.path, 'manifest.json'))
-        || path.resolve(existing.path) !== path.resolve(path.join(userDataDir, 'extensions', ext.id));
-      let runtimeId = String(existing.runtimeId || '');
       try {
-        if (needsFiles) {
-          if (existing.enabled) await removeExtension(ext.id, runtimeId);
-          extensionFiles.replaceDirFromSource(ext.sourceDir, path.join(userDataDir, 'extensions', ext.id));
-          existing.path = path.join(userDataDir, 'extensions', ext.id);
-          runtimeId = '';
-        }
-        const wasEnabled = existing.enabled !== false;
-        let nowEnabled = ext.enabled;
-        let loadError = '';
-        if (ext.enabled && (!wasEnabled || needsFiles)) {
-          try {
-            const loaded = await loadExtension(existing.path, ext.id, runtimeId);
-            if (loaded && loaded.id) runtimeId = String(loaded.id);
-          } catch (error) {
-            nowEnabled = false;
-            loadError = error && error.message ? error.message : String(error);
-            warnings.push(`Chrome extension ${ext.name} could not load here: ${loadError}`);
-          }
-        } else if (!ext.enabled && wasEnabled) {
-          await removeExtension(ext.id, runtimeId);
-        }
-        store.upsertExtension({
-          ...existing,
-          id: ext.id,
-          runtimeId,
-          name: ext.name,
-          version: ext.version,
-          description: ext.description,
-          source: ext.source,
-          enabled: nowEnabled,
-          importedFromChrome: true,
-          updatedAt: now,
-          ...(loadError ? { loadError: String(loadError).slice(0, 300) } : {}),
-        });
-        changed = true;
+        if (await updateExistingExtension(ext, existing)) changed = true;
       } catch (error) {
         failedIds.add(ext.id);
         warnings.push(`Chrome extension ${ext.name} could not be updated: ${error.message}`);

@@ -254,7 +254,9 @@ function dnrRegisterExtension(dir, loaded, meta) {
   if (dnrDisabledByEnv()) return;
   try {
     const engine = ensureDnrEngine();
-    engine.install(session.fromPartition(PERSIST_PARTITION));
+    const ses = session.fromPartition(PERSIST_PARTITION);
+    engine.install(ses);
+    installExtensionWorkerBridge(ses);
     engine.registerExtension(dir, loaded, meta).catch((error) => {
       console.warn('[adblock] extension registration failed:', error && error.message ? error.message : error);
     });
@@ -273,6 +275,883 @@ function dnrUnregisterExtension(...ids) {
   } catch (error) {
     console.warn('[adblock] extension unregistration failed:', error && error.message ? error.message : error);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Extension API bridge (service worker -> real browser state)
+// ---------------------------------------------------------------------------
+// Electron's extension runtime omits several chrome.* APIs inside extension
+// service workers. The service-worker preload exposes __rattleExtBridge and
+// the compatibility shim forwards tabs/windows/downloads/storage.session calls
+// here so extensions operate on the real Rattle Chrome tab/window model.
+
+const extTabIdByObject = new WeakMap();
+const extTabRefs = new Map(); // numeric extension tab id -> { controller, tabId }
+let extTabSeq = 0;
+const extDownloadIds = new Map(); // store download id -> numeric extension download id
+const extDownloadRecords = new Map(); // numeric id -> store download id
+let extDownloadSeq = 0;
+let extensionWorkerBridgeInstance = null;
+const extensionInsertedCss = new Map(); // numerical tab id -> [{ css, key }]
+const extensionRegisteredScripts = new Map(); // runtimeId -> [{ id, matches, excludeMatches, js, css, runAt, allFrames }]
+const extensionScriptInjectTimers = new Map(); // `${tabId}|${runtimeId}|${scriptId}` -> timeout
+const extensionScriptInjectedKeys = new Set(); // `${tabId}|${runtimeId}|${scriptId}|${url}`
+
+function ensureExtensionWorkerBridge() {
+  if (!extensionWorkerBridgeInstance) {
+    const { ExtensionWorkerBridge } = require('./extension-worker-bridge');
+    extensionWorkerBridgeInstance = new ExtensionWorkerBridge({
+      handlers: buildExtensionWorkerHandlers(),
+    });
+  }
+  return extensionWorkerBridgeInstance;
+}
+
+function installExtensionWorkerBridge(ses) {
+  try {
+    const bridge = ensureExtensionWorkerBridge();
+    bridge.setHandlers(buildExtensionWorkerHandlers());
+    bridge.install(ses);
+  } catch (error) {
+    console.warn('[extensions] API bridge unavailable:', error && error.message ? error.message : error);
+  }
+}
+
+function broadcastExtensionEvent(channel, ...args) {
+  try {
+    const bridge = ensureExtensionWorkerBridge();
+    bridge.broadcast(channel, ...args);
+  } catch { /* no listeners yet */ }
+}
+
+function getExtensionTabId(controller, tab) {
+  if (!tab) return -1;
+  let id = extTabIdByObject.get(tab);
+  if (!id) {
+    id = ++extTabSeq;
+    extTabIdByObject.set(tab, id);
+    extTabRefs.set(id, { controller, tabId: tab.id });
+  }
+  return id;
+}
+
+function removeExtensionTabMapping(tab) {
+  if (!tab) return;
+  const id = extTabIdByObject.get(tab);
+  if (id) {
+    extTabIdByObject.delete(tab);
+    extTabRefs.delete(id);
+  }
+}
+
+function findExtensionTab(numericId) {
+  const ref = extTabRefs.get(Number(numericId));
+  if (!ref) return null;
+  const controller = ref.controller;
+  if (!controllers.has(controller) || !controller.win || controller.win.isDestroyed()) {
+    extTabRefs.delete(Number(numericId));
+    return null;
+  }
+  const tab = controller.tabs.get(ref.tabId);
+  if (!tab) {
+    extTabRefs.delete(Number(numericId));
+    return null;
+  }
+  return { controller, tab };
+}
+
+function focusedBrowserController() {
+  try {
+    const win = BrowserWindow.getFocusedWindow();
+    if (win && controllerByWindow.has(win.id)) return controllerByWindow.get(win.id);
+  } catch { /* fall through */ }
+  for (const controller of controllers) {
+    if (!controller.incognito && controller.win && !controller.win.isDestroyed()) return controller;
+  }
+  for (const controller of controllers) {
+    if (controller.win && !controller.win.isDestroyed()) return controller;
+  }
+  return null;
+}
+
+function extensionTabFor(controller, tab) {
+  if (!controller || !tab) return undefined;
+  const id = getExtensionTabId(controller, tab);
+  let url = '';
+  const actual = tab.actualUrl || tab.targetUrl || '';
+  if (actual && !/^rattle:\/\//i.test(actual)) url = actual;
+  else if (tab.url && !/^rattle:\/\//i.test(tab.url)) url = tab.url;
+  else url = actual || tab.url || '';
+  let index = controller.tabOrder.indexOf(tab.id);
+  if (index < 0) index = 0;
+  const active = controller.activeTabId === tab.id;
+  const status = tab.isLoading ? 'loading' : 'complete';
+  const info = {
+    id,
+    index,
+    windowId: controller.id,
+    active,
+    highlighted: active,
+    selected: active,
+    pinned: Boolean(tab.isPinned),
+    audible: Boolean(tab.isAudible),
+    mutedInfo: { muted: Boolean(tab.muted) },
+    discarded: Boolean(tab.discarded),
+    autoDiscardable: true,
+    groupId: typeof tab.groupId === 'number' ? tab.groupId : -1,
+    incognito: Boolean(controller.incognito),
+    status,
+    title: tab.title || '',
+    url,
+    lastAccessed: Number(tab.lastActiveAt) || 0,
+  };
+  if (tab.favicon && /^(https?:|data:image\/)/i.test(tab.favicon) && tab.favicon.length <= 4096) info.favIconUrl = tab.favicon;
+  if (status === 'loading') info.pendingUrl = url;
+  return info;
+}
+
+function extensionWindowFor(controller, populate = false) {
+  if (!controller || !controller.win || controller.win.isDestroyed()) return undefined;
+  let bounds = { x: 0, y: 0, width: 1280, height: 860 };
+  try { bounds = controller.win.getBounds(); } catch { /* ignore */ }
+  let focused = false;
+  try { focused = controller.win.isFocused(); } catch { /* ignore */ }
+  let state = 'normal';
+  try {
+    if (controller.win.isMinimized()) state = 'minimized';
+    else if (controller.win.isFullScreen()) state = 'fullscreen';
+    else if (controller.win.isMaximized()) state = 'maximized';
+  } catch { /* ignore */ }
+  const win = {
+    id: controller.id,
+    focused,
+    top: bounds.y,
+    left: bounds.x,
+    width: bounds.width,
+    height: bounds.height,
+    incognito: Boolean(controller.incognito),
+    type: 'normal',
+    state,
+  };
+  if (populate) {
+    win.tabs = controller.tabOrder
+      .map((tabId) => controller.tabs.get(tabId))
+      .filter(Boolean)
+      .map((tab) => extensionTabFor(controller, tab))
+      .filter(Boolean);
+  }
+  return win;
+}
+
+function matchExtensionUrlPattern(pattern, url) {
+  if (!pattern) return true;
+  const text = String(pattern);
+  const value = String(url || '');
+  if (text === '<all_urls>') return /^(https?|file|ftp):/i.test(value);
+  if (!text.includes('://')) return value.includes(text.replace(/\*/g, ''));
+  const match = /^(\*|https?|file|ftp):\/\/([^/]*)(\/.*)?$/.exec(text);
+  if (!match) return value.startsWith(text.replace(/\*/g, ''));
+  const scheme = match[1] === '*' ? 'https?' : match[1];
+  let host = match[2] || '';
+  const pathPart = match[3] || '/*';
+  let hostRegex = '';
+  if (host === '*') hostRegex = '[^/]+';
+  else if (host.startsWith('*.')) hostRegex = '(?:[^/]+\\.)?' + host.slice(2).replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  else hostRegex = host.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  const pathRegex = pathPart.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
+  try {
+    return new RegExp('^' + scheme + '://' + hostRegex + pathRegex + '$', 'i').test(value);
+  } catch {
+    return false;
+  }
+}
+
+function queryExtensionTabs(query = {}) {
+  const current = focusedBrowserController();
+  const results = [];
+  const targetWindowId = query.windowId === -2 ? (current ? current.id : undefined) : query.windowId;
+  const currentWindowOnly = Boolean(query.currentWindow);
+  const lastFocusedOnly = Boolean(query.lastFocusedWindow);
+  for (const controller of controllers) {
+    if (!controller || controller.incognito) continue;
+    if (!controller.win || controller.win.isDestroyed()) continue;
+    if (query.windowType && query.windowType !== 'normal') continue;
+    if (targetWindowId != null && controller.id !== targetWindowId) continue;
+    if (query.windowId === -1) continue;
+    if (currentWindowOnly && current && controller.id !== current.id) continue;
+    if (lastFocusedOnly && current && controller.id !== current.id) continue;
+    for (const tabId of controller.tabOrder) {
+      const tab = controller.tabs.get(tabId);
+      if (!tab) continue;
+      const info = extensionTabFor(controller, tab);
+      if (!info) continue;
+      if (query.active != null && info.active !== Boolean(query.active)) continue;
+      if (query.highlighted != null && info.highlighted !== Boolean(query.highlighted)) continue;
+      if (query.pinned != null && info.pinned !== Boolean(query.pinned)) continue;
+      if (query.audible != null && info.audible !== Boolean(query.audible)) continue;
+      if (query.muted != null && Boolean(info.mutedInfo.muted) !== Boolean(query.muted)) continue;
+      if (query.discarded != null && info.discarded !== Boolean(query.discarded)) continue;
+      if (query.autoDiscardable != null && info.autoDiscardable !== Boolean(query.autoDiscardable)) continue;
+      if (query.status != null && info.status !== query.status) continue;
+      if (query.title != null && !matchExtensionUrlPattern(query.title, info.title)) continue;
+      if (query.url != null && !matchExtensionUrlPattern(query.url, info.url)) continue;
+      if (typeof query.index === 'number' && info.index !== query.index) continue;
+      if (query.groupId != null && info.groupId !== Number(query.groupId)) continue;
+      if (query.tabId != null && info.id !== Number(query.tabId)) continue;
+      results.push(info);
+    }
+  }
+  return results;
+}
+
+function extensionDownloadChromeState(state) {
+  if (state === 'progressing') return 'in_progress';
+  if (state === 'completed') return 'complete';
+  if (state === 'cancelled' || state === 'blocked' || state === 'interrupted') return 'interrupted';
+  return state || 'in_progress';
+}
+
+function extensionDownloadId(recordId) {
+  const key = String(recordId || '');
+  if (!extDownloadIds.has(key)) {
+    const id = ++extDownloadSeq;
+    extDownloadIds.set(key, id);
+    extDownloadRecords.set(id, key);
+  }
+  return extDownloadIds.get(key);
+}
+
+function resolveExtensionDownloadRecordId(value) {
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && extDownloadRecords.has(numeric)) return extDownloadRecords.get(numeric);
+  if (typeof value === 'string' && value) return value;
+  return null;
+}
+
+function extensionDownloadItem(record) {
+  if (!record) return undefined;
+  let exists = false;
+  try { exists = Boolean(record.path && fs.existsSync(record.path)); } catch { exists = false; }
+  return {
+    id: extensionDownloadId(record.id),
+    url: record.url || '',
+    finalUrl: record.url || '',
+    filename: record.path || record.filename || 'download',
+    mime: '',
+    totalBytes: Number(record.totalBytes) || 0,
+    receivedBytes: Number(record.receivedBytes) || 0,
+    state: extensionDownloadChromeState(record.state),
+    paused: Boolean(record.paused),
+    canResume: false,
+    danger: record.danger ? 'file' : 'safe',
+    startTime: record.startTime ? new Date(record.startTime).toISOString() : new Date().toISOString(),
+    endTime: record.endTime ? new Date(record.endTime).toISOString() : undefined,
+    exists,
+    byExtensionId: '',
+    byExtensionName: '',
+  };
+}
+
+function extensionDownloadDeltaKey(key) {
+  if (key === 'receivedBytes') return 'bytesReceived';
+  if (key === 'filename' || key === 'path') return 'file';
+  if (['state', 'totalBytes', 'paused', 'danger', 'endTime', 'startTime', 'url'].includes(key)) return key;
+  return null;
+}
+
+function emitExtensionDownloadCreated(record) {
+  if (!record) return;
+  broadcastExtensionEvent('downloads.onCreated', extensionDownloadItem(record));
+}
+
+function emitExtensionDownloadChanged(previous, patch) {
+  if (!previous || !previous.id || !patch) return;
+  const delta = { id: extensionDownloadId(previous.id) };
+  let hasField = false;
+  for (const [key, value] of Object.entries(patch)) {
+    const chromeKey = extensionDownloadDeltaKey(key);
+    if (!chromeKey) continue;
+    let prevValue = previous[key];
+    let nextValue = value;
+    if (key === 'state') {
+      prevValue = extensionDownloadChromeState(previous.state);
+      nextValue = extensionDownloadChromeState(value);
+    } else if (key === 'filename' || key === 'path') {
+      prevValue = previous.path || previous.filename;
+      nextValue = value || previous.path || previous.filename;
+    }
+    delta[chromeKey] = { previous: prevValue, current: nextValue };
+    hasField = true;
+  }
+  if (hasField) broadcastExtensionEvent('downloads.onChanged', delta);
+}
+
+function emitExtensionDownloadErased(record) {
+  if (!record) return;
+  broadcastExtensionEvent('downloads.onErased', extensionDownloadId(record.id));
+}
+
+function emitExtensionTabUpdated(controller, tab, changeInfo) {
+  if (!controller || !tab || !changeInfo) return;
+  try {
+    // Chrome passes (tabId, changeInfo, tab); extensions such as Teleparty
+    // read tab.url directly from the third argument.
+    const info = extensionTabFor(controller, tab);
+    broadcastExtensionEvent('tabs.onUpdated', getExtensionTabId(controller, tab), changeInfo, info);
+  } catch { /* ignore */ }
+}
+
+function extensionDirForRuntime(runtimeId) {
+  const id = String(runtimeId || '');
+  if (!id || !store || !Array.isArray(store.data.extensions)) return '';
+  const ext = store.data.extensions.find((item) => item && (item.runtimeId === id || item.id === id));
+  if (ext && ext.path && fs.existsSync(ext.path)) return ext.path;
+  const direct = path.join(app.getPath('userData'), 'extensions', id);
+  return fs.existsSync(direct) ? direct : '';
+}
+
+function readExtensionInjectionFiles(runtimeId, files) {
+  const extDir = extensionDirForRuntime(runtimeId);
+  if (!extDir || !Array.isArray(files)) return [];
+  const base = path.resolve(extDir);
+  const out = [];
+  for (const rel of files) {
+    if (!rel || typeof rel !== 'string') continue;
+    const file = path.resolve(base, rel.replace(/^\/+/, ''));
+    if (!file.startsWith(base + path.sep)) continue;
+    try {
+      if (fs.statSync(file).isFile()) out.push(fs.readFileSync(file, 'utf8'));
+    } catch { /* missing file */ }
+  }
+  return out;
+}
+
+function framesForExtensionInjection(wc, target) {
+  if (!wc || wc.isDestroyed()) return [];
+  let frames = [];
+  try { frames = wc.mainFrame && wc.mainFrame.framesInSubtree ? [...wc.mainFrame.framesInSubtree] : []; } catch { frames = []; }
+  if (!frames.length) {
+    try { if (wc.mainFrame) frames = [wc.mainFrame]; } catch { /* ignore */ }
+  }
+  if (!frames.length) return [];
+  const main = frames[0];
+  if (target && Array.isArray(target.frameIds)) {
+    const wanted = new Set(target.frameIds.map((value) => Number(value)));
+    // Chrome frame 0 is always the main frame; WebFrameMain's frameTreeNodeId
+    // is a Chromium-internal counter (e.g. 2) and not the extension frameId.
+    if (wanted.has(0)) return [main];
+    const others = frames.slice(1).filter((frame) => wanted.has(Number(frame.frameTreeNodeId)) || wanted.has(Number(frame.routingId)));
+    return others.length ? others : [main];
+  }
+  if (!(target && target.allFrames === true)) return [main];
+  return frames.slice(0, 24);
+}
+
+function normalizeRegisteredContentScript(script) {
+  if (!script || typeof script !== 'object') return null;
+  const id = typeof script.id === 'string' ? script.id : '';
+  if (!id) return null;
+  const matches = Array.isArray(script.matches) ? script.matches.filter((item) => typeof item === 'string') : [];
+  const excludeMatches = Array.isArray(script.excludeMatches) ? script.excludeMatches.filter((item) => typeof item === 'string') : [];
+  const js = Array.isArray(script.js) ? script.js.filter((item) => typeof item === 'string') : [];
+  const css = Array.isArray(script.css) ? script.css.filter((item) => typeof item === 'string') : [];
+  const runAt = typeof script.runAt === 'string' ? script.runAt : (typeof script.run_at === 'string' ? script.run_at : 'document_idle');
+  return {
+    id,
+    matches,
+    excludeMatches,
+    js,
+    css,
+    runAt,
+    allFrames: script.allFrames === true || script.all_frames === true,
+  };
+}
+
+function registeredScriptMatchesUrl(script, url) {
+  if (!script || !script.matches.length) return false;
+  const value = String(url || '');
+  if (!/^https?:\/\//i.test(value)) return false;
+  if (!script.matches.some((pattern) => matchExtensionUrlPattern(pattern, value))) return false;
+  if (script.excludeMatches.some((pattern) => matchExtensionUrlPattern(pattern, value))) return false;
+  return true;
+}
+
+function clearTabRegisteredScriptState(tabKey) {
+  const prefix = `${tabKey}|`;
+  for (const key of [...extensionScriptInjectedKeys]) {
+    if (key.startsWith(prefix)) extensionScriptInjectedKeys.delete(key);
+  }
+  for (const [key, timer] of [...extensionScriptInjectTimers]) {
+    if (key.startsWith(prefix)) { clearTimeout(timer); extensionScriptInjectTimers.delete(key); }
+  }
+}
+
+function resetRegisteredScriptInjectionForUrl(tabKey, url) {
+  const suffix = `|${url}`;
+  for (const key of [...extensionScriptInjectedKeys]) {
+    if (key.startsWith(`${tabKey}|`) && key.endsWith(suffix)) extensionScriptInjectedKeys.delete(key);
+  }
+}
+
+async function injectRegisteredContentScripts(controller, tab, url, trigger = 'idle') {
+  if (!controller || !tab || !tab.wc || tab.wc.isDestroyed()) return;
+  if (!/^https?:\/\//i.test(String(url || ''))) return;
+  const wc = tab.wc;
+  const tabKey = getExtensionTabId(controller, tab);
+  for (const [runtimeId, scripts] of extensionRegisteredScripts) {
+    for (const script of scripts) {
+      if (!registeredScriptMatchesUrl(script, url)) continue;
+      const wantsStart = script.runAt === 'document_start';
+      const wantsEnd = script.runAt === 'document_end';
+      const wantsIdle = !wantsStart && !wantsEnd;
+      const shouldRun = trigger === 'start' ? wantsStart : trigger === 'end' ? wantsEnd : wantsIdle;
+      if (!shouldRun) continue;
+      if (!script.js.length && !script.css.length) continue;
+      const injectKey = `${tabKey}|${runtimeId}|${script.id}|${url}`;
+      if (extensionScriptInjectedKeys.has(injectKey)) continue;
+      extensionScriptInjectedKeys.add(injectKey);
+      try {
+        const target = { tabId: tabKey, allFrames: script.allFrames };
+        if (script.css.length) {
+          const css = readExtensionInjectionFiles(runtimeId, script.css).join('\n');
+          if (css) {
+            if (wc.mainFrame) await promiseWithTimeout(wc.insertCSS(css, { cssOrigin: 'user' }), 2000, null);
+          }
+        }
+        if (script.js.length) {
+          const code = readExtensionInjectionFiles(runtimeId, script.js).join('\n;\n');
+          if (code) {
+            const frames = framesForExtensionInjection(wc, target);
+            for (const frame of frames) {
+              try { await promiseWithTimeout(frame.executeJavaScript(code, true), 2500, undefined); } catch { /* frame gone */ }
+            }
+          }
+        }
+      } catch { /* injection is best effort */ }
+    }
+  }
+}
+
+function promiseWithTimeout(promise, ms, fallback) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), Math.max(1, ms));
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => fallback), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function extensionDownloadAction(action, payload) {
+  for (const controller of controllers) {
+    if (controller && !controller.incognito && controller.win && !controller.win.isDestroyed()) {
+      return controller.downloadAction(action, payload || {});
+    }
+  }
+  return undefined;
+}
+
+function buildExtensionWorkerHandlers() {
+  const findRecord = (numericId) => {
+    const recordId = resolveExtensionDownloadRecordId(numericId);
+    if (!recordId) return null;
+    const data = store && store.data && store.data.downloads ? store.data.downloads : [];
+    return data.find((entry) => entry.id === recordId) || null;
+  };
+  const findWindowController = (windowId) => {
+    if (windowId === -2 || windowId == null) return focusedBrowserController();
+    const numeric = Number(windowId);
+    if (!Number.isFinite(numeric)) return null;
+    for (const controller of controllers) {
+      if (controller && !controller.incognito && controller.id === numeric && controller.win && !controller.win.isDestroyed()) return controller;
+    }
+    return null;
+  };
+  return {
+    'tabs.query': (_runtimeId, query) => queryExtensionTabs(query || {}),
+    'tabs.get': (_runtimeId, tabId) => {
+      const hit = findExtensionTab(tabId);
+      return hit ? extensionTabFor(hit.controller, hit.tab) : undefined;
+    },
+    'tabs.getCurrent': () => undefined,
+    'tabs.create': (_runtimeId, properties = {}) => {
+      const controller = findWindowController(properties.windowId) || focusedBrowserController();
+      if (!controller) throw new Error('No browser window available');
+      const url = properties.url ? String(properties.url) : 'rattle://newtab/';
+      const tab = controller.createTab({
+        url,
+        activate: properties.active !== false,
+        background: properties.active === false,
+        pinned: Boolean(properties.pinned),
+        index: typeof properties.index === 'number' ? properties.index : null,
+        focusOmnibox: false,
+      });
+      return extensionTabFor(controller, tab);
+    },
+    'tabs.update': (_runtimeId, tabId, updateProperties = {}) => {
+      const hit = findExtensionTab(tabId);
+      if (!hit) throw new Error('No tab with id: ' + tabId);
+      const { controller, tab } = hit;
+      if (typeof updateProperties.pinned === 'boolean') controller.setPinned(tab.id, updateProperties.pinned);
+      if (typeof updateProperties.muted === 'boolean' && tab.muted !== updateProperties.muted) {
+        tab.muted = updateProperties.muted;
+        if (tab.wc) { try { tab.wc.setAudioMuted(Boolean(tab.muted)); } catch { /* ignore */ } }
+        emitExtensionTabUpdated(controller, tab, { mutedInfo: { muted: Boolean(tab.muted) } });
+        controller.notifyState();
+      }
+      if (updateProperties.active === true) controller.activateTab(tab.id, { focusOmnibox: false });
+      if (typeof updateProperties.url === 'string' && updateProperties.url) controller.navigateTab(tab, updateProperties.url);
+      return extensionTabFor(controller, tab);
+    },
+    'tabs.remove': (_runtimeId, tabIds) => {
+      const list = Array.isArray(tabIds) ? tabIds : [tabIds];
+      for (const numericId of list) {
+        const hit = findExtensionTab(numericId);
+        if (hit) hit.controller.closeTab(hit.tab.id);
+      }
+      return undefined;
+    },
+    'tabs.reload': (_runtimeId, tabId, reloadProperties = {}) => {
+      const hit = findExtensionTab(tabId);
+      if (hit) {
+        if (reloadProperties && reloadProperties.bypassCache) {
+          try { if (hit.tab.wc) hit.tab.wc.reloadIgnoringCache(); return undefined; } catch { /* fall through */ }
+        }
+        hit.controller.reloadTab(hit.tab);
+      }
+      return undefined;
+    },
+    'tabs.goBack': (_runtimeId, tabId) => {
+      const hit = findExtensionTab(tabId);
+      if (hit) hit.controller.goBack(hit.tab);
+      return undefined;
+    },
+    'tabs.goForward': (_runtimeId, tabId) => {
+      const hit = findExtensionTab(tabId);
+      if (hit) hit.controller.goForward(hit.tab);
+      return undefined;
+    },
+    'tabs.duplicate': (_runtimeId, tabId) => {
+      const hit = findExtensionTab(tabId);
+      if (!hit) throw new Error('No tab with id: ' + tabId);
+      const { controller, tab } = hit;
+      const index = controller.tabOrder.indexOf(tab.id) + 1;
+      const created = controller.createTab({
+        url: tab.error ? tab.error.url : tab.actualUrl,
+        index,
+        activate: true,
+        blockAudibleAutoplay: true,
+        focusOmnibox: false,
+      });
+      return extensionTabFor(controller, created);
+    },
+    'tabs.highlight': (_runtimeId, highlightInfo = {}) => {
+      const controller = findWindowController(highlightInfo.windowId) || focusedBrowserController();
+      if (!controller) throw new Error('No browser window available');
+      const list = Array.isArray(highlightInfo.tabs) ? highlightInfo.tabs : (highlightInfo.tabIds || []);
+      let activated = null;
+      for (const numericId of list) {
+        const hit = findExtensionTab(numericId);
+        if (hit && hit.controller === controller) {
+          controller.activateTab(hit.tab.id, { focusOmnibox: false });
+          activated = hit.tab;
+          break;
+        }
+      }
+      if (activated) {
+        broadcastExtensionEvent('tabs.onHighlighted', {
+          windowId: controller.id,
+          tabIds: list.map((numericId) => Number(numericId)).filter((numericId) => findExtensionTab(numericId)),
+        });
+      }
+      return extensionWindowFor(controller, false);
+    },
+    'tabs.move': (_runtimeId, tabIds, moveProperties = {}) => {
+      const list = Array.isArray(tabIds) ? tabIds : [tabIds];
+      const moved = [];
+      for (const numericId of list) {
+        const hit = findExtensionTab(numericId);
+        if (!hit) continue;
+        let targetIndex = typeof moveProperties.index === 'number' ? moveProperties.index : 0;
+        if (targetIndex === -1) targetIndex = hit.controller.tabOrder.length - 1;
+        hit.controller.moveTab(hit.tab.id, targetIndex);
+        const info = extensionTabFor(hit.controller, hit.tab);
+        if (info) moved.push(info);
+      }
+      return Array.isArray(tabIds) ? moved : moved[0];
+    },
+    'tabs.discard': (_runtimeId, tabId) => {
+      const hit = findExtensionTab(tabId);
+      if (hit) hit.controller.discardTabView(hit.tab, 'extension');
+      return undefined;
+    },
+    'windows.getAll': (_runtimeId, query = {}) => {
+      const populate = Boolean(query && query.populate);
+      const out = [];
+      for (const controller of controllers) {
+        if (!controller || controller.incognito) continue;
+        if (!controller.win || controller.win.isDestroyed()) continue;
+        const win = extensionWindowFor(controller, populate);
+        if (win) out.push(win);
+      }
+      return out;
+    },
+    'windows.get': (_runtimeId, windowId, query = {}) => {
+      const controller = findWindowController(windowId);
+      return controller ? extensionWindowFor(controller, Boolean(query && query.populate)) : undefined;
+    },
+    'windows.getCurrent': (_runtimeId, query = {}) => {
+      const controller = focusedBrowserController();
+      return controller ? extensionWindowFor(controller, Boolean(query && query.populate)) : undefined;
+    },
+    'windows.getLastFocused': (_runtimeId, query = {}) => {
+      const controller = focusedBrowserController();
+      return controller ? extensionWindowFor(controller, Boolean(query && query.populate)) : undefined;
+    },
+    'windows.create': (_runtimeId, createData = {}) => {
+      const controller = createBrowserWindow({
+        initialUrl: createData.url ? String(createData.url) : undefined,
+        incognito: false,
+      });
+      try {
+        const bounds = controller.win.getBounds();
+        const patch = {};
+        if (typeof createData.left === 'number') patch.x = createData.left;
+        if (typeof createData.top === 'number') patch.y = createData.top;
+        if (typeof createData.width === 'number') patch.width = createData.width;
+        if (typeof createData.height === 'number') patch.height = createData.height;
+        if (Object.keys(patch).length) controller.win.setBounds({ ...bounds, ...patch });
+        if (createData.focused === true) { controller.win.show(); controller.win.focus(); }
+        if (createData.state === 'maximized') controller.win.maximize();
+        else if (createData.state === 'minimized') controller.win.minimize();
+        else if (createData.state === 'fullscreen') controller.win.setFullScreen(true);
+      } catch { /* bounds best effort */ }
+      return extensionWindowFor(controller, true);
+    },
+    'windows.update': (_runtimeId, windowId, updateInfo = {}) => {
+      const controller = findWindowController(windowId);
+      if (!controller) throw new Error('No window with id: ' + windowId);
+      try {
+        const patch = {};
+        if (typeof updateInfo.left === 'number') patch.x = updateInfo.left;
+        if (typeof updateInfo.top === 'number') patch.y = updateInfo.top;
+        if (typeof updateInfo.width === 'number') patch.width = updateInfo.width;
+        if (typeof updateInfo.height === 'number') patch.height = updateInfo.height;
+        if (Object.keys(patch).length) {
+          const bounds = controller.win.getBounds();
+          controller.win.setBounds({ ...bounds, ...patch });
+        }
+        if (updateInfo.state === 'maximized') controller.win.maximize();
+        else if (updateInfo.state === 'minimized') controller.win.minimize();
+        else if (updateInfo.state === 'fullscreen') controller.win.setFullScreen(true);
+        else if (updateInfo.state === 'normal') {
+          if (controller.win.isMaximized()) controller.win.unmaximize();
+          if (controller.win.isMinimized()) controller.win.restore();
+          if (controller.win.isFullScreen()) controller.win.setFullScreen(false);
+        }
+        if (updateInfo.focused === true) { controller.win.show(); controller.win.focus(); }
+      } catch { /* ignore */ }
+      return extensionWindowFor(controller, false);
+    },
+    'windows.remove': (_runtimeId, windowId) => {
+      const controller = findWindowController(windowId);
+      if (!controller) throw new Error('No window with id: ' + windowId);
+      try { controller.win.close(); } catch { /* ignore */ }
+      return undefined;
+    },
+    'scripting.executeScript': async (runtimeId, injection = {}) => {
+      const target = injection && injection.target ? injection.target : {};
+      const hit = findExtensionTab(target.tabId);
+      if (!hit || !hit.tab.wc || hit.tab.wc.isDestroyed()) return [];
+      const wc = hit.tab.wc;
+      let code = '';
+      if (typeof injection.funcSource === 'string' && injection.funcSource) {
+        let argsJson = '[]';
+        try { argsJson = JSON.stringify(Array.isArray(injection.args) ? injection.args : []); } catch { argsJson = '[]'; }
+        code = '(' + injection.funcSource + ').apply(null, ' + argsJson + ')';
+      } else if (Array.isArray(injection.files) && injection.files.length) {
+        const chunks = readExtensionInjectionFiles(runtimeId, injection.files);
+        if (chunks.length) code = chunks.join('\n;\n');
+      }
+      if (!code) return [];
+      const frames = framesForExtensionInjection(wc, target);
+      const results = [];
+      const main = wc.mainFrame;
+      for (const frame of frames) {
+        const frameId = frame === main ? 0 : (Number(frame.frameTreeNodeId) || 0);
+        try {
+          const result = await promiseWithTimeout(frame.executeJavaScript(code, true), 3000, undefined);
+          results.push({ frameId, result: result === undefined ? null : result });
+        } catch {
+          results.push({ frameId, result: null });
+        }
+      }
+      return results;
+    },
+    'scripting.insertCSS': async (runtimeId, injection = {}) => {
+      const target = injection && injection.target ? injection.target : {};
+      const hit = findExtensionTab(target.tabId);
+      if (!hit || !hit.tab.wc || hit.tab.wc.isDestroyed()) return undefined;
+      const wc = hit.tab.wc;
+      const parts = [];
+      if (typeof injection.css === 'string' && injection.css) parts.push(injection.css);
+      if (Array.isArray(injection.files) && injection.files.length) {
+        parts.push(...readExtensionInjectionFiles(runtimeId, injection.files));
+      }
+      const css = parts.join('\n');
+      if (!css) return undefined;
+      const frames = framesForExtensionInjection(wc, target);
+      const entries = [];
+      for (const frame of frames) {
+        const frameId = frame === wc.mainFrame ? 0 : (Number(frame.frameTreeNodeId) || 0);
+        try {
+          if (frame === wc.mainFrame) {
+            const key = await promiseWithTimeout(wc.insertCSS(css, { cssOrigin: 'user' }), 2500, null);
+            if (key) entries.push({ frameId, css, key });
+          } else {
+            const styleCode = '(function(){var s=document.createElement("style");s.setAttribute("data-rattle-ext-css","1");s.textContent=' + JSON.stringify(css) + ';(document.documentElement||document).appendChild(s);return "<style>";})()';
+            const key = await promiseWithTimeout(frame.executeJavaScript(styleCode, true), 1500, null);
+            if (key) entries.push({ frameId, css, key: null });
+          }
+        } catch { /* frame gone */ }
+      }
+      if (entries.length) {
+        const tabKey = getExtensionTabId(hit.controller, hit.tab);
+        let list = extensionInsertedCss.get(tabKey);
+        if (!list) { list = []; extensionInsertedCss.set(tabKey, list); }
+        list.push(...entries);
+        if (list.length > 200) list.splice(0, list.length - 200);
+      }
+      return undefined;
+    },
+    'scripting.removeCSS': async (runtimeId, injection = {}) => {
+      const target = injection && injection.target ? injection.target : {};
+      const hit = findExtensionTab(target.tabId);
+      if (!hit || !hit.tab.wc || hit.tab.wc.isDestroyed()) return undefined;
+      const wc = hit.tab.wc;
+      const parts = [];
+      if (typeof injection.css === 'string' && injection.css) parts.push(injection.css);
+      if (Array.isArray(injection.files) && injection.files.length) {
+        parts.push(...readExtensionInjectionFiles(runtimeId, injection.files));
+      }
+      const css = parts.join('\n');
+      const tabKey = getExtensionTabId(hit.controller, hit.tab);
+      const list = extensionInsertedCss.get(tabKey) || [];
+      const remaining = [];
+      for (const entry of list) {
+        const matches = !css || entry.css === css;
+        if (!matches) { remaining.push(entry); continue; }
+        try {
+          if (entry.key) await promiseWithTimeout(wc.removeInsertedCSS(entry.key), 1500, undefined);
+          else if (wc.mainFrame) {
+            const code = '(function(){for(const s of document.querySelectorAll("style[data-rattle-ext-css]")){if(s.textContent===' + JSON.stringify(entry.css) + ')s.remove();}return true;})()';
+            await promiseWithTimeout(wc.mainFrame.executeJavaScript(code, true), 1200, undefined);
+          }
+        } catch { /* ignore */ }
+      }
+      if (remaining.length) extensionInsertedCss.set(tabKey, remaining);
+      else extensionInsertedCss.delete(tabKey);
+      return undefined;
+    },
+    'scripting.getRegisteredContentScripts': (_runtimeId, filter = {}) => {
+      const runtimeId = String(_runtimeId || '');
+      const list = extensionRegisteredScripts.get(runtimeId) || [];
+      const ids = filter && Array.isArray(filter.ids) ? new Set(filter.ids.map(String)) : null;
+      return list.filter((script) => !ids || ids.has(script.id)).map((script) => ({ ...script }));
+    },
+    'scripting.registerContentScripts': (_runtimeId, scripts = []) => {
+      const runtimeId = String(_runtimeId || '');
+      const list = (extensionRegisteredScripts.get(runtimeId) || []).slice();
+      for (const raw of scripts) {
+        const script = normalizeRegisteredContentScript(raw);
+        if (!script) continue;
+        const index = list.findIndex((item) => item.id === script.id);
+        if (index >= 0) list[index] = script;
+        else list.push(script);
+      }
+      extensionRegisteredScripts.set(runtimeId, list);
+      return undefined;
+    },
+    'scripting.unregisterContentScripts': (_runtimeId, filter = {}) => {
+      const runtimeId = String(_runtimeId || '');
+      let list = extensionRegisteredScripts.get(runtimeId) || [];
+      const ids = filter && Array.isArray(filter.ids) ? new Set(filter.ids.map(String)) : null;
+      if (ids) list = list.filter((script) => !ids.has(script.id));
+      else list = [];
+      if (list.length) extensionRegisteredScripts.set(runtimeId, list);
+      else extensionRegisteredScripts.delete(runtimeId);
+      return undefined;
+    },
+    'scripting.updateContentScripts': (_runtimeId, scripts = []) => {
+      const runtimeId = String(_runtimeId || '');
+      const list = (extensionRegisteredScripts.get(runtimeId) || []).slice();
+      for (const raw of scripts) {
+        const script = normalizeRegisteredContentScript(raw);
+        if (!script) continue;
+        const index = list.findIndex((item) => item.id === script.id);
+        if (index >= 0) list[index] = script;
+        else list.push(script);
+      }
+      extensionRegisteredScripts.set(runtimeId, list);
+      return undefined;
+    },
+    'downloads.download': () => undefined,
+    'downloads.search': (_runtimeId, query = {}) => {
+      const data = store && store.data && store.data.downloads ? store.data.downloads : [];
+      let list = data.slice();
+      if (query && query.id != null) {
+        const recordId = resolveExtensionDownloadRecordId(query.id);
+        list = list.filter((entry) => entry.id === recordId);
+      }
+      if (query && query.state) list = list.filter((entry) => extensionDownloadChromeState(entry.state) === query.state);
+      if (query && typeof query.limit === 'number') list = list.slice(0, Math.max(0, query.limit));
+      return list.map(extensionDownloadItem);
+    },
+    'downloads.cancel': (_runtimeId, id) => {
+      const record = findRecord(id);
+      return record ? extensionDownloadAction('cancel', { id: record.id }) : undefined;
+    },
+    'downloads.pause': (_runtimeId, id) => {
+      const record = findRecord(id);
+      return record ? extensionDownloadAction('pause', { id: record.id }) : undefined;
+    },
+    'downloads.resume': (_runtimeId, id) => {
+      const record = findRecord(id);
+      return record ? extensionDownloadAction('resume', { id: record.id }) : undefined;
+    },
+    'downloads.open': (_runtimeId, id) => {
+      const record = findRecord(id);
+      return record ? extensionDownloadAction('open', { id: record.id }) : undefined;
+    },
+    'downloads.show': (_runtimeId, id) => {
+      const record = findRecord(id);
+      return record ? extensionDownloadAction('show', { id: record.id }) : undefined;
+    },
+    'downloads.removeFile': async (_runtimeId, id) => {
+      const record = findRecord(id);
+      if (record && record.path) { try { await fs.promises.unlink(record.path); } catch { /* ignore */ } }
+      return undefined;
+    },
+    'downloads.erase': (_runtimeId, query = {}) => {
+      const data = store && store.data && store.data.downloads ? store.data.downloads : [];
+      const erased = [];
+      for (const entry of data.slice()) {
+        if (query && query.id != null) {
+          const recordId = resolveExtensionDownloadRecordId(query.id);
+          if (entry.id !== recordId) continue;
+        }
+        if (query && query.state && extensionDownloadChromeState(entry.state) !== query.state) continue;
+        if (entry.state === 'progressing') continue;
+        emitExtensionDownloadErased(entry);
+        erased.push(extensionDownloadId(entry.id));
+        if (store) store.removeDownload(entry.id);
+      }
+      return erased;
+    },
+    'downloads.setShelfEnabled': () => undefined,
+    'downloads.getFileIcon': () => '',
+  };
 }
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)
@@ -774,6 +1653,7 @@ function ensureSession(partition) {
         console.warn('[adblock] could not install DNR engine:', error && error.message ? error.message : error);
       }
     }
+    installExtensionWorkerBridge(ses);
     let cookieFlushTimer = null;
     let lastCookieFlushAt = 0;
     let cookieFlushDirty = false;
@@ -1157,12 +2037,16 @@ function handleWillDownload(ses, event, item, webContents) {
   const record = controller
     ? controller.registerDownload(base)
     : store.addDownload(base);
+  if (!controller) emitExtensionDownloadCreated(record);
   const id = record.id;
   activeDownloadItems.set(id, item);
   const update = (patch) => {
     if (controller) controller.updateDownload(id, patch);
     else {
+      const before = store.data.downloads.find((entry) => entry.id === id);
+      const snapshot = before ? { ...before } : null;
       store.updateDownload(id, patch);
+      if (snapshot) emitExtensionDownloadChanged(snapshot, patch);
       broadcastState();
       broadcastInternalData();
     }
@@ -1897,6 +2781,9 @@ function startChromeWatcher() {
 let heavyExtensionController = null;
 let heavyExtensionsRequestedEarly = false;
 const heavyExtensionIds = new Set();
+// A broken/slow extension must never leave a navigation spinner hanging.
+const EXTENSION_LOAD_TIMEOUT_MS = 4000;
+const HEAVY_EXTENSION_WAIT_TIMEOUT_MS = 4500;
 
 function heavyExtensionsReady() {
   return Boolean(heavyExtensionController && heavyExtensionController.ready);
@@ -1908,7 +2795,7 @@ function ensureHeavyExtensionsLoaded(reason) {
   return null;
 }
 
-async function awaitHeavyExtensionsLoaded(reason) {
+async function awaitHeavyExtensionsLoaded(reason, timeoutMs = HEAVY_EXTENSION_WAIT_TIMEOUT_MS) {
   let controller = heavyExtensionController;
   if (!controller) {
     // Extension restore begins shortly after the shell reports ready; wait
@@ -1918,7 +2805,39 @@ async function awaitHeavyExtensionsLoaded(reason) {
       controller = heavyExtensionController;
     }
   }
-  if (controller) await controller.ensure(reason);
+  if (!controller) return false;
+  let timer = null;
+  try {
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), Math.max(1, timeoutMs));
+      if (timer.unref) timer.unref();
+    });
+    const finished = Promise.resolve()
+      .then(() => controller.ensure(reason))
+      .then(() => true, (error) => {
+        console.warn('[extensions] deferred extension load failed:', error && error.message ? error.message : error);
+        return false;
+      });
+    const ready = await Promise.race([finished, timeout]);
+    if (!ready) {
+      console.warn('[extensions] deferred extensions did not finish in time; loading page anyway');
+    }
+    return Boolean(ready);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function runAfterHeavyExtensions(reason, run) {
+  // Always run the continuation, even if the extension promise rejects or
+  // times out, so a page navigation can never be left stuck loading.
+  return awaitHeavyExtensionsLoaded(reason).then(run, run);
+}
+
+function bumpTabNavToken(tab) {
+  if (!tab) return 0;
+  tab.navToken = (tab.navToken || 0) + 1;
+  return tab.navToken;
 }
 
 function targetNeedsHeavyExtensions(targetUrl) {
@@ -1966,6 +2885,40 @@ function extensionStartupWeight(ext) {
   return 0;
 }
 
+function findChromeExtensionSource(id) {
+  if (!id) return '';
+  try {
+    const root = path.join(getChromeImportTools().defaultChromeUserDataDir(), 'Default', 'Extensions', String(id));
+    const versions = fs.readdirSync(root)
+      .filter((name) => /^\d+(?:\.\d+)+/.test(name) && fs.existsSync(path.join(root, name, 'manifest.json')))
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    return versions.length ? path.join(root, versions[0]) : '';
+  } catch {
+    return '';
+  }
+}
+
+// Verify the installed extension files before handing them to Electron. If a
+// previous same-version Chrome update left a stale loader/script behind, repair
+// the directory from Chrome's copy before loadExtension can fail to register
+// the service worker.
+function ensureExtensionFilesHealthy(ext) {
+  try {
+    const files = require('./extension-files');
+    if (files.verifyExtensionFiles(ext.path)) return false;
+    const source = findChromeExtensionSource(ext.id || ext.runtimeId);
+    if (!source) return false;
+    console.warn(`[extensions] repairing ${ext.name || ext.id} files from Chrome`);
+    files.replaceDirFromSource(source, ext.path);
+    const stamp = files.sourceDirStamp(source);
+    if (stamp) ext.sourceStamp = stamp;
+    return true;
+  } catch (error) {
+    console.warn('[extensions] file check failed:', error && error.message ? error.message : error);
+    return false;
+  }
+}
+
 async function restorePersistedExtensions() {
   if (!store) return;
   const ses = session.fromPartition(PERSIST_PARTITION);
@@ -1977,10 +2930,51 @@ async function restorePersistedExtensions() {
   }
   let changed = false;
   const loadOne = async (ext) => {
+    let loadTimer = null;
     try {
       if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) throw new Error('manifest.json is missing');
+      if (ensureExtensionFilesHealthy(ext)) changed = true;
       prepareExtensionForLoad(ext.path);
-      const loaded = await ses.loadExtension(ext.path, { allowFileAccess: true });
+      // Chrome-profile sync may have loaded this extension while startup was
+      // still restoring. Reuse the loaded instance instead of failing with a
+      // duplicate load or starting its worker twice.
+      let loaded = null;
+      try {
+        const current = ses.extensions && typeof ses.extensions.getAllExtensions === 'function'
+          ? ses.extensions.getAllExtensions()
+          : [];
+        loaded = current.find((item) => item && (
+          (ext.runtimeId && item.id === ext.runtimeId)
+          || item.id === ext.id
+          || (item.path && path.resolve(item.path) === path.resolve(ext.path))
+        )) || null;
+      } catch { loaded = null; }
+      if (!loaded) {
+        const loadPromise = ses.loadExtension(ext.path, { allowFileAccess: true });
+        const timeout = new Promise((_, reject) => {
+          loadTimer = setTimeout(() => {
+            const error = new Error(`timed out after ${EXTENSION_LOAD_TIMEOUT_MS} ms`);
+            error.rattleTimeout = true;
+            reject(error);
+          }, EXTENSION_LOAD_TIMEOUT_MS);
+          if (loadTimer.unref) loadTimer.unref();
+        });
+        try {
+          loaded = await Promise.race([loadPromise, timeout]);
+        } catch (error) {
+          if (error && error.rattleTimeout) {
+            console.warn(`[extensions] could not restore ${ext.name || ext.id}: ${error.message}`);
+            // Keep the extension enabled; let a late completion register its
+            // rules instead of permanently disabling it for a slow disk/start.
+            loadPromise.then((lateLoaded) => {
+              if (!lateLoaded) return;
+              try { dnrRegisterExtension(ext.path, lateLoaded, ext); } catch { /* ignore */ }
+            }).catch(() => {});
+            return;
+          }
+          throw error;
+        }
+      }
       if (loaded && loaded.id && ext.runtimeId !== loaded.id) {
         ext.runtimeId = loaded.id;
         changed = true;
@@ -1990,15 +2984,11 @@ async function restorePersistedExtensions() {
       console.warn(`[extensions] could not restore ${ext.name || ext.id}:`, error.message);
       ext.enabled = false;
       changed = true;
+    } finally {
+      if (loadTimer) clearTimeout(loadTimer);
     }
   };
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  for (const ext of light) {
-    await loadOne(ext);
-    // Let the main process service UI/IPC work between extension inits instead
-    // of running every loadExtension/DNR registration back-to-back.
-    await sleep(35);
-  }
+  let lightLoadPromise = Promise.resolve();
   if (heavy.length) {
     // Register the native DNR rule data for heavy blockers before loading the
     // extension itself. This keeps ad/tracker blocking ready while their large
@@ -2006,6 +2996,7 @@ async function restorePersistedExtensions() {
     for (const ext of heavy) {
       try {
         if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) throw new Error('manifest.json is missing');
+        if (ensureExtensionFilesHealthy(ext)) changed = true;
         prepareExtensionForLoad(ext.path);
         dnrRegisterExtension(ext.path, null, ext);
         heavyExtensionIds.add(ext.runtimeId || ext.id);
@@ -2024,11 +3015,17 @@ async function restorePersistedExtensions() {
         started = true;
         startPromise = (async () => {
           try {
-            for (const ext of usableHeavy) {
-              if (!ext.enabled) continue;
-              heavyExtensionIds.add(ext.runtimeId || ext.id);
-              await loadOne(ext);
-            }
+            const toLoad = usableHeavy
+              .map((ext) => (store.data.extensions || []).find((item) => item && item.id === ext.id) || ext)
+              .filter((ext) => ext.enabled);
+            for (const ext of toLoad) heavyExtensionIds.add(ext.runtimeId || ext.id);
+            // Light workers and both blockers load together so the first page
+            // waits for one parallel extension setup round-trip, not four
+            // sequential ones.
+            await Promise.all([
+              lightLoadPromise.catch(() => {}),
+              ...toLoad.map((ext) => loadOne(ext)),
+            ]);
             if (changed) store.save();
           } catch (error) {
             console.warn('[extensions] deferred extension load failed:', error && error.message ? error.message : error);
@@ -2038,18 +3035,32 @@ async function restorePersistedExtensions() {
         })();
         return startPromise;
       };
-      heavyExtensionController = { ready: false, ensure: (reason) => start(reason) };
+      heavyExtensionController = {
+        ready: false,
+        ensure: (reason) => start(reason),
+        deferredIds: new Set(usableHeavy.flatMap((ext) => [ext.id, ext.runtimeId].filter(Boolean))),
+      };
+      // Load the lightweight extensions concurrently; previously the 35 ms
+      // spacing made the heavy controller wait ~400 ms before it even existed.
+      lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
       if (heavyExtensionsRequestedEarly) {
         heavyExtensionsRequestedEarly = false;
         start('early');
       }
+      await lightLoadPromise;
+      if (changed) store.save();
     } else {
+      lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
+      await lightLoadPromise;
+      if (changed) store.save();
       heavyExtensionController = { ready: true, ensure: async () => {} };
     }
   } else {
+    lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
+    await lightLoadPromise;
+    if (changed) store.save();
     heavyExtensionController = { ready: true, ensure: async () => {} };
   }
-  if (changed) store.save();
 }
 
 function prewarmFavicons() {
@@ -2325,8 +3336,19 @@ class BrowserWindowController {
       this.layout();
       this.notifyState();
     });
-    this.win.on('focus', () => this.notifyState());
-    this.win.on('blur', () => this.notifyState());
+    this.win.on('focus', () => {
+      this.notifyState();
+      broadcastExtensionEvent('windows.onFocusChanged', this.id);
+    });
+    this.win.on('blur', () => {
+      this.notifyState();
+      let anotherFocused = false;
+      try {
+        const focused = BrowserWindow.getFocusedWindow();
+        if (focused && focused !== this.win) anotherFocused = true;
+      } catch { /* ignore */ }
+      if (!anotherFocused) broadcastExtensionEvent('windows.onFocusChanged', -1);
+    });
     this.win.on('close', () => {
       this.persistSessionNow({ immediate: true });
     });
@@ -2345,11 +3367,19 @@ class BrowserWindowController {
       this._omniboxReclaimTimer = null;
       this._memoryTimer = null;
       for (const tab of this.tabs.values()) {
+        try {
+          const extId = getExtensionTabId(this, tab);
+          broadcastExtensionEvent('tabs.onRemoved', extId, { windowId: this.id, isWindowClosing: true });
+          extensionInsertedCss.delete(extId);
+          clearTabRegisteredScriptState(extId);
+          removeExtensionTabMapping(tab);
+        } catch { /* ignore */ }
         if (tab.wc) {
           tabRegistry.delete(tab.wc.id);
           try { tab.view.webContents.close(); } catch { /* ignore */ }
         }
       }
+      broadcastExtensionEvent('windows.onRemoved', this.id);
       this.tabs.clear();
       this.tabOrder = [];
       this.activeTabId = null;
@@ -2831,6 +3861,9 @@ class BrowserWindowController {
       this.ensureTabView(tab, { initialLoad: true });
     }
     this.scheduleSessionSave();
+    try {
+      broadcastExtensionEvent('tabs.onCreated', extensionTabFor(this, tab));
+    } catch { /* ignore */ }
 
     if (activate || !this.activeTabId) {
       const shouldFocusOmnibox = focusOmnibox == null ? false : focusOmnibox;
@@ -2924,6 +3957,7 @@ class BrowserWindowController {
     const target = tab.error
       ? formatErrorUrl(tab.error)
       : normalizeForLoad(tab.actualUrl || tab.targetUrl || 'rattle://newtab/');
+    const token = bumpTabNavToken(tab);
     let threat = null;
     if (/^https?:\/\//i.test(target) && !this.safetyBypass.has(target)) {
       threat = safetyThreatFor(target);
@@ -2937,7 +3971,7 @@ class BrowserWindowController {
     tab.zoom = savedZoom;
     try { wc.setZoomFactor(savedZoom); } catch { /* ignore */ }
     const startLoad = () => {
-      if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed()) return;
+      if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed() || tab.navToken !== token) return;
       // Restore back/forward history when a discarded tab is woken up. Only the
       // lightweight URL/title entries are kept; pageState blobs are dropped so a
       // sleeping tab holds almost no memory.
@@ -2957,14 +3991,19 @@ class BrowserWindowController {
         }
       } else {
         tab.discardedHistory = null;
-        try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
+        try {
+          const pending = wc.loadURL(target);
+          if (pending && typeof pending.catch === 'function') pending.catch(() => { /* did-fail-load handles it */ });
+        } catch {
+          tab.isLoading = false;
+          this.notifyState();
+        }
       }
     };
     if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
-      const token = (tab.navToken = (tab.navToken || 0) + 1);
-      awaitHeavyExtensionsLoaded('navigation').then(() => {
+      runAfterHeavyExtensions('navigation', () => {
         if (tab.wc === wc && tab.navToken === token) startLoad();
-      }).catch(() => {});
+      });
       return tab;
     }
     startLoad();
@@ -3122,6 +4161,13 @@ class BrowserWindowController {
       // which would steal focus back from the omnibox a few milliseconds after a
       // new tab opens. When the omnibox is the intended target, don't focus the view.
       if (!options.focusOmnibox) this.focusActive();
+      if (changed) {
+        try {
+          const extTabId = getExtensionTabId(this, tab);
+          broadcastExtensionEvent('tabs.onActivated', { tabId: extTabId, windowId: this.id });
+          broadcastExtensionEvent('tabs.onHighlighted', { windowId: this.id, tabIds: [extTabId] });
+        } catch { /* ignore */ }
+      }
     }
 
     this.notifyState();
@@ -3145,8 +4191,15 @@ class BrowserWindowController {
     if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
     const index = this.tabOrder.indexOf(id);
     const wasActive = this.activeTabId === id;
+    const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
+    removeExtensionTabMapping(tab);
+    extensionInsertedCss.delete(extTabId);
+    clearTabRegisteredScriptState(extTabId);
+    try {
+      broadcastExtensionEvent('tabs.onRemoved', extTabId, { windowId: this.id, isWindowClosing: this.tabOrder.length === 0 && this.closingWindow });
+    } catch { /* ignore */ }
     if (tab.wc) tabRegistry.delete(tab.wc.id);
     if (tab.view) {
       try { this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }
@@ -3189,6 +4242,16 @@ class BrowserWindowController {
     order.splice(target, 0, id);
     this.scheduleSessionSave();
     this.notifyState();
+    if (from !== target) {
+      try {
+        broadcastExtensionEvent('tabs.onMoved', {
+          tabId: getExtensionTabId(this, tab),
+          windowId: this.id,
+          fromIndex: from,
+          toIndex: target,
+        });
+      } catch { /* ignore */ }
+    }
   }
 
   setPinned(id, pinned) {
@@ -3204,6 +4267,7 @@ class BrowserWindowController {
     }
     this.scheduleSessionSave();
     this.notifyState();
+    try { emitExtensionTabUpdated(this, tab, { pinned: Boolean(pinned) }); } catch { /* ignore */ }
   }
 
   duplicateTab(id) {
@@ -3302,24 +4366,36 @@ class BrowserWindowController {
     tab.targetUrl = target;
     tab.actualUrl = target;
     tab.url = displayUrl != null ? displayUrl : urlTools.toDisplayUrl(target);
+    const token = bumpTabNavToken(tab);
     tab.isLoading = true;
     this.notifyState();
     if (!tab.wc) this.ensureTabView(tab, { initialLoad: false });
-    if (!tab.wc) return;
-    if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
-      const token = (tab.navToken = (tab.navToken || 0) + 1);
-      const wc = tab.wc;
-      awaitHeavyExtensionsLoaded('navigation').then(() => {
-        if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token) return;
-        try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
-      }).catch(() => {});
+    if (!tab.wc) {
+      tab.isLoading = false;
+      this.notifyState();
       return;
     }
-    tab.wc.loadURL(target).catch(() => { /* did-fail-load handles it */ });
+    const wc = tab.wc;
+    const loadTarget = () => {
+      if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token || wc.isDestroyed()) return;
+      try {
+        const pending = wc.loadURL(target);
+        if (pending && typeof pending.catch === 'function') pending.catch(() => { /* did-fail-load handles it */ });
+      } catch {
+        tab.isLoading = false;
+        this.notifyState();
+      }
+    };
+    if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
+      runAfterHeavyExtensions('navigation', loadTarget);
+      return;
+    }
+    loadTarget();
   }
 
   showSafetyWarning(tab, unsafeUrl, threat) {
     if (!tab) return;
+    bumpTabNavToken(tab);
     if (!tab.wc) this.ensureTabView(tab, { initialLoad: false });
     this.cancelOmniboxFocusReclaim();
     if (tab === this.activeTab()) this.sendToShell({ type: 'ui:blur-omnibox' });
@@ -3334,7 +4410,19 @@ class BrowserWindowController {
     tab.title = 'Security warning';
     tab.isLoading = true;
     this.notifyState();
-    if (tab.wc) tab.wc.loadURL(warningUrl).catch(() => { /* ignore */ });
+    if (tab.wc) {
+      try {
+        tab.wc.loadURL(warningUrl).catch(() => {
+          if (this.tabs.has(tab.id)) {
+            tab.isLoading = false;
+            this.notifyState();
+          }
+        });
+      } catch {
+        tab.isLoading = false;
+        this.notifyState();
+      }
+    }
   }
 
   navigateTabResolved(tab, resolution) {
@@ -3352,12 +4440,18 @@ class BrowserWindowController {
 
   goBack() {
     const tab = this.activeTab();
-    if (tab && tab.wc && tab.canGoBack) tab.wc.navigationHistory.goBack();
+    if (tab && tab.wc && tab.canGoBack) {
+      bumpTabNavToken(tab);
+      tab.wc.navigationHistory.goBack();
+    }
   }
 
   goForward() {
     const tab = this.activeTab();
-    if (tab && tab.wc && tab.canGoForward) tab.wc.navigationHistory.goForward();
+    if (tab && tab.wc && tab.canGoForward) {
+      bumpTabNavToken(tab);
+      tab.wc.navigationHistory.goForward();
+    }
   }
 
   reloadTab(tab, ignoreCache = false) {
@@ -3371,13 +4465,21 @@ class BrowserWindowController {
       this.notifyState();
       return;
     }
+    bumpTabNavToken(tab);
     if (ignoreCache) tab.wc.reloadIgnoringCache();
     else tab.wc.reload();
   }
 
   stopLoading() {
     const tab = this.activeTab();
-    if (tab && tab.wc) tab.wc.stop();
+    if (!tab) return;
+    // Cancel any deferred navigation still waiting on extension restore.
+    bumpTabNavToken(tab);
+    tab.isLoading = false;
+    if (tab.wc) {
+      try { tab.wc.stop(); } catch { /* ignore */ }
+    }
+    this.notifyState();
   }
 
   syncNav(tab) {
@@ -3598,15 +4700,20 @@ class BrowserWindowController {
     const record = store.addDownload(base);
     this.notifyState();
     broadcastInternalData();
+    emitExtensionDownloadCreated(record);
     return record;
   }
 
   updateDownload(id, patch) {
+    let before = null;
     if (this.incognito) {
       const item = this.incognitoDownloads.find((entry) => entry.id === id);
       if (item) Object.assign(item, patch);
     } else {
+      const existing = store.data.downloads.find((entry) => entry.id === id);
+      if (existing) before = { ...existing };
       store.updateDownload(id, patch);
+      if (before) emitExtensionDownloadChanged(before, patch);
     }
     this.notifyState();
     const finalState = Boolean(patch && (patch.state === 'completed' || patch.state === 'blocked' || patch.state === 'cancelled' || patch.state === 'interrupted'));
@@ -3622,6 +4729,9 @@ class BrowserWindowController {
       if (this.incognito) {
         this.incognitoDownloads = this.incognitoDownloads.filter((entry) => entry.state === 'progressing');
       } else {
+        for (const entry of store.data.downloads) {
+          if (entry.state !== 'progressing') emitExtensionDownloadErased(entry);
+        }
         store.clearDownloads();
       }
       this.notifyState();
@@ -3650,7 +4760,10 @@ class BrowserWindowController {
       if (record.path && fs.existsSync(record.path)) shell.showItemInFolder(record.path);
     } else if (action === 'remove') {
       if (this.incognito) this.incognitoDownloads = this.incognitoDownloads.filter((entry) => entry.id !== payload.id);
-      else store.removeDownload(payload.id);
+      else {
+        emitExtensionDownloadErased(record);
+        store.removeDownload(payload.id);
+      }
     }
     this.notifyState();
     broadcastInternalData();
@@ -3678,6 +4791,7 @@ class BrowserWindowController {
       tab.title = title;
       if (!tab.showingError && !this.incognito) store.updateHistoryTitle(this.currentUrlFor(tab), title);
       this.notifyState();
+      emitExtensionTabUpdated(this, tab, { title });
     });
 
     wc.on('page-favicon-updated', (_event, favicons) => {
@@ -3688,6 +4802,7 @@ class BrowserWindowController {
         tab.favicon = favicon;
         this.scheduleSessionSave();
         this.notifyState();
+        emitExtensionTabUpdated(this, tab, { favIconUrl: favicon });
       }
       // Cache the site's real icon for history, bookmarks and shortcuts.
       if (!this.incognito) {
@@ -3701,12 +4816,29 @@ class BrowserWindowController {
     wc.on('did-start-loading', () => {
       tab.isLoading = true;
       this.notifyState();
+      emitExtensionTabUpdated(this, tab, { status: 'loading' });
     });
 
     wc.on('did-stop-loading', () => {
       tab.isLoading = false;
       this.syncNav(tab);
       this.notifyState();
+      emitExtensionTabUpdated(this, tab, { status: 'complete' });
+      if (/^https?:\/\//i.test(String(tab.actualUrl || tab.targetUrl || '')) && extensionRegisteredScripts.size) {
+        try {
+          const url = wc.getURL();
+          if (/^https?:\/\//i.test(url)) {
+            injectRegisteredContentScripts(this, tab, url, 'end').catch(() => {});
+            const idleTimer = setTimeout(() => {
+              extensionScriptInjectTimers.delete(`${getExtensionTabId(this, tab)}|idle|${url}`);
+              if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed()) return;
+              injectRegisteredContentScripts(this, tab, url, 'idle').catch(() => {});
+            }, 350);
+            if (idleTimer.unref) idleTimer.unref();
+            extensionScriptInjectTimers.set(`${getExtensionTabId(this, tab)}|idle|${url}`, idleTimer);
+          }
+        } catch { /* page went away */ }
+      }
       if (!this.incognito) {
         try {
           const currentUrl = wc.getURL();
@@ -3723,6 +4855,7 @@ class BrowserWindowController {
         tab.isLoading = true;
         this.syncNav(tab);
         this.notifyState();
+        emitExtensionTabUpdated(this, tab, { status: 'loading', url: String(url || '') });
       }
     });
 
@@ -3739,6 +4872,7 @@ class BrowserWindowController {
         tab.translatedLang = null;
         this.syncNav(tab);
         this.notifyState();
+        emitExtensionTabUpdated(this, tab, { url });
         return;
       }
       if (/^rattle:\/\/error\//i.test(url)) {
@@ -3747,6 +4881,7 @@ class BrowserWindowController {
         tab.isLoading = false;
         this.syncNav(tab);
         this.notifyState();
+        emitExtensionTabUpdated(this, tab, { url });
         return;
       }
       tab.showingError = false;
@@ -3767,6 +4902,7 @@ class BrowserWindowController {
       try { wc.setZoomFactor(savedZoom); } catch { /* ignore */ }
       tab.isLoading = false;
       tab.translatedLang = null;
+      if (/^https?:\/\//i.test(url)) resetRegisteredScriptInjectionForUrl(getExtensionTabId(this, tab), url);
       if (tab === this.activeTab()) {
         this.sendToShell({ type: 'ui:translate-state', state: { status: 'idle' } });
       }
@@ -3775,6 +4911,13 @@ class BrowserWindowController {
       this.recordVisit(tab);
       this.scheduleSessionSave();
       this.notifyState();
+      emitExtensionTabUpdated(this, tab, { url });
+      // Registered content scripts (chrome.scripting.registerContentScripts)
+      // are injected by the main process because Electron's extension runtime
+      // does not apply them.
+      if (/^https?:\/\//i.test(url) && extensionRegisteredScripts.size) {
+        injectRegisteredContentScripts(this, tab, url, 'start').catch(() => {});
+      }
     });
 
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
@@ -3786,11 +4929,26 @@ class BrowserWindowController {
       if (!this.incognito && /^https?:\/\//i.test(url)) store.updateHistoryTitle(url, tab.title);
       this.scheduleSessionSave();
       this.notifyState();
+      emitExtensionTabUpdated(this, tab, { url });
     });
 
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame) return;
-      if (errorCode === -3) return; // ERR_ABORTED
+      if (errorCode === -3) {
+        // ERR_ABORTED: a newer navigation owns the loading state; but if this
+        // tab was aborted without a replacement and the webContents stopped,
+        // clear the spinner instead of leaving it stuck forever.
+        const abortToken = tab.navToken;
+        const abortTimer = setTimeout(() => {
+          if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed()) return;
+          if (tab.navToken !== abortToken || !tab.isLoading) return;
+          try { if (wc.isLoading()) return; } catch { /* ignore */ }
+          tab.isLoading = false;
+          this.notifyState();
+        }, 250);
+        if (abortTimer.unref) abortTimer.unref();
+        return;
+      }
       if (/^rattle:\/\/(?:error|safe-browsing)\//i.test(validatedURL || '')) return;
       const failedUrl = tab.url && !/^chrome:\/\//i.test(tab.url) && !/^rattle:\/\//i.test(tab.url)
         ? tab.url
@@ -3905,10 +5063,10 @@ class BrowserWindowController {
       }
       if (targetNeedsHeavyExtensions(url) && !heavyExtensionsReady()) {
         event.preventDefault();
-        const token = (tab.navToken = (tab.navToken || 0) + 1);
-        awaitHeavyExtensionsLoaded('navigation').then(() => {
-          if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token) return;
-          const target = normalizeForLoad(url);
+        const token = bumpTabNavToken(tab);
+        const target = normalizeForLoad(url);
+        runAfterHeavyExtensions('navigation', () => {
+          if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token || wc.isDestroyed()) return;
           tab.error = null;
           tab.showingError = false;
           tab.showingSafety = false;
@@ -3918,8 +5076,14 @@ class BrowserWindowController {
           tab.url = urlTools.toDisplayUrl(target);
           tab.isLoading = true;
           this.notifyState();
-          try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
-        }).catch(() => {});
+          try {
+            const pending = wc.loadURL(target);
+            if (pending && typeof pending.catch === 'function') pending.catch(() => { /* did-fail-load handles it */ });
+          } catch {
+            tab.isLoading = false;
+            this.notifyState();
+          }
+        });
       }
     });
 
@@ -4573,6 +5737,10 @@ class BrowserWindowController {
   async getSuggestions(text) {
     const q = String(text || '').trim();
     if (!q) return { history: [], bookmarks: [], searches: [] };
+    // Typing in the omnibox is the strongest signal that a web navigation is
+    // about to happen. Start the deferred heavy blockers in parallel with
+    // typing/suggestions so the first page usually opens with no wait at all.
+    if (!heavyExtensionsReady()) ensureHeavyExtensionsLoaded('omnibox');
     const history = store.searchHistory(q, 5).map((item) => ({
       title: item.title,
       url: item.url,
@@ -5422,6 +6590,7 @@ class BrowserWindowController {
           target.muted = !target.muted;
           if (target.wc) target.wc.setAudioMuted(Boolean(target.muted));
           this.notifyState();
+          try { emitExtensionTabUpdated(this, target, { mutedInfo: { muted: Boolean(target.muted) } }); } catch { /* ignore */ }
         }
         break;
       }
@@ -5617,6 +6786,7 @@ function createBrowserWindow(options = {}) {
     } catch { /* preconnect is best effort */ }
   }
   const controller = new BrowserWindowController(options);
+  try { broadcastExtensionEvent('windows.onCreated', extensionWindowFor(controller, true)); } catch { /* ignore */ }
   if (options.initialUrl) {
     const originalBootstrap = controller.bootstrapTabs.bind(controller);
     controller.bootstrapTabs = (opts) => {

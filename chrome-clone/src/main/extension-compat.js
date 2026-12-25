@@ -19,6 +19,41 @@ const SHIM_FILES = {
     };
     return api;
   };
+  // Service-worker preloads expose the bridge through Electron's
+  // contextBridge. Depending on the Chromium version the isolated-world
+  // global is the worker global itself or a separate preload global, so also
+  // accept the preload IPC path via a tiny request/response shim when present.
+  const extBridge = (() => {
+    try {
+      if (typeof globalThis !== 'undefined' && globalThis.__rattleExtBridge) return globalThis.__rattleExtBridge;
+    } catch {}
+    try {
+      if (typeof self !== 'undefined' && self.__rattleExtBridge) return self.__rattleExtBridge;
+    } catch {}
+    return null;
+  })();
+  const invokeFallback = (method, args, fallback) => {
+    if (!extBridge) return Promise.resolve(fallback);
+    try { return extBridge.invoke(method, ...args).catch(() => fallback); }
+    catch { return Promise.resolve(fallback); }
+  };
+  const invokeCall = (method, args, callback, fallback) => {
+    const promise = invokeFallback(method, args, fallback);
+    if (typeof callback === 'function') {
+      promise.then((value) => {
+        try { callback(value); } catch (error) { console.error('[rattle-compat] callback failed:', method, error); }
+      });
+      return undefined;
+    }
+    return promise;
+  };
+  const bridgeEvent = (eventName) => {
+    const event = makeEvent();
+    if (extBridge) {
+      try { extBridge.on(eventName, (...args) => event._emit(...args)); } catch {}
+    }
+    return event;
+  };
 
   // webNavigation (missing in Electron for extensions)
   if (!chromeApi.webNavigation) {
@@ -64,13 +99,78 @@ const SHIM_FILES = {
     try { chromeApi.commands.onCommand = makeEvent(); } catch {}
   }
 
-  // scripting: keep native if present, otherwise provide safe async stubs.
+  // scripting: bridge to the real tab webContents when the worker bridge is
+  // available (Electron's native scripting API does not know Rattle's tab ids),
+  // otherwise keep native or safe async stubs. Registered content scripts are
+  // kept in-memory and injected on navigation from the main process.
   if (!chromeApi.scripting) {
     chromeApi.scripting = {
       executeScript (details, callback) { if (typeof callback === 'function') setTimeout(() => callback([]), 0); return Promise.resolve([]); },
       insertCSS (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
       removeCSS (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      getRegisteredContentScripts (filter, callback) {
+        const cb = typeof filter === 'function' ? filter : callback;
+        if (typeof cb === 'function') { setTimeout(() => cb([]), 0); return undefined; }
+        return Promise.resolve([]);
+      },
+      registerContentScripts (scripts, callback) {
+        if (typeof callback === 'function') { setTimeout(callback, 0); return undefined; }
+        return Promise.resolve();
+      },
+      unregisterContentScripts (filter, callback) {
+        if (typeof callback === 'function') { setTimeout(callback, 0); return undefined; }
+        return Promise.resolve();
+      },
+      updateContentScripts (scripts, callback) {
+        if (typeof callback === 'function') { setTimeout(callback, 0); return undefined; }
+        return Promise.resolve();
+      },
     };
+  }
+  if (extBridge && chromeApi.scripting) {
+    const scriptingApi = chromeApi.scripting;
+    const serializeInjection = (details) => {
+      const src = { target: (details && details.target) || {} };
+      if (!details || typeof details !== 'object') return src;
+      if (typeof details.css === 'string') src.css = details.css;
+      if (Array.isArray(details.files)) src.files = details.files.slice();
+      if (typeof details.func === 'function') src.funcSource = String(details.func);
+      if (Array.isArray(details.args)) {
+        try { src.args = JSON.parse(JSON.stringify(details.args)); } catch { src.args = []; }
+      }
+      if (details.world) src.world = details.world;
+      if (typeof details.injectImmediately === 'boolean') src.injectImmediately = details.injectImmediately;
+      return src;
+    };
+    try {
+      scriptingApi.executeScript = function (details, callback) {
+        return invokeCall('scripting.executeScript', [serializeInjection(details)], callback, []);
+      };
+      scriptingApi.insertCSS = function (details, callback) {
+        return invokeCall('scripting.insertCSS', [serializeInjection(details)], callback, undefined);
+      };
+      scriptingApi.removeCSS = function (details, callback) {
+        return invokeCall('scripting.removeCSS', [serializeInjection(details)], callback, undefined);
+      };
+      scriptingApi.getRegisteredContentScripts = function (filter, callback) {
+        let f = filter;
+        let cb = callback;
+        if (typeof filter === 'function') { cb = filter; f = {}; }
+        return invokeCall('scripting.getRegisteredContentScripts', [f || {}], cb, []);
+      };
+      scriptingApi.registerContentScripts = function (scripts, callback) {
+        return invokeCall('scripting.registerContentScripts', [Array.isArray(scripts) ? scripts : []], callback, undefined);
+      };
+      scriptingApi.unregisterContentScripts = function (filter, callback) {
+        let f = filter;
+        let cb = callback;
+        if (typeof filter === 'function') { cb = filter; f = {}; }
+        return invokeCall('scripting.unregisterContentScripts', [f || {}], cb, undefined);
+      };
+      scriptingApi.updateContentScripts = function (scripts, callback) {
+        return invokeCall('scripting.updateContentScripts', [Array.isArray(scripts) ? scripts : []], callback, undefined);
+      };
+    } catch { /* keep native scripting */ }
   }
 
   // offscreen / identity / idle: permissions Claude and others expect at boot.
@@ -107,13 +207,66 @@ const SHIM_FILES = {
     };
   }
   if (!chromeApi.alarms) {
+    const alarms = new Map();
+    const onAlarm = makeEvent();
+    const scheduleAlarm = (name, info) => {
+      const existing = alarms.get(name);
+      if (existing && existing._timer) clearTimeout(existing._timer);
+      const infoObj = info || {};
+      let delayMs = 60000;
+      if (typeof infoObj.when === 'number') delayMs = Math.max(0, infoObj.when - Date.now());
+      else if (typeof infoObj.delayInMinutes === 'number') delayMs = Math.max(0, infoObj.delayInMinutes) * 60000;
+      const period = typeof infoObj.periodInMinutes === 'number' && infoObj.periodInMinutes > 0 ? infoObj.periodInMinutes : undefined;
+      const alarm = { name, scheduledTime: Date.now() + delayMs, periodInMinutes: period };
+      const fire = () => {
+        const current = alarms.get(name);
+        if (!current || current !== alarm) return;
+        try { onAlarm._emit({ name, scheduledTime: alarm.scheduledTime, periodInMinutes: alarm.periodInMinutes }); } catch {}
+        if (alarm.periodInMinutes) {
+          const next = { name, scheduledTime: Date.now() + alarm.periodInMinutes * 60000, periodInMinutes: alarm.periodInMinutes };
+          alarms.set(name, next);
+          next._timer = setTimeout(fire, alarm.periodInMinutes * 60000);
+        } else {
+          alarms.delete(name);
+        }
+      };
+      alarm._timer = setTimeout(fire, delayMs);
+      alarms.set(name, alarm);
+    };
+    const publicAlarm = (alarm) => ({ name: alarm.name, scheduledTime: alarm.scheduledTime, periodInMinutes: alarm.periodInMinutes });
+    const finishAlarm = (callback, value) => {
+      if (typeof callback === 'function') { setTimeout(() => { try { callback(value); } catch {} }, 0); return undefined; }
+      return Promise.resolve(value);
+    };
     chromeApi.alarms = {
-      create () {},
-      clear () { return Promise.resolve(false); },
-      clearAll () { return Promise.resolve(false); },
-      get () { return Promise.resolve(null); },
-      getAll () { return Promise.resolve([]); },
-      onAlarm: makeEvent(),
+      create (nameOrInfo, maybeInfo, callback) {
+        const hasName = typeof nameOrInfo === 'string';
+        const name = hasName ? nameOrInfo : '';
+        const info = hasName ? (maybeInfo || {}) : (nameOrInfo || {});
+        const cb = hasName ? callback : maybeInfo;
+        scheduleAlarm(name, info);
+        return finishAlarm(cb, undefined);
+      },
+      clear (name, callback) {
+        const existing = alarms.get(name);
+        if (existing && existing._timer) clearTimeout(existing._timer);
+        const existed = alarms.delete(name);
+        return finishAlarm(callback, existed);
+      },
+      clearAll (callback) {
+        let existed = false;
+        for (const alarm of alarms.values()) { existed = true; if (alarm._timer) clearTimeout(alarm._timer); }
+        alarms.clear();
+        return finishAlarm(callback, existed);
+      },
+      get (name, callback) {
+        const alarm = alarms.get(name);
+        return finishAlarm(callback, alarm ? publicAlarm(alarm) : undefined);
+      },
+      getAll (callback) {
+        return finishAlarm(callback, [...alarms.values()].map(publicAlarm));
+      },
+      onAlarm,
     };
   }
   if (chromeApi.storage && !chromeApi.storage.session) {
@@ -136,120 +289,199 @@ const SHIM_FILES = {
       };
       chromeApi.storage.session = {
         get (keys, callback) {
+          if (extBridge) return invokeCall('storage.session.get', [keys], callback, {});
           const result = pickKeys(keys);
-          if (typeof callback === 'function') setTimeout(() => callback(result), 0);
+          if (typeof callback === 'function') { setTimeout(() => callback(result), 0); return undefined; }
           return Promise.resolve(result);
         },
         set (items, callback) {
+          if (extBridge) return invokeCall('storage.session.set', [items], callback, undefined);
           if (items && typeof items === 'object') Object.assign(sessionStore, items);
-          if (typeof callback === 'function') setTimeout(callback, 0);
+          if (typeof callback === 'function') { setTimeout(callback, 0); return undefined; }
           return Promise.resolve();
         },
         remove (keys, callback) {
+          if (extBridge) return invokeCall('storage.session.remove', [keys], callback, undefined);
           const list = Array.isArray(keys) ? keys : [keys];
           for (const key of list) delete sessionStore[key];
-          if (typeof callback === 'function') setTimeout(callback, 0);
+          if (typeof callback === 'function') { setTimeout(callback, 0); return undefined; }
           return Promise.resolve();
         },
         clear (callback) {
+          if (extBridge) return invokeCall('storage.session.clear', [], callback, undefined);
           for (const key of Object.keys(sessionStore)) delete sessionStore[key];
-          if (typeof callback === 'function') setTimeout(callback, 0);
+          if (typeof callback === 'function') { setTimeout(callback, 0); return undefined; }
           return Promise.resolve();
+        },
+        getBytesInUse (keys, callback) {
+          if (extBridge) return invokeCall('storage.session.getBytesInUse', [keys], callback, 0);
+          const bytes = JSON.stringify(pickKeys(keys)).length;
+          if (typeof callback === 'function') { setTimeout(() => callback(bytes), 0); return undefined; }
+          return Promise.resolve(bytes);
         },
       };
     } catch { /* keep native session storage */ }
   }
 
-  // tabs stubs missing in Electron (Electron omits chrome.tabs in extension
-  // service workers; extensions such as Claude call tabs.onCreated at startup).
+  // tabs: Electron omits chrome.tabs in extension service workers. Bridge the
+  // real Rattle tab model when the main-process bridge is available, with safe
+  // local fallbacks otherwise.
   if (!chromeApi.tabs) chromeApi.tabs = {};
   {
     const tabsApi = chromeApi.tabs;
-    const asyncTabMethod = (value, callback) => {
-      if (typeof callback === 'function') setTimeout(() => callback(value), 0);
-      return Promise.resolve(value);
+    const fallbackTab = (properties) => ({
+      id: -1, index: 0, windowId: 1, active: true, highlighted: true, pinned: false,
+      url: properties && properties.url, title: properties && properties.url, status: 'complete', groupId: -1,
+    });
+    tabsApi.query = function (queryInfo, callback) {
+      let query = {};
+      let cb = callback;
+      if (typeof queryInfo === 'function') cb = queryInfo;
+      else if (queryInfo && typeof queryInfo === 'object') query = queryInfo;
+      return invokeCall('tabs.query', [query], cb, []);
     };
-    if (typeof tabsApi.create !== 'function') {
-      tabsApi.create = function (properties, callback) {
-        const tab = { id: -1, index: 0, windowId: 1, active: true, pinned: false, url: properties && properties.url, title: properties && properties.url, status: 'loading' };
-        return asyncTabMethod(tab, callback);
-      };
-    }
-    for (const [method, value] of [['remove', undefined], ['reload', undefined], ['goBack', undefined], ['goForward', undefined], ['highlight', undefined], ['move', undefined], ['update', null], ['get', null], ['getCurrent', null], ['query', []], ['sendMessage', undefined], ['executeScript', undefined], ['insertCSS', undefined], ['removeCSS', undefined], ['captureVisibleTab', undefined], ['discard', undefined]]) {
+    tabsApi.get = function (tabId, callback) {
+      return invokeCall('tabs.get', [tabId], callback, undefined);
+    };
+    tabsApi.getCurrent = function (callback) {
+      return invokeCall('tabs.getCurrent', [], callback, undefined);
+    };
+    tabsApi.create = function (properties, callback) {
+      return invokeCall('tabs.create', [properties || {}], callback, fallbackTab(properties));
+    };
+    tabsApi.update = function (tabId, updateProperties, callback) {
+      return invokeCall('tabs.update', [tabId, updateProperties || {}], callback, undefined);
+    };
+    tabsApi.remove = function (tabIds, callback) {
+      return invokeCall('tabs.remove', [tabIds], callback, undefined);
+    };
+    tabsApi.reload = function (tabId, reloadProperties, callback) {
+      let props = {};
+      let cb = callback;
+      if (typeof reloadProperties === 'function') cb = reloadProperties;
+      else if (reloadProperties && typeof reloadProperties === 'object') props = reloadProperties;
+      return invokeCall('tabs.reload', [tabId, props], cb, undefined);
+    };
+    tabsApi.goBack = function (tabId, callback) {
+      return invokeCall('tabs.goBack', [tabId], callback, undefined);
+    };
+    tabsApi.goForward = function (tabId, callback) {
+      return invokeCall('tabs.goForward', [tabId], callback, undefined);
+    };
+    tabsApi.duplicate = function (tabId, callback) {
+      return invokeCall('tabs.duplicate', [tabId], callback, fallbackTab({}));
+    };
+    tabsApi.highlight = function (highlightInfo, callback) {
+      return invokeCall('tabs.highlight', [highlightInfo || {}], callback, undefined);
+    };
+    tabsApi.move = function (tabIds, moveProperties, callback) {
+      return invokeCall('tabs.move', [tabIds, moveProperties || {}], callback, undefined);
+    };
+    tabsApi.discard = function (tabId, callback) {
+      return invokeCall('tabs.discard', [tabId], callback, undefined);
+    };
+    for (const [method, value] of [['sendMessage', undefined], ['executeScript', undefined], ['insertCSS', undefined], ['removeCSS', undefined], ['captureVisibleTab', undefined]]) {
       if (typeof tabsApi[method] !== 'function') {
         tabsApi[method] = function (arg1, arg2, callback) {
           const cb = typeof arg2 === 'function' ? arg2 : callback;
-          return asyncTabMethod(value, cb);
+          if (typeof cb === 'function') { setTimeout(() => cb(value), 0); return undefined; }
+          return Promise.resolve(value);
         };
       }
     }
-    if (typeof tabsApi.duplicate !== 'function') {
-      tabsApi.duplicate = function (tabId, callback) {
-        if (typeof callback === 'function') setTimeout(() => callback({ id: tabId }), 0);
-        return Promise.resolve({ id: tabId });
-      };
-    }
     if (typeof tabsApi.connect !== 'function') {
       tabsApi.connect = function () {
-        const port = { name: '', postMessage () {}, disconnect () {}, onMessage: makeEvent(), onDisconnect: makeEvent() };
-        return port;
+        return { name: '', postMessage () {}, disconnect () {}, onMessage: makeEvent(), onDisconnect: makeEvent() };
       };
     }
     for (const eventName of ['onCreated', 'onUpdated', 'onRemoved', 'onActivated', 'onMoved', 'onDetached', 'onAttached', 'onHighlighted', 'onReplaced', 'onZoomChange']) {
-      if (!tabsApi[eventName]) {
-        try { tabsApi[eventName] = makeEvent(); } catch {}
+      try { tabsApi[eventName] = bridgeEvent('tabs.' + eventName); } catch {
+        if (!tabsApi[eventName]) tabsApi[eventName] = makeEvent();
       }
     }
   }
 
-  // windows stubs
-  if (!chromeApi.windows) {
-    chromeApi.windows = {
-      create (createData, callback) { const win = { id: 1, tabs: [{ id: -1, url: createData && createData.url }], focused: true }; if (typeof callback === 'function') setTimeout(() => callback(win), 0); return Promise.resolve(win); },
-      get (windowId, query, callback) { const win = { id: windowId || 1, focused: true }; if (typeof callback === 'function') setTimeout(() => callback(win), 0); return Promise.resolve(win); },
-      getAll (query, callback) { const wins = [{ id: 1, focused: true }]; if (typeof callback === 'function') setTimeout(() => callback(wins), 0); return Promise.resolve(wins); },
-      getLastFocused (query, callback) { const win = { id: 1, focused: true }; if (typeof callback === 'function') setTimeout(() => callback(win), 0); return Promise.resolve(win); },
-      update (windowId, updateInfo, callback) { if (typeof callback === 'function') setTimeout(callback, 0); },
-      remove (windowId, callback) { if (typeof callback === 'function') setTimeout(callback, 0); },
-      onCreated: makeEvent(),
-      onFocusChanged: makeEvent(),
-      onRemoved: makeEvent(),
-      onBoundsChanged: makeEvent(),
+  // windows
+  if (!chromeApi.windows) chromeApi.windows = {};
+  {
+    const windowsApi = chromeApi.windows;
+    windowsApi.getAll = function (query, callback) {
+      let q = {};
+      let cb = callback;
+      if (typeof query === 'function') cb = query;
+      else if (query && typeof query === 'object') q = query;
+      return invokeCall('windows.getAll', [q], cb, []);
     };
-  } else {
-    for (const eventName of ['onCreated', 'onFocusChanged', 'onRemoved', 'onBoundsChanged']) {
-      if (!chromeApi.windows[eventName]) {
-        try { chromeApi.windows[eventName] = makeEvent(); } catch {}
+    windowsApi.get = function (windowId, query, callback) {
+      let q = {};
+      let cb = callback;
+      if (typeof query === 'function') cb = query;
+      else if (query && typeof query === 'object') q = query;
+      return invokeCall('windows.get', [windowId, q], cb, undefined);
+    };
+    windowsApi.getCurrent = function (query, callback) {
+      let q = {};
+      let cb = callback;
+      if (typeof query === 'function') cb = query;
+      else if (query && typeof query === 'object') q = query;
+      return invokeCall('windows.getCurrent', [q], cb, undefined);
+    };
+    windowsApi.getLastFocused = function (query, callback) {
+      let q = {};
+      let cb = callback;
+      if (typeof query === 'function') cb = query;
+      else if (query && typeof query === 'object') q = query;
+      return invokeCall('windows.getLastFocused', [q], cb, undefined);
+    };
+    windowsApi.create = function (createData, callback) {
+      return invokeCall('windows.create', [createData || {}], callback, undefined);
+    };
+    windowsApi.update = function (windowId, updateInfo, callback) {
+      return invokeCall('windows.update', [windowId, updateInfo || {}], callback, undefined);
+    };
+    windowsApi.remove = function (windowId, callback) {
+      return invokeCall('windows.remove', [windowId], callback, undefined);
+    };
+    for (const eventName of ['onCreated', 'onRemoved', 'onFocusChanged', 'onBoundsChanged']) {
+      try { windowsApi[eventName] = bridgeEvent('windows.' + eventName); } catch {
+        if (!windowsApi[eventName]) windowsApi[eventName] = makeEvent();
       }
     }
   }
 
   // downloads: Electron omits the extension downloads API in service workers.
-  if (!chromeApi.downloads) {
-    const emptyAsyncDownload = (value, callback) => {
-      if (typeof callback === 'function') setTimeout(() => callback(value), 0);
-      return Promise.resolve(value);
+  if (!chromeApi.downloads) chromeApi.downloads = {};
+  {
+    const downloadsApi = chromeApi.downloads;
+    downloadsApi.download = function (options, callback) { return invokeCall('downloads.download', [options || {}], callback, undefined); };
+    downloadsApi.search = function (query, callback) {
+      let q = {};
+      let cb = callback;
+      if (typeof query === 'function') cb = query;
+      else if (query && typeof query === 'object') q = query;
+      return invokeCall('downloads.search', [q], cb, []);
     };
-    chromeApi.downloads = {
-      download (options, callback) { return emptyAsyncDownload(1, callback); },
-      search (query, callback) { return emptyAsyncDownload([], callback); },
-      cancel (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      pause (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      resume (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      erase (query, callback) { return emptyAsyncDownload([], callback); },
-      show (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      open (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      removeFile (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      acceptDanger (id, callback) { return emptyAsyncDownload(undefined, callback); },
-      setShelfEnabled (enabled) {},
-      getFileIcon (id, options, callback) { return emptyAsyncDownload('', typeof options === 'function' ? options : callback); },
-      onCreated: makeEvent(),
-      onChanged: makeEvent(),
-      onErased: makeEvent(),
-      onDeterminingFilename: makeEvent(),
+    downloadsApi.cancel = function (id, callback) { return invokeCall('downloads.cancel', [id], callback, undefined); };
+    downloadsApi.pause = function (id, callback) { return invokeCall('downloads.pause', [id], callback, undefined); };
+    downloadsApi.resume = function (id, callback) { return invokeCall('downloads.resume', [id], callback, undefined); };
+    downloadsApi.erase = function (query, callback) { return invokeCall('downloads.erase', [query || {}], callback, []); };
+    downloadsApi.show = function (id, callback) { return invokeCall('downloads.show', [id], callback, undefined); };
+    downloadsApi.open = function (id, callback) { return invokeCall('downloads.open', [id], callback, undefined); };
+    downloadsApi.removeFile = function (id, callback) { return invokeCall('downloads.removeFile', [id], callback, undefined); };
+    downloadsApi.acceptDanger = function (id, callback) { return invokeCall('downloads.acceptDanger', [id], callback, undefined); };
+    downloadsApi.setShelfEnabled = function (enabled) { invokeFallback('downloads.setShelfEnabled', [enabled], undefined); };
+    downloadsApi.getFileIcon = function (id, options, callback) {
+      let opts = {};
+      let cb = callback;
+      if (typeof options === 'function') cb = options;
+      else if (options && typeof options === 'object') opts = options;
+      return invokeCall('downloads.getFileIcon', [id, opts], cb, '');
     };
-  } else if (!chromeApi.downloads.onCreated) {
-    try { chromeApi.downloads.onCreated = makeEvent(); } catch {}
+    for (const eventName of ['onCreated', 'onChanged', 'onErased', 'onDeterminingFilename']) {
+      try { downloadsApi[eventName] = bridgeEvent('downloads.' + eventName); } catch {
+        if (!downloadsApi[eventName]) downloadsApi[eventName] = makeEvent();
+      }
+    }
   }
 
   if (!chromeApi.cookies) {

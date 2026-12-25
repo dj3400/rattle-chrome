@@ -274,6 +274,67 @@ test('extension files: incremental replace updates, adds, removes and skips unch
   }
 });
 
+test('extension files: same-size same-mtime content change is still replaced', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-ext-atomic-'));
+  const src = path.join(root, 'src');
+  const dest = path.join(root, 'dest');
+  try {
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'manifest.json'), '{"manifest_version":3,"name":"Fixture","version":"1"}');
+    const loader = path.join(src, 'service-worker-loader.js');
+    const fixed = new Date('1980-01-01T00:00:00.000Z');
+    fs.writeFileSync(loader, "import './assets/sw-old.js';\n");
+    fs.utimesSync(loader, fixed, fixed);
+    extensionFiles.replaceDirFromSource(src, dest);
+    assert.equal(fs.readFileSync(path.join(dest, 'service-worker-loader.js'), 'utf8'), "import './assets/sw-old.js';\n");
+    // Simulate a Chrome extension update with the same byte length and the
+    // fixed package timestamp, exactly like real Chrome Web Store packages.
+    fs.writeFileSync(loader, "import './assets/sw-new.js';\n");
+    fs.utimesSync(loader, fixed, fixed);
+    extensionFiles.replaceDirFromSource(src, dest);
+    assert.equal(fs.readFileSync(path.join(dest, 'service-worker-loader.js'), 'utf8'), "import './assets/sw-new.js';\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extension files: health check catches a stale service worker loader import', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-ext-health-'));
+  const dir = path.join(root, 'ext');
+  try {
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Fixture',
+      version: '1',
+      background: { service_worker: 'rattle-sw.js', type: 'module' },
+    }));
+    fs.writeFileSync(path.join(dir, 'rattle-sw.js'), "import './rattle-sw-shim.js';\nimport './service-worker-loader.js';\n");
+    fs.writeFileSync(path.join(dir, 'rattle-sw-shim.js'), '// shim\n');
+    fs.writeFileSync(path.join(dir, 'service-worker-loader.js'), "import './assets/service-worker.ts-new.js';\n");
+    fs.writeFileSync(path.join(dir, 'assets', 'service-worker.ts-new.js'), '// worker\n');
+    assert.equal(extensionFiles.verifyExtensionFiles(dir), true);
+    fs.writeFileSync(path.join(dir, 'service-worker-loader.js'), "import './assets/service-worker.ts-old.js';\n");
+    assert.equal(extensionFiles.verifyExtensionFiles(dir), false, 'missing imported worker asset is detected');
+    assert.equal(extensionFiles.sourceDirStamp(dir).length > 0, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extension worker bridge: storage.session is isolated per extension', async () => {
+  const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
+  const bridge = new ExtensionWorkerBridge({ handlers: {} });
+  await bridge.handleSessionStorage('ext-a', 'storage.session.set', [{ token: 'alpha', n: 2 }]);
+  assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), { token: 'alpha', n: 2 });
+  assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [['token']]), { token: 'alpha' });
+  assert.deepEqual(await bridge.handleSessionStorage('ext-b', 'storage.session.get', [null]), {});
+  await bridge.handleSessionStorage('ext-a', 'storage.session.remove', [['token']]);
+  assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), { n: 2 });
+  await bridge.handleSessionStorage('ext-a', 'storage.session.clear', []);
+  assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
+});
+
 test('store: downloads track progress, clear keeps active items', () => {
   const { store, dir } = makeStore();
   try {
