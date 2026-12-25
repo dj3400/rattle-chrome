@@ -69,12 +69,12 @@ Read this before anything else in this repository.
   - **Chrome autoplay rules** — muted media may autoplay, and engaged sites (visited
     repeatedly in history, e.g. YouTube) may autoplay on same-tab navigation and when opened
     as a new window URL (e.g. right-click "Open link in new window" or `window:new-url`).
-    When an engaged site is opened in a **background new tab** (link, bookmark, middle-click,
-    `window.open`), its audible media request is deferred instead of playing in the background
-    or showing a paused play-button overlay: no audio plays while the tab is hidden, and
-    selecting the tab starts playback automatically. Unfamiliar origins and Incognito windows
-    (no media engagement history) stay on Chrome's NotAllowedError behavior until a real user
-    gesture.
+    When an engaged site is opened in a **new tab from a link, bookmark, middle-click or
+    `window.open`** (foreground or background), audible media never starts automatically on
+    arrival or merely because the tab is activated: the play request is held without a paused
+    play-button overlay and no audio plays in a background tab, then starts on the first user
+    gesture in the page. Unfamiliar origins and Incognito windows (no media engagement history)
+    stay on Chrome's NotAllowedError behavior until a real user gesture.
   - **Real favicons** — tab favicons are cached as `data:` URLs in the profile for History,
     Bookmarks and New Tab shortcuts; restored session tabs reuse cached icons immediately and
     missing/dead-site icons fall back to a crisp deterministic coloured initial tile (never the
@@ -200,11 +200,12 @@ Read this before anything else in this repository.
     batched; new-window and second-instance URL opens keep Chrome media-engagement autoplay
     instead of forcing the paused/play-overlay state.
     Follow-up polish: engaged media opened in a background tab is deferred (pending play
-    promise + autoplay/intent capture) and automatically started on tab activation, so no
-    audio plays in background tabs and YouTube no longer shows its paused play-button overlay
-    after tabbing in; non-engaged/Incognito tabs still require a gesture. Popup windows now
-    resolve their owning controller via `controllerByWindow` so Incognito popups also stay
-    unengaged.
+    promise + autoplay/intent capture), so no audio plays in background tabs and YouTube no
+    longer shows its paused play-button overlay; **pass 16 supersedes tab-activation autostart:
+    link-opened new tabs (background or foreground) wait for the first in-page gesture instead
+    of starting when the tab is activated.** Non-engaged/Incognito tabs still require a gesture.
+    Popup windows resolve their owning controller via `controllerByWindow` so Incognito popups
+    also stay unengaged.
   - **Protected content / Widevine DRM (Netflix fix)** — Rattle Chrome runs on Castlabs'
     Electron for Content Security (ECS) 45.5.0+wvcus fork and calls `components.whenReady()`
     at startup so Chromium's component updater installs/updates Google's Widevine CDM. This
@@ -662,11 +663,26 @@ relay overhead.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
 
+### Autoplay fix pass 16 — link-opened new tabs never auto-start on tab activation
+
+| Issue / hotspot | Evidence | Fix in pass 16 |
+|---|---|---|
+| YouTube "Open link in new tab" still played automatically | Pass 15 made foreground link tabs wait for a gesture, but background link tabs used `defer` and flushed queued `play()` on `visibilitychange` → switching to the tab auto-started YouTube playback (the user reported this was not Chrome behavior). | `tab-preload.js` now selects `gesture` whenever `policy.blockUntilGesture` is true, regardless of whether the link-created tab is foreground or background. The queued play request stays pending (no audio, no paused play-button overlay) while hidden **and after tab activation**, and only runs after the first pointer/key/touch gesture in the page. Session-restore/extension-created engaged background tabs without the link flag still use `defer`; same-tab navigation and new-window URL opens keep Chrome media-engagement playback. The `blockAudibleAutoplay` flag clears on real user input or explicit omnibox navigation. |
+
+### Autoplay fix pass 16 verification
+
+- `npm.cmd test`: **122/122 pass**.
+- Smoke test: **57/57 checks pass** — updated background check now asserts a link-opened background tab stays `pending`/paused while hidden **and after the tab is activated**, then plays after the first in-page gesture; foreground new-tab and new-window checks still pass.
+- Local `probe-bg-autoplay.mjs`: background link tab while hidden `status=pending`, `paused=true`; after tab-strip activation still `pending`; after synthetic `pointerdown` in the page `status=played`. Foreground link tab unchanged (`pending` after 700 ms, plays after gesture).
+- Real YouTube background probe (`probe-youtube-bg.mjs`, seeded engaged profile, no extensions): `youtube.com/watch?v=aqz-KE-bpKQ` stayed hidden/paused at 0 for 10 s; after clicking its tab strip entry it stayed **paused at 0 for another 10 s** with the large play-button rect `0×0`; after pointerdown it played (`currentTime` 2.48 → 10.01 s, `paused: false`).
+- Real YouTube foreground probe (`probe-youtube-fg.mjs`) unchanged from pass 15: paused at 0 for 10 s, plays after pointerdown.
+- Packaged/signed build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, exe **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~558 MB private / ~1210 MB working set shortly after launch); packaged bridge probe passed; packaged `app.asar` confirmed to contain the new `gesture` policy and not the old `? 'gesture' : 'defer'` branch.
+
 ### Optimization pass 15 — new-tab YouTube autoplay fix, per-page internal payloads, more hot-path cuts
 
 | Issue / hotspot | Evidence | Fix in pass 15 |
 |---|---|---|
-| Opening a YouTube link in a new tab autoplayed again | `blockAudibleAutoplay` was set on link/bookmark/`window.open` tabs but the autoplay policy handler stopped reading it after the deferred-autoplay work; engaged foreground tabs (`active: true`) returned `allow`, so `target=_blank` / Ctrl+click links on YouTube played immediately. | `tab:autoplay-engaged` now returns `blockUntilGesture` for tabs opened from links/bookmarks/`window.open`. The preload adds a `gesture` mode: audible `play()` requests are queued (pending promise, no `NotAllowedError` and no paused play-button overlay) until the first pointer/key/touch input. Background link tabs keep the existing `defer` mode (silent while hidden, start on tab activation); same-tab omnibox/search and new-window URL opens keep Chrome media-engagement autoplay. |
+| Opening a YouTube link in a new tab autoplayed again | `blockAudibleAutoplay` was set on link/bookmark/`window.open` tabs but the autoplay policy handler stopped reading it after the deferred-autoplay work; engaged foreground tabs (`active: true`) returned `allow`, so `target=_blank` / Ctrl+click links on YouTube played immediately. | `tab:autoplay-engaged` now returns `blockUntilGesture` for tabs opened from links/bookmarks/`window.open`. The preload adds a `gesture` mode: audible `play()` requests are queued (pending promise, no `NotAllowedError` and no paused play-button overlay) until the first pointer/key/touch input. Background link tabs initially kept the old `defer` mode (silent while hidden, play on tab activation); **pass 16 supersedes that for link-created tabs — they now use `gesture` foreground or background and never auto-start on tab activation.** Same-tab omnibox/search and new-window URL opens keep Chrome media-engagement autoplay. |
 | Internal pages received the whole profile on every update | Every open internal tab got the full `internalData()` object (history + bookmarks + all favicons + extensions + settings + passwords + AI config), and `password-manager` fell through to the default full-JSON signature instead of matching `passwords`. | Added `internalPageKind()` host aliases and `internalDataForHost()`: History gets history + only favicons its entries use, Bookmarks gets bookmarks + its icons, New Tab gets shortcuts + its icons, Downloads/Extensions/Settings/AI/Passwords get only their own fields. Bootstrap, incremental `INTERNAL_DATA`, `broadcastInternalDataNow` (one slice per controller+page kind per broadcast) and internal-action responses all use the slim payloads. |
 | Favicon payload dominated internal pages | On the real profile the favicon map is 178 KB (125 icons); History only references ~20 hosts and New Tab 0–2. | `_internalFaviconsFor()` filters icons to hosts referenced by each page and caches slices by history/collections/favicons version. Using real `profile.json` fields: history payload 376.8 KB → 181.6 KB (-52%), bookmarks 376.8 KB → 199.7 KB (-47%), New Tab → 94 B, Settings → 775 B (full main payload also includes vault/extension metadata, so real reductions are at least this large). |
 | Settings search re-scanned DOM text per keystroke | `applyFilter()` read `block.textContent` for every settings section on each debounced input. | Haystacks are built once per render/note change and cached; invalidation hooks cover render, inline notes, sync notice and privacy note updates. |
@@ -685,11 +701,11 @@ relay overhead.
 ### Optimization pass 15 verification
 
 - `npm.cmd test`: **122/122 pass** (new DNR request-context cache test).
-- Smoke test: **56/56 checks pass** (new checks: foreground new-tab link stays paused/pending for 600 ms and plays after the first user gesture; background-tab deferral/activation and new-window autoplay checks still pass).
-- Local autoplay probe (`probe-bg-autoplay.mjs`): background tab `visibilityState=hidden`, play pending/paused while hidden, plays after tab activation; foreground link tab `visibilityState=visible`, play pending/paused after 700 ms, plays after pointer input.
+- Smoke test: **56/56 checks passed at pass 15**; pass 16 updates the background-tab check and brings it to **57/57** (foreground link stays paused/pending and plays after gesture; background link stays paused/pending after activation and plays after gesture; new-window autoplay unchanged).
+- Local autoplay probe (`probe-bg-autoplay.mjs`): background tab `visibilityState=hidden`, play pending/paused while hidden; pass 16 keeps it pending/paused after activation and plays after in-page pointer input. Foreground link tab `visibilityState=visible`, play pending/paused after 700 ms, plays after pointer input.
 - Real YouTube probes (fresh temp profile with seeded YouTube engagement, no extensions):
   - `probe-youtube-fg.mjs`: `https://www.youtube.com/watch?v=aqz-KE-bpKQ` opened in a foreground new tab stayed `paused: true`, `currentTime: 0` for 10 s with the large play-button rect `0×0`; after a pointerdown gesture playback started (`paused: false`, time 2.45 → 9.98 s).
-  - `probe-youtube-bg.mjs`: same URL in a background tab stayed `hidden`, `paused: true`, `currentTime: 0` for 10 s; after clicking its tab strip entry it played (`currentTime` 2.43 → 9.95 s) with the large play-button `0×0`.
+  - `probe-youtube-bg.mjs` at pass 15 had played on tab activation; **pass 16 now keeps it paused/hidden through activation (10 s after switching, large play-button `0×0`) and plays only after pointerdown (`currentTime` 2.48 → 10.01 s)**.
 - `probe-first-nav.mjs`: shell ready **440 ms**, example target **289 ms**; all 8 SWs including AdGuard/Ghost/Claude attach; doubleclick redirects to Ghost nooptext, amazon-adsystem rejected. (Single warm dev-machine run; not a controlled A/B benchmark.)
 - `probe-fast-start.mjs`: shell ready **481 ms**, 11 processes through 16 s, only the 6 lightweight SWs, total private **538 MB at 16 s**.
 - `probe-pages-pass14.mjs` (real profile data): Bookmarks 146 rows/227 filtered, History 397 entries, Downloads 3 files, rapid search loop passes after payload/favicon slimming.

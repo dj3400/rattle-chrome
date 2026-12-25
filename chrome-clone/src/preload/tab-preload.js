@@ -8,13 +8,12 @@ const { contextBridge, ipcRenderer } = require('electron');
 // media is allowed after the user interacts with the page, or on sites the
 // user has engaged with repeatedly (for example YouTube). Chromium's own gate
 // is relaxed in main.js so engaged sites can start playing without a paused
-// play overlay. Engaged media opened in a background tab (new tab from a link,
-// bookmark, middle-click, etc.) is deferred until the user switches to that
-// tab, matching Chrome: no audio/video plays in the background, and selecting
-// the tab starts playback automatically instead of leaving a paused play
-// button. A link/bookmark/window.open opened in a foreground new tab waits for
-// the first user gesture instead of autoplaying on arrival. Unfamiliar sites
-// still get Chrome's NotAllowedError until a gesture.
+// play overlay. A link/bookmark/window.open opened in a new tab (foreground or
+// background, including middle-click and "Open link in new tab") must wait for
+// the first user gesture in that page: it never plays automatically on arrival
+// or merely because the user switched to the tab. Other engaged background
+// tabs (session restore, extension-created) defer until visible. Unfamiliar
+// sites still get Chrome's NotAllowedError until a gesture.
 if (/^https?:$/.test(window.location.protocol)) {
   let autoplayMode = 'block';
   try {
@@ -22,7 +21,7 @@ if (/^https?:$/.test(window.location.protocol)) {
       const policy = ipcRenderer.sendSync('tab:autoplay-engaged', window.location.href);
       if (policy && typeof policy === 'object') {
         if (policy.engaged) {
-          if (policy.blockUntilGesture) autoplayMode = policy.active ? 'gesture' : 'defer';
+          if (policy.blockUntilGesture) autoplayMode = 'gesture';
           else autoplayMode = policy.active ? 'allow' : 'defer';
         }
       } else if (policy === true) {
@@ -101,8 +100,8 @@ if (/^https?:$/.test(window.location.protocol)) {
                 if (deferUntilVisible && !isHidden()) becameVisible = true;
                 if (!deferPending()) return nativePlay.apply(this, args);
                 // Engaged site opened in a new tab: remember the play request
-                // and resolve it when the tab becomes visible (background) or
-                // the user first interacts with it (foreground link tab).
+                // and resolve it when the user first interacts with the page
+                // (never automatically on arrival or on tab activation).
                 return new Promise((resolve, reject) => {
                   // Bound the deferred queue so a hidden page cycling through
                   // many detached media elements cannot retain them forever.

@@ -905,7 +905,7 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 
 | Area | Finding | Fix |
 |---|---|---|
-| YouTube link autoplay | `blockAudibleAutoplay` was set on link/bookmark/`window.open` tabs but no longer read by `tab:autoplay-engaged`; a foreground new tab on an engaged site returned `active: true` + `engaged: true` → `allow` and played immediately. | Policy now returns `blockUntilGesture`; preload has a `gesture` mode that queues audible `play()` until first user input without `NotAllowedError`/play-button overlay. Background link tabs keep `defer` until tab activation; same-tab/new-window URL flows unchanged. `blockAudibleAutoplay` clears on user input or omnibox navigation. |
+| YouTube link autoplay | `blockAudibleAutoplay` was set on link/bookmark/`window.open` tabs but no longer read by `tab:autoplay-engaged`; a foreground new tab on an engaged site returned `active: true` + `engaged: true` → `allow` and played immediately. | Policy now returns `blockUntilGesture`; preload has a `gesture` mode that queues audible `play()` until first user input without `NotAllowedError`/play-button overlay. Background link tabs initially kept `defer` until tab activation, which **pass 16 supersedes**: link-created tabs now use `gesture` foreground or background and never auto-start on activation. Same-tab/new-window URL flows unchanged. `blockAudibleAutoplay` clears on user input or omnibox navigation. |
 | Internal page payloads | Every internal page received the full profile object; `password-manager` host alias missed the `passwords` signature case and fell back to whole-object JSON. | `internalPageKind()` aliases + `internalDataForHost()` per-page slices; favicons filtered to hosts each page references and cached by version. All bootstrap/`INTERNAL_DATA`/broadcast/action paths use slices. |
 | Settings search | Section `textContent` re-scanned per input event. | Cached haystacks built per render/note invalidation. |
 | DNR headers | Duplicate `new URL()` + initiator parse per request across request/header phases; literal modify rules lowercased URL repeatedly. | Per-request-ID context cache (bounded 1024, URL-checked); lazy cached `ctx.urlLower`. |
@@ -913,11 +913,29 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 
 ### Verification (pass 15)
 
-- `npm.cmd test` **122/122**; smoke **56/56**.
-- Local `probe-bg-autoplay.mjs`: background tab hidden/pending then plays on activation; foreground link tab visible/pending for 700 ms, then plays after pointer gesture.
-- Real YouTube foreground probe (`probe-youtube-fg.mjs`): paused at 0 for 10 s, large play button 0×0, played after pointerdown (2.45 → 9.98 s). Real background probe (`probe-youtube-bg.mjs`): hidden/paused at 0 for 10 s, played after tab-strip activation (2.43 → 9.95 s), large play button 0×0.
+- `npm.cmd test` **122/122**; smoke **56/56 at pass 15** (pass 16 updates it to **57/57**).
+- Local `probe-bg-autoplay.mjs`: background tab hidden/pending then plays on activation at pass 15; pass 16 keeps it pending/paused after activation and plays after in-page pointer input. Foreground link tab visible/pending for 700 ms, then plays after pointer gesture.
+- Real YouTube foreground probe (`probe-youtube-fg.mjs`): paused at 0 for 10 s, large play button 0×0, played after pointerdown (2.45 → 9.98 s). Real background probe (`probe-youtube-bg.mjs`) at pass 15: hidden/paused at 0 for 10 s, played after tab-strip activation (2.43 → 9.95 s), large play button 0×0; **pass 16 keeps it paused at 0 for 10 s after tab-strip activation too (large play button 0×0) and plays only after pointerdown (2.48 → 10.01 s)**.
 - `probe-first-nav.mjs`: shell 440 ms, example 289 ms; 8 SWs attach; cosmetic/network checks unchanged. `probe-fast-start.mjs`: shell 481 ms, 11 procs, 538 MB private at 16 s, 6 light SWs.
 - `probe-pages-pass14.mjs`: Bookmarks 146/227, History 397, Downloads 3, rapid searches pass. `probe-bridge`, `probe-registered`, `probe-adguard-broad`, `probe-stuck2` pass.
 - Favicon/payload math from real `profile.json`: all 125 favicons 178,202 B; history slice 181,633 B vs full-estimate 376,781 B (-52%); bookmarks 199,657 B (-47%); newtab 94 B; settings 775 B (main full payload also includes vault/extension metadata, so real reductions are at least this large).
 - Remaining limits: profile save JSON stringify ~1.0 ms per 381 KB save on main thread; DNR response `modifyHeaders` frame-only; blocking autoplay IPC per document; full history/bookmark arrays per version change; no literal 10×/185×/8× claims.
-- Packaged/signed build: see final Pass 15 package verification in `README.md`.
+- Packaged/signed build: pass 15 build was signed/reopened and the packaged bridge probe passed (see pass 16 entry for the latest build; code change in pass 16 is confined to `tab-preload.js`, tests and docs).
+
+## Autoplay fix pass 16 — link-opened new tabs stay paused after tab activation
+
+**Scope:** user reported that using YouTube's "Open link in new tab" still played the video automatically. Pass 15 mapped foreground link tabs to `gesture` but background link tabs to `defer`, which flushed queued playback on `visibilitychange` when the user switched to the tab.
+
+| Area | Finding | Fix |
+|---|---|---|
+| Link-opened background tab autoplay | `tab-preload.js` chose `policy.active ? 'gesture' : 'defer'` for `blockUntilGesture` tabs; `defer` correctly kept the background tab silent but auto-started the video when the tab was activated. | `blockUntilGesture` now always selects `gesture` regardless of `active`. Queued play stays pending/paused while hidden and after tab activation; only the first in-page pointerdown/mousedown/touchstart/keydown flushes it. Session-restore/extension-created engaged background tabs (no link flag) still use `defer`; same-tab and new-window URL flows keep media-engagement autoplay. |
+
+### Verification (pass 16)
+
+- `npm.cmd test`: **122/122**.
+- Smoke: **57/57** — updated background-link check: pending/paused while hidden, still pending/paused 800 ms after tab activation, then `played` after the first in-page gesture; foreground link and new-window checks still pass.
+- Local `probe-bg-autoplay.mjs`: background link tab hidden/pending → after tab activation still pending/paused → after pointerdown played; foreground link tab unchanged (pending after 700 ms → played after gesture).
+- Real YouTube background probe (`probe-youtube-bg.mjs`): hidden/paused at 0 for 10 s; after tab-strip activation stayed `paused: true`, `currentTime: 0` for 10 s, large play button `0×0`; after pointerdown played (`currentTime` 2.48 → 10.01 s, `paused: false`).
+- No main-process hot-path change in pass 16; pass 15 startup/payload probes remain applicable.
+- Remaining limits unchanged from pass 15 (save JSON stringify ~1 ms; frame-only response `modifyHeaders`; blocking autoplay IPC; full arrays per internal page version; no literal 10×/185×/8× claims).
+- Packaged build: **310.9 MB / 21 files**, `app.asar` **1.21 MB**, exe **239.47 MB**, production VMP signature valid (**1301 days**), app reopened (11 processes / **~558 MB private** / ~1210 MB working set shortly after launch); `probe-bridge-packaged.mjs` passed; packaged `app.asar` inspected to confirm `if (policy.blockUntilGesture) autoplayMode = 'gesture';` is present and the old `? 'gesture' : 'defer'` branch is gone.

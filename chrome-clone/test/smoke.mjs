@@ -987,13 +987,19 @@ async function main() {
     assertEqual(deferredState.state, 'pending', 'new-tab audible play request is deferred, not started');
     assertEqual(deferredState.paused, true, 'new-tab video/audio stays paused while in background');
     ok('Opening a video in a background tab does not play audio/video');
-    // Switching to the tab lets the deferred engaged-site play request run
-    // automatically, so there is no paused play-button overlay to click.
+    // Switching to the tab must NOT start playback automatically; the first
+    // user gesture in the page releases the queued play request.
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => (node.dataset.url || '').includes('newtab=1'))`)) === true, { label: 'new autoplay tab in tab strip', timeout: 8000 });
     await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').includes('newtab=1')); if (!tab) return false; tab.click(); return true; })()`);
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => node.classList.contains('active') && (node.dataset.url || '').includes('newtab=1'))`)) === true, { label: 'new autoplay tab activated' });
-    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'engaged new-tab media starts when tab is activated', timeout: 10000 });
-    ok('Activating an engaged new tab starts playback automatically (no play-button overlay)');
+    await delay(800);
+    const activatedDeferredState = await newAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
+    assertEqual(activatedDeferredState.state, 'pending', 'new-tab play request is not started by tab activation alone');
+    assertEqual(activatedDeferredState.paused, true, 'new-tab media stays paused after switching to it until user interaction');
+    ok('Activating a link-opened new tab does not autoplay media');
+    await newAutoplayTab.evaluate(`(() => { window.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); const button = document.querySelector('#playTone'); if (button) button.click(); return true; })()`);
+    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'new-tab media plays after user gesture', timeout: 10000 });
+    ok('First user gesture in an activated new tab starts queued playback');
 
     // A link opened in a foreground new tab must not start audible playback on
     // its own; the first user gesture releases the queued play request.

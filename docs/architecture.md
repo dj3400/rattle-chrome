@@ -1391,8 +1391,8 @@ maps that to one of four main-world modes:
 |---|---|---|
 | Incognito or unengaged origin | `block` | Audible `play()` rejects with `NotAllowedError`; first pointer/key/touch unlocks. |
 | Engaged, not a link-created tab, active | `allow` | Same-tab omnibox/search navigation and new-window URL opens follow media engagement. |
-| Engaged, background tab (`active: false`) | `defer` | `play()` promises are queued and autoplay `play`/`playing` events pause + queue media while hidden; first `visibilitychange` to visible flushes requests with native `play()`. |
-| Engaged, link/bookmark/`window.open` tab (`blockUntilGesture: true`) | `gesture` (foreground) / `defer` (background) | Foreground new-tab audible play requests queue (pending promise, no `NotAllowedError`, no paused overlay) until the first pointerdown/mousedown/touchstart/keydown; then flushed natively. |
+| Engaged, not link-created, background tab (`active: false`, no `blockUntilGesture`) | `defer` | Session-restore/extension-created engaged background tabs: `play()` promises queue and autoplay `play`/`playing` events pause + queue media while hidden; first `visibilitychange` to visible flushes with native `play()`. |
+| Engaged, link/bookmark/`window.open` tab (`blockUntilGesture: true`) | `gesture` (foreground **or** background — pass 16) | Audible play requests queue (pending promise, no `NotAllowedError`, no paused overlay) while hidden **and after tab activation**; only the first pointerdown/mousedown/touchstart/keydown in the page flushes them. Pass 15 used `defer` for background link tabs and auto-started on activation; pass 16 removed that for link-created tabs. |
 
 The `blockAudibleAutoplay` flag is cleared once the user interacts (`tab:user-input`) or types in
 the omnibox (`nav:go`/`nav:search`). `contextForRequest` in `DnrEngine` separately caches parsed
@@ -1421,12 +1421,14 @@ request contexts (bounded 1024) across `onBeforeRequest` and header hooks.
   inline notes, sync notice and privacy note changes.
 - `renderer/app.js` caches the omnibox security icon `<use>` node at startup.
 
-### Verified outcomes (pass 15)
+### Verified outcomes (pass 15 / pass 16 autoplay update)
 
-- Unit **122/122**, smoke **56/56**; first-nav shell 440 ms / example 289 ms; fast-start shell
-  481 ms, 11 processes, 538 MB private at 16 s, 6 light SWs; real YouTube foreground probe stayed
-  paused 10 s then played after pointer input; background probe stayed paused/hidden 10 s then
-  played on tab activation (large play button 0×0 in both).
+- Unit **122/122**, smoke **57/57** after pass 16 (56/56 at pass 15); first-nav shell 440 ms /
+  example 289 ms; fast-start shell 481 ms, 11 processes, 538 MB private at 16 s, 6 light SWs.
+- Real YouTube foreground probe stayed paused 10 s then played after pointer input (large play
+  button 0×0). Real YouTube background probe in pass 16 stayed paused/hidden 10 s, stayed paused
+  at 0 for another 10 s after tab activation (large play button 0×0), and played only after
+  pointerdown (`currentTime` 2.48 → 10.01 s). Pass 15 had flushed on activation.
 - Remaining limits are listed in `README.md` (save JSON stringify ~1 ms/save on main thread,
   frame-only response `modifyHeaders`, blocking autoplay IPC, full arrays per internal page
   version change).
