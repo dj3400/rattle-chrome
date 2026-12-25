@@ -30,6 +30,7 @@
   const omniboxDropdown = $('omniboxDropdown');
   const siteControlsBtn = $('siteControlsBtn');
   const securityIcon = $('securityIcon');
+const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const installPageBtn = $('installPageBtn');
   const extensionsBtn = $('extensionsBtn');
   const toolbarDivider = $('toolbarDivider');
@@ -924,9 +925,8 @@
     // while the omnibox is focused on an empty New Tab page, and shows the
     // "AI Mode" chip inside the pill at the same time.
     const showGoogle = Boolean(tab.isNewTab && omniboxFocused);
-    const securityUse = securityIcon.querySelector('use');
     const iconHref = showGoogle ? '#i-google-g' : '#i-tune';
-    if (securityUse.getAttribute('href') !== iconHref) securityUse.setAttribute('href', iconHref);
+    if (securityUse && securityUse.getAttribute('href') !== iconHref) securityUse.setAttribute('href', iconHref);
     securityIcon.classList.toggle('google-g', showGoogle);
     securityIcon.style.color = !showGoogle && /^http:/i.test(tab.url) ? 'var(--text-secondary)' : '';
     if (omniAiModeBtn) {

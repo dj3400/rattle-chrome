@@ -378,6 +378,28 @@ test('dnr: runtime rule fingerprint hashes rule contents, not just lengths', () 
   assert.equal(runtimeRulesFingerprint('dynamic', make('||ads1.example^', ['site.example'])), baseline);
 });
 
+test('dnr: request context is reused across header phases for the same request id', () => {
+  const { DnrEngine } = require('../src/main/dnr-engine');
+  const engine = new DnrEngine({ partition: 'persist:test', preloadPath: '' });
+  const details = {
+    id: 42,
+    url: 'https://Example.com/a.js',
+    method: 'GET',
+    resourceType: 'script',
+    initiatorOrigin: 'https://site.test',
+  };
+  const first = engine.contextForRequest(details);
+  const second = engine.contextForRequest({ ...details, method: 'GET' });
+  assert.equal(first, second, 'same request id + URL reuses the parsed context');
+  assert.equal(first.host, 'example.com');
+  const changed = engine.contextForRequest({ ...details, url: 'https://other.example/b.js' });
+  assert.notEqual(first, changed, 'a changed URL never reuses a stale context');
+  assert.equal(changed.host, 'other.example');
+  const a = engine.contextForRequest({ url: details.url, resourceType: 'script' });
+  const b = engine.contextForRequest({ url: details.url, resourceType: 'script' });
+  assert.notEqual(a, b, 'requests without an id are not cached');
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');

@@ -995,6 +995,24 @@ async function main() {
     await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'engaged new-tab media starts when tab is activated', timeout: 10000 });
     ok('Activating an engaged new tab starts playback automatically (no play-button overlay)');
 
+    // A link opened in a foreground new tab must not start audible playback on
+    // its own; the first user gesture releases the queued play request.
+    const fgAutoplayUrl = `${autoplayUrl}?newtabfg=1`;
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(fgAutoplayUrl)} }); true`);
+    const fgAutoplayTarget = await tabTarget(cdpPort, (item) => item.url === fgAutoplayUrl, 'foreground new-tab autoplay page');
+    const fgAutoplayTab = track(await connectTarget(fgAutoplayTarget, 'autoplay new foreground tab'));
+    await waitFor(async () => (await fgAutoplayTab.evaluate(`window.__autoplayState`)) === 'pending', { label: 'foreground new-tab audible autoplay waits for gesture', timeout: 10000 });
+    await delay(600);
+    const fgDeferredState = await fgAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
+    assertEqual(fgDeferredState.state, 'pending', 'foreground new-tab play request is deferred, not started');
+    assertEqual(fgDeferredState.paused, true, 'foreground new-tab media stays paused until user interaction');
+    ok('Opening a video link in a foreground new tab does not autoplay');
+    await fgAutoplayTab.evaluate(`(() => { window.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); const button = document.querySelector('#playTone'); if (button) button.click(); return true; })()`);
+    await waitFor(async () => (await fgAutoplayTab.evaluate(`window.__autoplayState`)) === 'played', { label: 'foreground new-tab media plays after user gesture', timeout: 10000 });
+    ok('First user gesture in a foreground new tab starts queued playback');
+    const fgTabId = await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').includes('newtabfg=1')); return tab ? tab.dataset.id : null; })()`);
+    if (fgTabId) await shell.evaluate(`window.browserAPI.command({ type: 'tab:close', id: ${JSON.stringify(fgTabId)} }); true`);
+
     // A new window with an engaged site URL follows Chrome's profile-wide
     // media engagement (normal playback, no forced paused/play-overlay state).
     const newWindowAutoplayUrl = `${autoplayUrl}?newwindow=1`;

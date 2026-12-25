@@ -1379,3 +1379,54 @@ window.
   machine; no clean A/B benchmark claimed).
 - Packaged build: 310.9 MB / 21 files, app.asar 1.20 MB, exe 239.47 MB, production VMP signature
   valid (1301 days), reopened (11 processes / ~639 MB private); packaged bridge probe passed.
+
+## Optimization pass 15 — autoplay policy regression and internal payload cuts
+
+### Autoplay policy state machine
+
+`tab:autoplay-engaged` returns `{ engaged, active, blockUntilGesture }`. The tab preload
+maps that to one of four main-world modes:
+
+| Condition | Mode | Behaviour |
+|---|---|---|
+| Incognito or unengaged origin | `block` | Audible `play()` rejects with `NotAllowedError`; first pointer/key/touch unlocks. |
+| Engaged, not a link-created tab, active | `allow` | Same-tab omnibox/search navigation and new-window URL opens follow media engagement. |
+| Engaged, background tab (`active: false`) | `defer` | `play()` promises are queued and autoplay `play`/`playing` events pause + queue media while hidden; first `visibilitychange` to visible flushes requests with native `play()`. |
+| Engaged, link/bookmark/`window.open` tab (`blockUntilGesture: true`) | `gesture` (foreground) / `defer` (background) | Foreground new-tab audible play requests queue (pending promise, no `NotAllowedError`, no paused overlay) until the first pointerdown/mousedown/touchstart/keydown; then flushed natively. |
+
+The `blockAudibleAutoplay` flag is cleared once the user interacts (`tab:user-input`) or types in
+the omnibox (`nav:go`/`nav:search`). `contextForRequest` in `DnrEngine` separately caches parsed
+request contexts (bounded 1024) across `onBeforeRequest` and header hooks.
+
+### Internal page data slices
+
+- `internalPageKind(host)` canonicalises `password-manager`/`passwords` and
+  `new-tab-page`/`newtab` before routing.
+- `BrowserWindowController.internalDataForHost(kind)` returns only fields read by that page:
+  - `history`: `{ history, favicons }` where favicons are filtered to hosts present in history
+  - `bookmarks`: `{ bookmarks, favicons }` filtered to bookmark hosts
+  - `newtab`: `{ shortcuts, favicons }` filtered to shortcut hosts
+  - `downloads`: `{ downloads }`
+  - `extensions`: `{ extensions }`
+  - `passwords`: `{ passwords, passwordVaultEncrypted, favicons }` filtered to vault origins
+  - `settings`: `{ settings, account, sync, system }`
+  - `ai-mode`: `{ ai }`
+  - anything else: full `internalData()`
+- `bootstrapFor`, `INTERNAL_DATA`, `broadcastInternalDataNow` (one slice per controller+kind
+  per broadcast) and `handleInternalAction` responses all use the slim slices; the renderer
+  pages assign the action response directly to their local `data`, so the slice includes every
+  field those pages read. Favicon slice maps are cached by history/collections/favicons version
+  (or shortcut/password URL list).
+- `settings.js` caches lowercase search haystacks per section and invalidates them on render,
+  inline notes, sync notice and privacy note changes.
+- `renderer/app.js` caches the omnibox security icon `<use>` node at startup.
+
+### Verified outcomes (pass 15)
+
+- Unit **122/122**, smoke **56/56**; first-nav shell 440 ms / example 289 ms; fast-start shell
+  481 ms, 11 processes, 538 MB private at 16 s, 6 light SWs; real YouTube foreground probe stayed
+  paused 10 s then played after pointer input; background probe stayed paused/hidden 10 s then
+  played on tab activation (large play button 0×0 in both).
+- Remaining limits are listed in `README.md` (save JSON stringify ~1 ms/save on main thread,
+  frame-only response `modifyHeaders`, blocking autoplay IPC, full arrays per internal page
+  version change).

@@ -113,6 +113,11 @@ class DnrEngine {
     this.hasModifyRequest = false;
     this.hasModifyResponse = false;
     this.allowAll = new Map();
+    // Same request id reaches onBeforeRequest, onBeforeSendHeaders and
+    // onHeadersReceived with identical URL/method/resourceType/initiator.
+    // Cache its parsed context briefly so header phases do not construct a
+    // second URL object for every request.
+    this.requestContexts = new Map();
     this.installedSessions = new WeakSet();
     this.preloadSessions = new WeakSet();
     this.bridgeByWebContents = new Map();
@@ -571,12 +576,30 @@ class DnrEngine {
   // Apply declarativeNetRequest modifyHeaders actions to Electron's header
   // objects. Returns true when any operation touched the headers so callers can
   // return the modified object to Electron's webRequest callback.
+  contextForRequest(details) {
+    const id = details && details.id;
+    const url = String(details && details.url ? details.url : '');
+    if (id != null && id !== '') {
+      const cached = this.requestContexts.get(id);
+      if (cached && cached.url === url) return cached;
+    }
+    const ctx = dnr.createContext(details);
+    if (ctx && id != null && id !== '') {
+      if (this.requestContexts.size >= 1024) {
+        const oldest = this.requestContexts.keys().next().value;
+        if (oldest !== undefined) this.requestContexts.delete(oldest);
+      }
+      this.requestContexts.set(id, ctx);
+    }
+    return ctx;
+  }
+
   filterHeaders(details, headers, direction) {
     if (!headers) return false;
     if (direction === 'request' ? !this.hasModifyRequest : !this.hasModifyResponse) return false;
     const sets = this.activeSets;
     if (!sets.length) return false;
-    const ctx = dnr.createContext(details);
+    const ctx = this.contextForRequest(details);
     if (!ctx) return false;
     let matched = null;
     for (let i = 0; i < sets.length; i += 1) {
@@ -1235,7 +1258,7 @@ class DnrEngine {
   decide(details) {
     const sets = this.activeSets;
     if (sets.length === 0) return null;
-    const ctx = dnr.createContext(details);
+    const ctx = this.contextForRequest(details);
     if (!ctx) return null;
     this.stats.requests += 1;
     const isFrameRequest = ctx.resourceType === 'mainFrame' || ctx.resourceType === 'subFrame';

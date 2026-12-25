@@ -12,14 +12,19 @@ const { contextBridge, ipcRenderer } = require('electron');
 // bookmark, middle-click, etc.) is deferred until the user switches to that
 // tab, matching Chrome: no audio/video plays in the background, and selecting
 // the tab starts playback automatically instead of leaving a paused play
-// button. Unfamiliar sites still get Chrome's NotAllowedError until a gesture.
+// button. A link/bookmark/window.open opened in a foreground new tab waits for
+// the first user gesture instead of autoplaying on arrival. Unfamiliar sites
+// still get Chrome's NotAllowedError until a gesture.
 if (/^https?:$/.test(window.location.protocol)) {
   let autoplayMode = 'block';
   try {
     if (typeof ipcRenderer.sendSync === 'function') {
       const policy = ipcRenderer.sendSync('tab:autoplay-engaged', window.location.href);
       if (policy && typeof policy === 'object') {
-        if (policy.engaged) autoplayMode = policy.active ? 'allow' : 'defer';
+        if (policy.engaged) {
+          if (policy.blockUntilGesture) autoplayMode = policy.active ? 'gesture' : 'defer';
+          else autoplayMode = policy.active ? 'allow' : 'defer';
+        }
       } else if (policy === true) {
         autoplayMode = 'allow';
       }
@@ -28,7 +33,9 @@ if (/^https?:$/.test(window.location.protocol)) {
   if (autoplayMode !== 'allow') {
     try {
       contextBridge.executeInMainWorld({
-        func: (deferUntilVisible) => {
+        func: (mode) => {
+          const deferUntilVisible = mode === 'defer';
+          const deferUntilGesture = mode === 'gesture';
           let unlocked = false;
           const hasActivation = () => unlocked || Boolean(
             typeof navigator !== 'undefined'
@@ -53,9 +60,11 @@ if (/^https?:$/.test(window.location.protocol)) {
               return Promise.reject(error);
             }
           };
+          const deferPending = () => (deferUntilVisible && !becameVisible)
+            || (deferUntilGesture && !unlocked);
           const flushDeferred = (force = false) => {
-            if (!deferUntilVisible) return;
-            if (!force && isHidden()) return;
+            if (!deferUntilVisible && !deferUntilGesture) return;
+            if (!force && deferPending()) return;
             const queued = [...pendingPlays.entries()];
             pendingPlays.clear();
             for (const [media, waiters] of queued) {
@@ -88,11 +97,12 @@ if (/^https?:$/.test(window.location.protocol)) {
                 if (!unlocked && hasActivation()) unlock();
                 return nativePlay.apply(this, args);
               }
-              if (deferUntilVisible) {
-                if (!isHidden()) becameVisible = true;
-                if (becameVisible) return nativePlay.apply(this, args);
-                // Engaged site opened in a background tab: remember the play
-                // request and resolve it when the tab becomes visible.
+              if (deferUntilVisible || deferUntilGesture) {
+                if (deferUntilVisible && !isHidden()) becameVisible = true;
+                if (!deferPending()) return nativePlay.apply(this, args);
+                // Engaged site opened in a new tab: remember the play request
+                // and resolve it when the tab becomes visible (background) or
+                // the user first interacts with it (foreground link tab).
                 return new Promise((resolve, reject) => {
                   // Bound the deferred queue so a hidden page cycling through
                   // many detached media elements cannot retain them forever.
@@ -116,11 +126,12 @@ if (/^https?:$/.test(window.location.protocol)) {
           const stopMedia = (event) => {
             const media = event.target;
             if (!media || typeof media.pause !== 'function' || isMuted(media) || hasActivation()) return;
-            if (deferUntilVisible) {
-              if (!isHidden()) { becameVisible = true; return; }
-              if (becameVisible) return;
-              // Autoplay attribute/site script started while hidden: hold it
-              // until the tab is activated instead of showing a paused state.
+            if (deferUntilVisible || deferUntilGesture) {
+              if (deferUntilVisible && !isHidden()) becameVisible = true;
+              if (!deferPending()) return;
+              // Autoplay attribute/site script started before activation or
+              // before the first gesture: hold it instead of showing a paused
+              // state so playback can start when the user is ready.
               if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
                 pendingAuto.delete(pendingAuto.values().next().value);
               }
@@ -143,14 +154,20 @@ if (/^https?:$/.test(window.location.protocol)) {
           }
           document.addEventListener('DOMContentLoaded', () => {
             if (hasActivation()) return;
-            if (deferUntilVisible && becameVisible) return;
+            if ((deferUntilVisible || deferUntilGesture) && !deferPending()) return;
             for (const media of document.querySelectorAll('video,audio')) {
               if (isMuted(media)) continue;
+              if ((deferUntilVisible || deferUntilGesture) && deferPending()) {
+                if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
+                  pendingAuto.delete(pendingAuto.values().next().value);
+                }
+                pendingAuto.add(media);
+              }
               try { media.pause(); } catch { /* ignore */ }
             }
           }, true);
         },
-        args: [autoplayMode === 'defer'],
+        args: [autoplayMode],
       });
     } catch { /* executeInMainWorld unavailable */ }
   }

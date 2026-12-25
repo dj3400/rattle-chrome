@@ -5848,11 +5848,12 @@ class BrowserWindowController {
   bootstrapFor(webContentsId) {
     const entry = tabRegistry.get(webContentsId);
     const controller = entry ? entry.controller : this;
+    const host = entry && entry.tab ? internalPageKind(internalPageHost(entry.tab)) : '';
     return {
       theme: currentTheme(controller),
       incognito: controller.incognito,
       platform: process.platform,
-      data: controller.internalData(),
+      data: controller.internalDataForHost(host),
       version: {
         app: app.getVersion(),
         chrome: process.versions.chrome,
@@ -5867,40 +5868,130 @@ class BrowserWindowController {
     };
   }
 
-  internalData() {
-    // Large slices (history/bookmarks/favicons) are copied only when their
-    // Store version changes; download progress broadcasts reuse the cached
-    // arrays instead of re-cloning thousands of entries every tick.
+  // Large slices (history/bookmarks/favicons) are copied only when their
+  // Store version changes; download progress broadcasts reuse the cached
+  // arrays instead of re-cloning thousands of entries every tick.
+  _internalHistoryData() {
     if (internalSliceCache.historyVersion !== store.historyVersion) {
       internalSliceCache.historyVersion = store.historyVersion;
       internalSliceCache.history = [...store.data.history];
     }
+    return internalSliceCache.history || [...store.data.history];
+  }
+
+  _internalBookmarksData() {
     if (internalSliceCache.collectionsVersion !== store.collectionsVersion) {
       internalSliceCache.collectionsVersion = store.collectionsVersion;
       internalSliceCache.bookmarks = [...store.data.bookmarks];
     }
+    return internalSliceCache.bookmarks || [...store.data.bookmarks];
+  }
+
+  _internalFaviconsData() {
     if (internalSliceCache.faviconsVersion !== store.faviconsVersion) {
       internalSliceCache.faviconsVersion = store.faviconsVersion;
       internalSliceCache.favicons = store.faviconMap();
     }
-    let downloads;
-    if (this.incognito) {
-      downloads = [...this.allDownloads()];
-    } else {
-      if (internalSliceCache.downloadsVersion !== store.downloadsVersion) {
-        internalSliceCache.downloadsVersion = store.downloadsVersion;
-        internalSliceCache.downloads = [...store.data.downloads];
-      }
-      downloads = internalSliceCache.downloads || [];
+    return internalSliceCache.favicons || store.faviconMap();
+  }
+
+  _internalDownloadsData() {
+    if (this.incognito) return [...this.allDownloads()];
+    if (internalSliceCache.downloadsVersion !== store.downloadsVersion) {
+      internalSliceCache.downloadsVersion = store.downloadsVersion;
+      internalSliceCache.downloads = [...store.data.downloads];
     }
+    return internalSliceCache.downloads || [];
+  }
+
+  // Only ship favicons for hosts the page can actually render. The full icon
+  // cache can hold 250 data URLs (~180 KB on the current profile); the New Tab
+  // page needs one or two, History ~20, and Bookmarks only its own hosts.
+  _internalFaviconsFor(kind, urls) {
+    const full = this._internalFaviconsData();
+    const keyField = kind === 'history' ? 'favHistoryKey'
+      : kind === 'bookmarks' ? 'favBookmarksKey'
+        : 'favOtherKey';
+    const mapField = kind === 'history' ? 'favHistory'
+      : kind === 'bookmarks' ? 'favBookmarks'
+        : 'favOther';
+    const versionKey = kind === 'history'
+      ? `h${store.historyVersion}:f${store.faviconsVersion}`
+      : kind === 'bookmarks'
+        ? `c${store.collectionsVersion}:f${store.faviconsVersion}`
+        : `${kind}:${store.faviconsVersion}:${JSON.stringify(urls)}`;
+    if (kind !== 'history' && kind !== 'bookmarks' && internalSliceCache[keyField] !== versionKey) {
+      internalSliceCache.favOtherKey = versionKey;
+      internalSliceCache.favOther = null;
+    }
+    if (internalSliceCache[keyField] === versionKey && internalSliceCache[mapField]) {
+      return internalSliceCache[mapField];
+    }
+    const selected = {};
+    for (const url of urls) {
+      const host = faviconHostFor(url);
+      if (!host || selected[host] !== undefined) continue;
+      const icon = full[host];
+      if (typeof icon === 'string' && icon) selected[host] = icon;
+    }
+    internalSliceCache[keyField] = versionKey;
+    internalSliceCache[mapField] = selected;
+    return selected;
+  }
+
+  // Each internal page only reads a few top-level fields. Sending just those
+  // slices avoids serializing the entire profile (bookmarks + history + all
+  // favicons + extensions + passwords) to every open internal tab whenever
+  // anything changes. Unknown hosts still receive the full payload.
+  internalDataForHost(host) {
+    switch (host) {
+      case 'bookmarks': {
+        const bookmarks = this._internalBookmarksData();
+        return { bookmarks, favicons: this._internalFaviconsFor('bookmarks', bookmarks.map((item) => item && item.url)) };
+      }
+      case 'history': {
+        const history = this._internalHistoryData();
+        return { history, favicons: this._internalFaviconsFor('history', history.map((item) => item && item.url)) };
+      }
+      case 'newtab': {
+        const shortcuts = [...store.data.shortcuts];
+        return { shortcuts, favicons: this._internalFaviconsFor('newtab', shortcuts.map((item) => item && item.url)) };
+      }
+      case 'downloads':
+        return { downloads: this._internalDownloadsData() };
+      case 'extensions':
+        return { extensions: extensionShellList() };
+      case 'passwords': {
+        const passwords = passwordVault ? passwordVault.list() : [];
+        return {
+          passwords,
+          passwordVaultEncrypted: Boolean(passwordVault && passwordVault.isEncrypted()),
+          favicons: this._internalFaviconsFor('passwords', passwords.map((entry) => entry && (entry.origin || entry.site))),
+        };
+      }
+      case 'settings':
+        return {
+          settings: { ...store.settings },
+          account: this.incognito ? null : (store.data.account ? { ...store.data.account } : null),
+          sync: syncPublicState(),
+          system: { defaultBrowser: isDefaultBrowser(), platform: process.platform },
+        };
+      case 'ai-mode':
+        return { ai: aiPublicConfig() };
+      default:
+        return this.internalData();
+    }
+  }
+
+  internalData() {
     return {
       settings: { ...store.settings },
-      bookmarks: internalSliceCache.bookmarks || [...store.data.bookmarks],
-      history: internalSliceCache.history || [...store.data.history],
-      downloads,
+      bookmarks: this._internalBookmarksData(),
+      history: this._internalHistoryData(),
+      downloads: this._internalDownloadsData(),
       extensions: extensionShellList(),
       shortcuts: [...store.data.shortcuts],
-      favicons: internalSliceCache.favicons || store.faviconMap(),
+      favicons: this._internalFaviconsData(),
       zoomLevels: { ...store.data.zoomLevels },
       passwords: passwordVault ? passwordVault.list() : [],
       passwordVaultEncrypted: Boolean(passwordVault && passwordVault.isEncrypted()),
@@ -6373,8 +6464,9 @@ class BrowserWindowController {
     }
     broadcastState();
     broadcastInternalData();
+    const responseHost = senderTab ? internalPageKind(internalPageHost(senderTab)) : '';
     return {
-      ...this.internalData(),
+      ...this.internalDataForHost(responseHost),
       ...(actionError ? { actionError } : {}),
       ...(actionResult ? { actionResult } : {}),
     };
@@ -6930,6 +7022,15 @@ function internalPageHost(tab) {
   }
 }
 
+// Canonical page kind for rattle:// host aliases (for example
+// rattle://password-manager maps to the passwords page bundle).
+function internalPageKind(host) {
+  const value = String(host || '').toLowerCase();
+  if (value === 'password-manager' || value === 'passwords') return 'passwords';
+  if (value === 'new-tab-page' || value === 'newtab') return 'newtab';
+  return value;
+}
+
 // Only the fields a given internal page reads contribute to its update
 // signature, so for example download progress updates do not force an open
 // History/New Tab/Settings page to re-render and reserialize the whole profile.
@@ -6958,10 +7059,10 @@ function internalPageSignature(host, data, controller) {
 
 function broadcastInternalDataNow() {
   if (!store) return;
-  // Internal pages in normal windows all share the same profile data, so build
-  // the payload once per broadcast instead of per open internal tab. Incognito
-  // windows keep their own downloads/account view.
-  let sharedNormalData = null;
+  // Each internal page only receives the slice it reads; build each
+  // controller+kind slice once per broadcast even when several tabs show the
+  // same page, and keep incognito windows on their own downloads/account view.
+  const sliceCache = new Map();
   const liveIds = new Set();
   for (const entry of tabRegistry.values()) {
     const { controller, tab } = entry;
@@ -6969,15 +7070,15 @@ function broadcastInternalDataNow() {
     try {
       const wc = tab.wc;
       if (!wc || wc.isDestroyed()) continue;
-      let data;
-      if (controller.incognito) {
-        data = controller.internalData();
-      } else {
-        if (!sharedNormalData) sharedNormalData = controller.internalData();
-        data = sharedNormalData;
+      const kind = internalPageKind(internalPageHost(tab));
+      const cacheKey = `${controller.id}:${kind}`;
+      let data = sliceCache.get(cacheKey);
+      if (!data) {
+        data = controller.internalDataForHost(kind);
+        sliceCache.set(cacheKey, data);
       }
       const theme = currentTheme(controller);
-      const signature = `${theme}:${internalPageSignature(internalPageHost(tab), data, controller)}`;
+      const signature = `${theme}:${internalPageSignature(kind, data, controller)}`;
       if (internalPageSignatures.get(wc.id) === signature) continue;
       internalPageSignatures.set(wc.id, signature);
       liveIds.add(wc.id);
@@ -7081,7 +7182,8 @@ function registerIpc() {
     const entry = tabRegistry.get(event.sender.id);
     const controller = entry ? entry.controller : null;
     if (!controller) return null;
-    return { theme: currentTheme(controller), incognito: controller.incognito, data: controller.internalData() };
+    const host = entry && entry.tab ? internalPageKind(internalPageHost(entry.tab)) : '';
+    return { theme: currentTheme(controller), incognito: controller.incognito, data: controller.internalDataForHost(host) };
   });
 
   ipcMain.handle(IPC.INTERNAL_ACTION, async (event, message = {}) => {
@@ -7101,7 +7203,10 @@ function registerIpc() {
   // media (for example YouTube), while unfamiliar origins wait for a click.
   // Engaged sites opened in a background tab get `active: false` so the tab
   // preload defers playback until the user tabs into it (no background audio,
-  // and no paused play-button overlay on activation).
+  // and no paused play-button overlay on activation). Tabs opened from a link,
+  // bookmark or window.open in the foreground keep `blockUntilGesture: true`
+  // so the destination cannot start audible playback on its own until the user
+  // actually interacts with the new tab (matching Chrome's activation rule).
   ipcMain.on('tab:compat-inject-failed', (event) => {
     const entry = tabRegistry.get(event.sender.id);
     if (entry && entry.tab) entry.tab.needsCompatInject = true;
@@ -7110,6 +7215,7 @@ function registerIpc() {
   ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {
     let engaged = false;
     let active = true;
+    let blockUntilGesture = false;
     try {
       const entry = tabRegistry.get(event.sender.id);
       const controller = entry && entry.controller
@@ -7117,11 +7223,12 @@ function registerIpc() {
         : controllerByWindow.get(BrowserWindow.fromWebContents(event.sender)?.id);
       if (controller && controller.incognito) {
         // Incognito windows have no media engagement history.
-        event.returnValue = { engaged: false, active: true };
+        event.returnValue = { engaged: false, active: true, blockUntilGesture: false };
         return;
       }
       if (entry && entry.controller && entry.tab) {
         active = entry.controller.activeTabId === entry.tab.id;
+        blockUntilGesture = Boolean(entry.tab.blockAudibleAutoplay);
       }
       const senderUrl = typeof pageUrl === 'string' && pageUrl
         ? pageUrl
@@ -7130,7 +7237,7 @@ function registerIpc() {
       const base = host.split('.').slice(-2).join('.');
       engaged = Boolean(store && store.isMediaEngagedBase(base));
     } catch { /* ignore */ }
-    event.returnValue = { engaged, active };
+    event.returnValue = { engaged, active, blockUntilGesture };
   });
 
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {

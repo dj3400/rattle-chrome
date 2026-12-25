@@ -56,6 +56,14 @@
   let currentQuery = '';
   let initialHardwareAcceleration = null;
   let homepageNoteTimer = null;
+  // Search haystacks are built once per render instead of scanning the text
+  // content of every settings section on each search keystroke.
+  const filterHaystacks = new Map();
+  let filterHaystacksDirty = true;
+
+  function invalidateFilterCache() {
+    filterHaystacksDirty = true;
+  }
 
   function setToggle(el, value) {
     if (!el) return;
@@ -79,14 +87,22 @@
     if (kind) el.dataset.kind = kind;
     else el.removeAttribute('data-kind');
     el.hidden = !text;
+    invalidateFilterCache();
   }
 
   function applyFilter() {
+    if (filterHaystacksDirty) {
+      filterHaystacks.clear();
+      for (const block of blocks) {
+        filterHaystacks.set(block, `${block.textContent} ${block.dataset.keywords || ''}`.toLowerCase());
+      }
+      filterHaystacksDirty = false;
+    }
     const q = currentQuery.trim().toLowerCase();
     const tokens = q.split(/\s+/).filter(Boolean);
     let anyVisible = false;
     for (const block of blocks) {
-      const haystack = `${block.textContent} ${block.dataset.keywords || ''}`.toLowerCase();
+      const haystack = filterHaystacks.get(block) || '';
       const visible = tokens.length === 0 || tokens.every((token) => haystack.includes(token));
       block.hidden = !visible;
       if (visible) anyVisible = true;
@@ -122,6 +138,7 @@
   }
 
   function render() {
+    invalidateFilterCache();
     const settings = data.settings || {};
 
     for (const card of themeCards) {
@@ -400,6 +417,7 @@
     }
     const updated = await act('sync.run', {});
     if (!syncNotice) return;
+    invalidateFilterCache();
     if (!updated) {
       syncNotice.textContent = 'Sync failed: could not reach the browser process.';
       syncNotice.dataset.kind = 'error';
@@ -449,6 +467,7 @@
     if (updated) {
       privacyNote.textContent = 'Browsing data cleared: history, cookies, cached files and site data were removed.';
       privacyNote.hidden = false;
+      invalidateFilterCache();
     }
   });
 

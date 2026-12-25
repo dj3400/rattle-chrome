@@ -803,7 +803,8 @@ class CompiledRuleSet {
       if (rule.kind === 'simpleDomain' || rule.kind === 'hostRegex') {
         if (!matchesDomainList(ctx.host, [rule.hostKey])) continue;
       } else if (rule.kind === 'literal') {
-        if (!ctx.url.toLowerCase().includes(rule.literal)) continue;
+        if (ctx.urlLower === undefined) ctx.urlLower = ctx.url.toLowerCase();
+        if (!ctx.urlLower.includes(rule.literal)) continue;
       }
       if (!matched) matched = [];
       matched.push(rule);

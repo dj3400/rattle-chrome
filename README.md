@@ -662,6 +662,40 @@ relay overhead.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
 
+### Optimization pass 15 — new-tab YouTube autoplay fix, per-page internal payloads, more hot-path cuts
+
+| Issue / hotspot | Evidence | Fix in pass 15 |
+|---|---|---|
+| Opening a YouTube link in a new tab autoplayed again | `blockAudibleAutoplay` was set on link/bookmark/`window.open` tabs but the autoplay policy handler stopped reading it after the deferred-autoplay work; engaged foreground tabs (`active: true`) returned `allow`, so `target=_blank` / Ctrl+click links on YouTube played immediately. | `tab:autoplay-engaged` now returns `blockUntilGesture` for tabs opened from links/bookmarks/`window.open`. The preload adds a `gesture` mode: audible `play()` requests are queued (pending promise, no `NotAllowedError` and no paused play-button overlay) until the first pointer/key/touch input. Background link tabs keep the existing `defer` mode (silent while hidden, start on tab activation); same-tab omnibox/search and new-window URL opens keep Chrome media-engagement autoplay. |
+| Internal pages received the whole profile on every update | Every open internal tab got the full `internalData()` object (history + bookmarks + all favicons + extensions + settings + passwords + AI config), and `password-manager` fell through to the default full-JSON signature instead of matching `passwords`. | Added `internalPageKind()` host aliases and `internalDataForHost()`: History gets history + only favicons its entries use, Bookmarks gets bookmarks + its icons, New Tab gets shortcuts + its icons, Downloads/Extensions/Settings/AI/Passwords get only their own fields. Bootstrap, incremental `INTERNAL_DATA`, `broadcastInternalDataNow` (one slice per controller+page kind per broadcast) and internal-action responses all use the slim payloads. |
+| Favicon payload dominated internal pages | On the real profile the favicon map is 178 KB (125 icons); History only references ~20 hosts and New Tab 0–2. | `_internalFaviconsFor()` filters icons to hosts referenced by each page and caches slices by history/collections/favicons version. Using real `profile.json` fields: history payload 376.8 KB → 181.6 KB (-52%), bookmarks 376.8 KB → 199.7 KB (-47%), New Tab → 94 B, Settings → 775 B (full main payload also includes vault/extension metadata, so real reductions are at least this large). |
+| Settings search re-scanned DOM text per keystroke | `applyFilter()` read `block.textContent` for every settings section on each debounced input. | Haystacks are built once per render/note change and cached; invalidation hooks cover render, inline notes, sync notice and privacy note updates. |
+| DNR parsed the same request URL twice | `onBeforeRequest` and header hooks each created their own `new URL()`/initiator context; literal `modifyHeaders` rules lowercased the full URL per rule. | `DnrEngine.contextForRequest()` caches parsed contexts per Electron request ID (URL-checked, bounded 1024 entries); `matchModifyRules` computes/caches `ctx.urlLower` lazily. Unit test added for reuse, stale-URL rejection and uncached id-less calls. |
+| Minor renderer work | `updateOmniboxDecorations()` queried the security icon `<use>` node on every state flush. | The `<use>` node is cached once at startup. |
+
+#### Honest remaining limits after pass 15
+
+- `Store.saveAsync()` still runs `JSON.stringify` of the full profile on the main thread before the async file write; measured at **~1.0 ms** for the current 381 KB profile per debounced save. Off-main-thread serialization would require cloning the profile (likely comparable cost), so it was left synchronous.
+- DNR request contexts are cached, but response `modifyHeaders` is still limited to document/sub-frame responses (not every subresource), and `allowAllRequests`/header matching is unchanged.
+- The autoplay policy still uses one blocking `tab:autoplay-engaged` IPC per document start (now an O(1) engagement lookup plus tab flags); it runs before page scripts so the policy is known before media can play.
+- Internal pages receive their complete history/bookmark arrays when their version changes (no pagination/virtualization); DOM row caches and favicon filtering avoid re-serializing unrelated profile data.
+- The full `internalData()` object is still used for unknown internal hosts and as a fallback; known pages use slim slices.
+- No literal 10×/185×/8× claims are made.
+
+### Optimization pass 15 verification
+
+- `npm.cmd test`: **122/122 pass** (new DNR request-context cache test).
+- Smoke test: **56/56 checks pass** (new checks: foreground new-tab link stays paused/pending for 600 ms and plays after the first user gesture; background-tab deferral/activation and new-window autoplay checks still pass).
+- Local autoplay probe (`probe-bg-autoplay.mjs`): background tab `visibilityState=hidden`, play pending/paused while hidden, plays after tab activation; foreground link tab `visibilityState=visible`, play pending/paused after 700 ms, plays after pointer input.
+- Real YouTube probes (fresh temp profile with seeded YouTube engagement, no extensions):
+  - `probe-youtube-fg.mjs`: `https://www.youtube.com/watch?v=aqz-KE-bpKQ` opened in a foreground new tab stayed `paused: true`, `currentTime: 0` for 10 s with the large play-button rect `0×0`; after a pointerdown gesture playback started (`paused: false`, time 2.45 → 9.98 s).
+  - `probe-youtube-bg.mjs`: same URL in a background tab stayed `hidden`, `paused: true`, `currentTime: 0` for 10 s; after clicking its tab strip entry it played (`currentTime` 2.43 → 9.95 s) with the large play-button `0×0`.
+- `probe-first-nav.mjs`: shell ready **440 ms**, example target **289 ms**; all 8 SWs including AdGuard/Ghost/Claude attach; doubleclick redirects to Ghost nooptext, amazon-adsystem rejected. (Single warm dev-machine run; not a controlled A/B benchmark.)
+- `probe-fast-start.mjs`: shell ready **481 ms**, 11 processes through 16 s, only the 6 lightweight SWs, total private **538 MB at 16 s**.
+- `probe-pages-pass14.mjs` (real profile data): Bookmarks 146 rows/227 filtered, History 397 entries, Downloads 3 files, rapid search loop passes after payload/favicon slimming.
+- `probe-bridge.mjs`, `probe-registered.mjs`, `probe-adguard-broad.mjs`, `probe-stuck2.mjs` all still pass.
+- Packaged/signed build: see the Pass 15 package entry in `docs/qa-audit.md` (same build verified and reopened).
+
 ### Optimization pass 12 — lazy heavy blockers, idle DNR GC, extension shim fixes
 
 | Issue found | Evidence | Fix in pass 12 |
