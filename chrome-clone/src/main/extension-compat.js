@@ -51,29 +51,154 @@ const SHIM_FILES = {
     };
   }
 
-  // tabs stubs missing in Electron
-  if (chromeApi.tabs) {
-    if (typeof chromeApi.tabs.create !== 'function') {
-      chromeApi.tabs.create = function (properties, callback) {
+  // commands: Electron lacks commands.onCommand in extension service workers.
+  if (!chromeApi.commands) {
+    chromeApi.commands = {
+      onCommand: makeEvent(),
+      getAll (callback) {
+        if (typeof callback === 'function') setTimeout(() => callback([]), 0);
+        return Promise.resolve([]);
+      },
+    };
+  } else if (!chromeApi.commands.onCommand) {
+    try { chromeApi.commands.onCommand = makeEvent(); } catch {}
+  }
+
+  // scripting: keep native if present, otherwise provide safe async stubs.
+  if (!chromeApi.scripting) {
+    chromeApi.scripting = {
+      executeScript (details, callback) { if (typeof callback === 'function') setTimeout(() => callback([]), 0); return Promise.resolve([]); },
+      insertCSS (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      removeCSS (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+    };
+  }
+
+  // offscreen / identity / idle: permissions Claude and others expect at boot.
+  if (!chromeApi.offscreen) {
+    chromeApi.offscreen = {
+      createDocument (options, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      closeDocument (callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      hasDocument (callback) { if (typeof callback === 'function') setTimeout(() => callback(false), 0); return Promise.resolve(false); },
+    };
+  }
+  if (!chromeApi.identity) {
+    chromeApi.identity = {
+      getAuthToken (options, callback) {
+        const cb = typeof options === 'function' ? options : callback;
+        if (typeof cb === 'function') setTimeout(() => cb(undefined), 0);
+        return Promise.resolve(undefined);
+      },
+      getProfileUserInfo (options, callback) {
+        const cb = typeof options === 'function' ? options : callback;
+        const info = { id: '', email: '' };
+        if (typeof cb === 'function') setTimeout(() => cb(info), 0);
+        return Promise.resolve(info);
+      },
+      clearAllCachedAuthTokens (callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      removeCachedAuthToken (details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); return Promise.resolve(); },
+      launchWebAuthFlow (details, callback) { if (typeof callback === 'function') setTimeout(() => callback(undefined), 0); return Promise.resolve(undefined); },
+    };
+  }
+  if (!chromeApi.idle) {
+    chromeApi.idle = {
+      queryState (interval, callback) { if (typeof callback === 'function') setTimeout(() => callback('active'), 0); return Promise.resolve('active'); },
+      setDetectionInterval () {},
+      onStateChanged: makeEvent(),
+    };
+  }
+  if (!chromeApi.alarms) {
+    chromeApi.alarms = {
+      create () {},
+      clear () { return Promise.resolve(false); },
+      clearAll () { return Promise.resolve(false); },
+      get () { return Promise.resolve(null); },
+      getAll () { return Promise.resolve([]); },
+      onAlarm: makeEvent(),
+    };
+  }
+  if (chromeApi.storage && !chromeApi.storage.session) {
+    try {
+      const sessionStore = {};
+      const pickKeys = (keys) => {
+        if (keys == null) return { ...sessionStore };
+        if (typeof keys === 'string') return Object.prototype.hasOwnProperty.call(sessionStore, keys) ? { [keys]: sessionStore[keys] } : {};
+        if (Array.isArray(keys)) {
+          const out = {};
+          for (const key of keys) if (Object.prototype.hasOwnProperty.call(sessionStore, key)) out[key] = sessionStore[key];
+          return out;
+        }
+        if (typeof keys === 'object') {
+          const out = {};
+          for (const key of Object.keys(keys)) out[key] = Object.prototype.hasOwnProperty.call(sessionStore, key) ? sessionStore[key] : keys[key];
+          return out;
+        }
+        return {};
+      };
+      chromeApi.storage.session = {
+        get (keys, callback) {
+          const result = pickKeys(keys);
+          if (typeof callback === 'function') setTimeout(() => callback(result), 0);
+          return Promise.resolve(result);
+        },
+        set (items, callback) {
+          if (items && typeof items === 'object') Object.assign(sessionStore, items);
+          if (typeof callback === 'function') setTimeout(callback, 0);
+          return Promise.resolve();
+        },
+        remove (keys, callback) {
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const key of list) delete sessionStore[key];
+          if (typeof callback === 'function') setTimeout(callback, 0);
+          return Promise.resolve();
+        },
+        clear (callback) {
+          for (const key of Object.keys(sessionStore)) delete sessionStore[key];
+          if (typeof callback === 'function') setTimeout(callback, 0);
+          return Promise.resolve();
+        },
+      };
+    } catch { /* keep native session storage */ }
+  }
+
+  // tabs stubs missing in Electron (Electron omits chrome.tabs in extension
+  // service workers; extensions such as Claude call tabs.onCreated at startup).
+  if (!chromeApi.tabs) chromeApi.tabs = {};
+  {
+    const tabsApi = chromeApi.tabs;
+    const asyncTabMethod = (value, callback) => {
+      if (typeof callback === 'function') setTimeout(() => callback(value), 0);
+      return Promise.resolve(value);
+    };
+    if (typeof tabsApi.create !== 'function') {
+      tabsApi.create = function (properties, callback) {
         const tab = { id: -1, index: 0, windowId: 1, active: true, pinned: false, url: properties && properties.url, title: properties && properties.url, status: 'loading' };
-        if (typeof callback === 'function') setTimeout(() => callback(tab), 0);
-        return Promise.resolve(tab);
+        return asyncTabMethod(tab, callback);
       };
     }
-    if (typeof chromeApi.tabs.remove !== 'function') {
-      chromeApi.tabs.remove = function (tabIds, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    for (const [method, value] of [['remove', undefined], ['reload', undefined], ['goBack', undefined], ['goForward', undefined], ['highlight', undefined], ['move', undefined], ['update', null], ['get', null], ['getCurrent', null], ['query', []], ['sendMessage', undefined], ['executeScript', undefined], ['insertCSS', undefined], ['removeCSS', undefined], ['captureVisibleTab', undefined], ['discard', undefined]]) {
+      if (typeof tabsApi[method] !== 'function') {
+        tabsApi[method] = function (arg1, arg2, callback) {
+          const cb = typeof arg2 === 'function' ? arg2 : callback;
+          return asyncTabMethod(value, cb);
+        };
+      }
     }
-    if (typeof chromeApi.tabs.duplicate !== 'function') {
-      chromeApi.tabs.duplicate = function (tabId, callback) { if (typeof callback === 'function') setTimeout(() => callback({ id: tabId }), 0); };
+    if (typeof tabsApi.duplicate !== 'function') {
+      tabsApi.duplicate = function (tabId, callback) {
+        if (typeof callback === 'function') setTimeout(() => callback({ id: tabId }), 0);
+        return Promise.resolve({ id: tabId });
+      };
     }
-    if (typeof chromeApi.tabs.executeScript !== 'function') {
-      chromeApi.tabs.executeScript = function (tabId, details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    if (typeof tabsApi.connect !== 'function') {
+      tabsApi.connect = function () {
+        const port = { name: '', postMessage () {}, disconnect () {}, onMessage: makeEvent(), onDisconnect: makeEvent() };
+        return port;
+      };
     }
-    if (typeof chromeApi.tabs.insertCSS !== 'function') {
-      chromeApi.tabs.insertCSS = function (tabId, details, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
-    }
-    if (typeof chromeApi.tabs.captureVisibleTab !== 'function') {
-      chromeApi.tabs.captureVisibleTab = function (windowId, options, callback) { if (typeof callback === 'function') setTimeout(callback, 0); };
+    for (const eventName of ['onCreated', 'onUpdated', 'onRemoved', 'onActivated', 'onMoved', 'onDetached', 'onAttached', 'onHighlighted', 'onReplaced', 'onZoomChange']) {
+      if (!tabsApi[eventName]) {
+        try { tabsApi[eventName] = makeEvent(); } catch {}
+      }
     }
   }
 
@@ -89,7 +214,42 @@ const SHIM_FILES = {
       onCreated: makeEvent(),
       onFocusChanged: makeEvent(),
       onRemoved: makeEvent(),
+      onBoundsChanged: makeEvent(),
     };
+  } else {
+    for (const eventName of ['onCreated', 'onFocusChanged', 'onRemoved', 'onBoundsChanged']) {
+      if (!chromeApi.windows[eventName]) {
+        try { chromeApi.windows[eventName] = makeEvent(); } catch {}
+      }
+    }
+  }
+
+  // downloads: Electron omits the extension downloads API in service workers.
+  if (!chromeApi.downloads) {
+    const emptyAsyncDownload = (value, callback) => {
+      if (typeof callback === 'function') setTimeout(() => callback(value), 0);
+      return Promise.resolve(value);
+    };
+    chromeApi.downloads = {
+      download (options, callback) { return emptyAsyncDownload(1, callback); },
+      search (query, callback) { return emptyAsyncDownload([], callback); },
+      cancel (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      pause (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      resume (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      erase (query, callback) { return emptyAsyncDownload([], callback); },
+      show (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      open (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      removeFile (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      acceptDanger (id, callback) { return emptyAsyncDownload(undefined, callback); },
+      setShelfEnabled (enabled) {},
+      getFileIcon (id, options, callback) { return emptyAsyncDownload('', typeof options === 'function' ? options : callback); },
+      onCreated: makeEvent(),
+      onChanged: makeEvent(),
+      onErased: makeEvent(),
+      onDeterminingFilename: makeEvent(),
+    };
+  } else if (!chromeApi.downloads.onCreated) {
+    try { chromeApi.downloads.onCreated = makeEvent(); } catch {}
   }
 
   if (!chromeApi.cookies) {
@@ -199,6 +359,46 @@ const SHIM_FILES = {
       onClicked: makeEvent(),
     };
   }
+
+  // tabGroups: Electron exposes only part of the API; extensions such as Claude
+  // read tabGroups.Color at service-worker startup and fail to register if the
+  // enum is missing. Provide the Chrome enum values and safe async stubs.
+  try {
+    const tabGroupColors = {
+      GREY: 'grey', BLUE: 'blue', RED: 'red', YELLOW: 'yellow', GREEN: 'green',
+      PINK: 'pink', PURPLE: 'purple', CYAN: 'cyan', ORANGE: 'orange',
+    };
+    if (!chromeApi.tabGroups) {
+      const emptyAsync = () => Promise.resolve(undefined);
+      chromeApi.tabGroups = {
+        TAB_GROUP_ID_NONE: -1,
+        Color: tabGroupColors,
+        query: () => Promise.resolve([]),
+        get: () => Promise.resolve(null),
+        update: emptyAsync,
+        move: emptyAsync,
+        onCreated: makeEvent(),
+        onUpdated: makeEvent(),
+        onMoved: makeEvent(),
+        onRemoved: makeEvent(),
+      };
+    } else if (!chromeApi.tabGroups.Color) {
+      chromeApi.tabGroups.Color = tabGroupColors;
+    }
+  } catch { /* keep native tabGroups */ }
+
+  // debugger: Electron does not expose the full extension debugger event API;
+  // Claude's service worker registers debugger.onEvent/onDetach at startup.
+  try {
+    if (!chromeApi.debugger) chromeApi.debugger = {};
+    if (!chromeApi.debugger.onEvent) chromeApi.debugger.onEvent = makeEvent();
+    if (!chromeApi.debugger.onDetach) chromeApi.debugger.onDetach = makeEvent();
+    for (const method of ['attach', 'detach', 'sendCommand', 'getTargets']) {
+      if (typeof chromeApi.debugger[method] !== 'function') {
+        chromeApi.debugger[method] = () => Promise.resolve(method === 'getTargets' ? [] : undefined);
+      }
+    }
+  } catch { /* keep native debugger */ }
 
   // Relay navigation events from content scripts to the service worker.
   // Content blockers (AdGuard) build their per-tab frame context and cosmetic
@@ -469,6 +669,12 @@ const SHIM_FILES = {
   // sub-frame overhead negligible.
   let isTopFrame = false;
   try { isTopFrame = window.top === window; } catch (e) { isTopFrame = false; }
+  // about:blank / data / blob iframes cannot match URL filters and are very
+  // common on media/news pages; skip relaying them to keep worker wakes low.
+  try {
+    const protocol = String(window.location.protocol || '');
+    if (protocol !== 'http:' && protocol !== 'https:') return;
+  } catch (e) { return; }
 
   const report = (kind) => {
     try {
@@ -598,6 +804,28 @@ function prepareExtension (dir) {
   writeShimFiles(dir);
   let changed = false;
   const metadata = readMetadata(dir);
+  // Heavy ad-block extensions bundle multi-megabyte static rulesets and build
+  // large in-worker filter engines at startup. Electron executes every loaded
+  // extension's service worker script immediately on loadExtension, so these
+  // extensions are registered with the native DNR engine up front and their
+  // loadExtension is deferred until a web page navigation needs them. Flagged
+  // here so dnr-engine can read their already-compiled rules from disk without
+  // forcing a worker wake.
+  const compatResources = Array.isArray(metadata.dnrRuleResources) && metadata.dnrRuleResources.length
+    ? metadata.dnrRuleResources
+    : (manifest.declarative_net_request && Array.isArray(manifest.declarative_net_request.rule_resources)
+      ? manifest.declarative_net_request.rule_resources
+      : []);
+  let originalRuleBytes = 0;
+  for (const resource of compatResources) {
+    if (!resource || typeof resource.path !== 'string' || resource.path.startsWith('rattle-dnr-native/')) continue;
+    try { originalRuleBytes += fs.statSync(path.join(dir, ...resource.path.replace(/\\/g, '/').split('/'))).size; } catch { /* missing */ }
+  }
+  const deferSwStartup = originalRuleBytes > 2 * 1024 * 1024;
+  if (metadata.deferSwStartup !== deferSwStartup) {
+    metadata.deferSwStartup = deferSwStartup;
+    saveMetadata(dir, metadata);
+  }
 
   // Background service worker. The wrapper is written next to the original
   // worker so relative importScripts() calls inside the extension keep resolving
@@ -629,6 +857,11 @@ function prepareExtension (dir) {
     const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
     const originalSpec = `./${path.posix.basename(original)}`;
     const wrapper = `${type === 'module' ? `import '${shimSpec}';\nimport '${originalSpec}';\n` : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`}// rattle-shim:${SHIM_FINGERPRINT}\n`;
+    // Remove the temporary lazy-startup config from earlier builds.
+    try {
+      const staleConfig = path.join(dir, ...(originalDir === '.' ? ['rattle-sw-config.js'] : [...originalDir.split('/'), 'rattle-sw-config.js']));
+      if (fs.existsSync(staleConfig)) fs.unlinkSync(staleConfig);
+    } catch { /* ignore */ }
     const wrapperAbs = path.join(dir, ...wrapperRel.split('/'));
     if (metadata.originalServiceWorker !== original || metadata.wrapperPath !== wrapperRel || metadata.backgroundType !== type) {
       metadata.originalServiceWorker = original;
@@ -681,6 +914,55 @@ function prepareExtension (dir) {
     }
   }
 
+  // Declarative Net Request static rulesets: Chromium/Electron natively parses and
+  // compiles every rule in manifest.declarative_net_request.rule_resources into
+  // its own browser-process index, even though Electron does not enforce those
+  // rules on requests. Rattle enforces the same files from its main-process DNR
+  // engine, so loading the large rule JSON twice wastes seconds of CPU and
+  // hundreds of MB at startup (AdGuard ruleset_2 80k rules, Ghost rule sets).
+  // Keep every ruleset id/flag in the manifest (so the extension API and
+  // updateEnabledRulesets() keep working) but point the native copies at a tiny
+  // valid no-op ruleset. The original paths are preserved in .rattle-compat.json
+  // for dnr-engine.js to compile and enforce.
+  if (manifest.declarative_net_request && Array.isArray(manifest.declarative_net_request.rule_resources)) {
+    const resources = manifest.declarative_net_request.rule_resources;
+    const isNativeStub = (res) => Boolean(res && typeof res.path === 'string' && res.path.startsWith('rattle-dnr-native/'));
+    const looksOriginal = resources.some((res) => res && typeof res.id === 'string' && typeof res.path === 'string' && !isNativeStub(res));
+    if (looksOriginal) {
+      const snapshot = [];
+      for (const res of resources) {
+        if (!res || typeof res.id !== 'string' || typeof res.path !== 'string') continue;
+        snapshot.push({ id: res.id, path: res.path, enabled: res.enabled === true });
+      }
+      if (snapshot.length) {
+        metadata.dnrRuleResources = snapshot;
+        saveMetadata(dir, metadata);
+      }
+    }
+    const stubSource = '[{"id":1,"priority":1,"action":{"type":"allow"},"condition":{"urlFilter":"rattle-native-disabled.invalid"}}]\n';
+    const nextResources = [];
+    for (const res of resources) {
+      if (!res || typeof res !== 'object' || typeof res.id !== 'string') { nextResources.push(res); continue; }
+      const stubRel = `rattle-dnr-native/${crypto.createHash('sha1').update(res.id).digest('hex').slice(0, 16)}.json`;
+      if (res.path !== stubRel) {
+        nextResources.push({ ...res, path: stubRel });
+      } else {
+        nextResources.push(res);
+      }
+      try {
+        const stubAbs = path.join(dir, ...stubRel.split('/'));
+        if (!fs.existsSync(stubAbs)) {
+          fs.mkdirSync(path.dirname(stubAbs), { recursive: true });
+          fs.writeFileSync(stubAbs, stubSource, 'utf8');
+        }
+      } catch { /* best effort: dnr engine still compiles the original file */ }
+    }
+    if (JSON.stringify(nextResources) !== JSON.stringify(resources)) {
+      manifest.declarative_net_request = { ...manifest.declarative_net_request, rule_resources: nextResources };
+      changed = true;
+    }
+  }
+
   // Content scripts: only extensions that actually request webNavigation need
   // the navigation relay shim. Previously every extension with <all_urls> host
   // access (including ad blockers and Dark Mode) got this script injected into
@@ -689,6 +971,13 @@ function prepareExtension (dir) {
   // remove the old shim injections.
   const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
   const needsWebNav = permissions.includes('webNavigation');
+  // Older pass-12 builds stored a webNavRelay flag that mis-detected extensions
+  // which register webNavigation listeners from imported modules (Ghost,
+  // Claude). The permission is the reliable signal; drop the stale field.
+  if (metadata && Object.prototype.hasOwnProperty.call(metadata, 'webNavRelay')) {
+    delete metadata.webNavRelay;
+    saveMetadata(dir, metadata);
+  }
   const isSyntheticShim = (entry) => Boolean(
     entry && Array.isArray(entry.js) && entry.js.length === 1 && entry.js[0] === 'rattle-content-shim.js'
     && Array.isArray(entry.matches) && entry.matches.length === 1 && entry.matches[0] === '<all_urls>'

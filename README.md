@@ -590,6 +590,31 @@ relay overhead.
   `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left),
   app reopened. Running after relaunch: 6 processes / ~825 MB working set on the real profile.
 
+### Optimization pass 12 — lazy heavy blockers, idle DNR GC, extension shim fixes
+
+| Issue found | Evidence | Fix in pass 12 |
+|---|---|---|
+| Cold launch paid for AdGuard + Ghost before any page was opened | Every `loadExtension` starts the MV3 service worker; AdGuard/Ghost workers compile 80k+ / 23k filter rules at launch, burning seconds of CPU and hundreds of MB of RAM on a New Tab launch. | `main.js` now classifies heavy blockers (`.rattle-compat.json` `deferSwStartup`, rule bytes >2 MiB, or known ids), pre-registers their DNR rules from disk via `dnrRegisterExtension(path, null, ext)` without calling `loadExtension`, and defers `loadExtension` until the first web navigation, extension options/action, or popup navigation. `navigateTab`, `ensureTabView`, `will-navigate`, `did-start-navigation` and extension UI handlers await the shared heavy-extension controller before loading the page, so ad blocking is active before the first request. |
+| DNR compile helpers re-read and re-scanned conditions | `dnr-filter.js` used regex detection for common `||domain^` filters, `for...of` over condition keys, and long synchronous compile slices. | Common host rules use a char-code fast path; condition keys use `for...in`; `compileRuleSetAsync` yields with `setImmediate` every 10 ms. |
+| DNR JSON parse/compile peak inflated browser private memory | Dev probe showed browser private ~339 MB with DNR vs ~91 MB without; retained rules are only ~51 MB. | Heavy compile count brackets AdGuard/Ghost static + persisted dynamic compiles; once all finish, a debounced (900 ms) main-process V8 GC reclaims the parse peak. Probe browser private dropped **339 MB → 251 MB**, total private **~729 MB → ~644 MB at 4 s** and **~607 MB at 16 s**. |
+| Heavy blockers still loaded at startup in some paths | Deferred workers could race the first page if DNR compilation was not finished; probe-first-nav initially saw early requests. | Pre-registration schedules static ruleset compile before navigation; first-nav probe confirms `ad.doubleclick.net` redirected to Ghost's `nooptext.js` stub, `aax-us-east.amazon-adsystem.com` rejected (`ERR_BLOCKED_BY_CLIENT`), Amazon-ads fetch rejected, and example.com cosmetic selectors hidden on the **first** navigation. |
+| Claude extension SW failed to register (`reading 'Color'`, `onCreated`, `onCommand`) | Electron's extension service worker omits `chrome.tabs`, `downloads`, `commands`, `tabGroups` enums and `debugger` events; Claude's worker accesses them at top level, showing "Service worker registration failed. Status code: 15" and missing from targets. | `extension-compat.js` SW shim now provides safe fallbacks when missing: `tabGroups.Color`/events, `debugger.onEvent`/`onDetach`, `downloads.onCreated`, `commands.onCommand`, `tabs` methods/events, `windows` events, `scripting`, `offscreen`, `identity`, `idle`, `alarms`, and in-memory `storage.session`. Shim version now `209f28a171`; Claude's SW target now stays running and no extension errors are logged in the full-profile probe. |
+
+#### Honest remaining limits after pass 12
+
+- Heavy extensions (AdGuard, Ghost) load on the first web navigation or extension UI request, not at launch. The very first web page waits for their workers (~0.4–0.7 s in dev probes) while the shell stays responsive; until their workers finish booting, AdGuard/Ghost dynamic/session features that need the worker (for example AdGuard's per-start CSP `modifyHeaders` rebuild and some scriptlet/cosmetic updates) are limited to the precompiled static + persisted dynamic rules already active from disk.
+- Shims added for `chrome.tabs`, `downloads`, `commands`, `tabGroups`, `debugger`, `offscreen`, `identity`, `idle` and `alarms` prevent extension startup crashes and provide safe fallbacks, but they are not full Chrome implementations; extension features that depend on real events/APIs may only partially work.
+- Idle GC reclaims ~80–90 MB of main-process private memory after startup; it does not eliminate DNR's retained compiled-rule memory or its main-thread JSON parse slices.
+- No literal 10×/185×/8× claims are made.
+
+### Optimization pass 12 verification
+
+- Full-profile New Tab probe (`probe-fast-start.mjs`, temp copy of real profile, full extensions, sync off): shell ready **301–325 ms**; only the 6 light workers start (`bgfalblj,dmghijel,fcoeoabg,inomeogf,iogidnfl,oocalimi`); **no AdGuard/Ghost SW through 16 s**; total private **~644 MB at 4 s / ~607 MB at 16 s**, browser private **~251 MB**; with DNR disabled baseline total private was ~395–439 MB, so heavy DNR still costs real memory.
+- First navigation probe (`probe-first-nav.mjs`, full 7-extension profile): example.com target visible **410–679 ms** after nav; all 8 workers including AdGuard, Ghost and Claude attached; injected cosmetic markup hidden (`#google_ads_iframe_99`, `.sponsored-ad` → `none`); first fetch: doubleclick returned `redirected: true` to Ghost's local `web_accessible_resources/nooptext.js`, amazon-adsystem `rejected` (`Failed to fetch`); no Extension Error lines.
+- AdGuard broad probe (`probe-adguard-broad.mjs`): doubleclick/amazon-adsystem/static.doubleclick blocked (`ERR_BLOCKED_BY_CLIENT`), googlesyndication redirected to AdGuard local redirect resource, CNN loaded with 44 cosmetic elements hidden, CSP responses `cruciverba.it` `script-src-attr 'none'` and `deloplen.com` `script-src 'none'`.
+- `npm.cmd test`: **113/113 pass**; smoke test **54/54 checks pass**.
+- Packaged build: **310.8 MB / 20 files**, `resources/app.asar` **1.11 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (10 processes / ~1097 MB working set / ~582 MB private at ~6 s on the real profile).
+
 ### Optimization pass 11 — stop Amazon passkey prompts, one-click official code sign-in
 
 | Issue found | Evidence | Fix in pass 11 |

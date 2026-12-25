@@ -831,3 +831,22 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - Dev + packaged `probe-prime-code.mjs ... helper`: helper visible on Prime SSO email/password; click → `https://www.amazon.com/ap/cvf/transactionapproval?...usflex...` with `Open your Amazon shopping app / Enter the security code... / Enter security code / Verify / Resend code`; storage has return/email/time + `mshopAuto=1` + `continueAuto=1`.
 - `npm.cmd test` 113/113; smoke 54/54.
 - Packaged: 310.8 MB / 21 files, app.asar 1.09 MB, exe 239.47 MB; VMP signed (1301 days); reopened. Real code submission still requires actual Amazon account/Shopping-app approval.
+
+## Optimization pass 12 — defer heavy blockers, reclaim DNR memory, fix extension startup APIs
+
+**Scope:** user reported the app became super slow and asked to optimize the entire app without mistakes; AdGuard/Ghost workers were booting at launch on New Tab, DNR compilation peaked main-process memory, and Claude's extension SW failed registration due to missing Electron extension APIs.
+
+| Area | Evidence | Fix |
+|---|---|---|
+| Launch started heavy blocker workers | AdGuard/Ghost MV3 workers compile 80k+/23k rules; probes showed heavy workers + AdGuard CPU during New Tab startup. | `main.js` separates heavy extensions (`extensionStartupWeight`), pre-registers their DNR rules from disk with `dnrRegisterExtension(path, null, ext)` without `loadExtension`, and loads them once on first web navigation / extension options/action / popup navigation via `heavyExtensionController` awaited by navigation paths. No idle fallback timer. |
+| First navigation had to wait for precompiled blockers | Deferred DNR compile could race the first requests. | Heavy pre-registration schedules static compile from `.rattle-compat.json` resources at launch; deferred `refreshExtension` also compiles persisted Chromium dynamic rules from `DNR Extension Rules/<id>/rules.json` without booting the worker. First-nav probe confirmed rules active on the first request. |
+| DNR parse/compile CPU and memory | `for...of` condition keys and regex host checks; browser private ~339 MB with DNR vs ~91 MB without, retained rules ~51 MB. | `dnr-filter.js` char-code `||host^` fast path + `for...in`; `compileRuleSetAsync` yields with `setImmediate`; `dnr-engine.js` debounced idle V8 GC after heavy compiles. Browser private dropped to ~251 MB, total private ~729 MB → ~644 MB at 4 s / ~607 MB at 16 s. |
+| Claude SW registration failures | Full-profile logs: `Cannot read properties of undefined (reading 'Color')`, `onCreated`, `onCommand`; `Service worker registration failed. Status code: 15`; Claude target missing. | `extension-compat.js` shim (`209f28a171`) adds missing `tabs`, `downloads`, `commands`, `tabGroups`, `debugger`, `scripting`, `offscreen`, `identity`, `idle`, `alarms`, `storage.session` fallbacks. Claude SW now attaches and logs no extension errors. |
+
+### Verification
+
+- `probe-fast-start.mjs` (temp copy of real profile, full extensions, sync off): shell ready 301–325 ms; SW targets only `bgfalblj,dmghijel,fcoeoabg,inomeogf,iogidnfl,oocalimi` through 16 s; no AdGuard/Ghost workers; total private ~644 MB (4 s) / ~607 MB (16 s), browser ~251 MB. DNR-disabled baseline total private ~395–439 MB.
+- `probe-first-nav.mjs` (full profile): example target 410–679 ms; SWs include all 8 including `fcoeoabg,bgnkhhnn,donodhjd`; cosmetic hidden; first fetch doubleclick `redirected:true` to Ghost `web_accessible_resources/nooptext.js`, amazon-adsystem `rejected`; no extension errors.
+- `probe-lazy-adguard.mjs`: local/example pages render, doubleclick rejected, example cosmetic applied; `probe-adguard-broad.mjs`: doubleclick/amazon-adsystem/static.doubleclick `ERR_BLOCKED_BY_CLIENT`, googlesyndication local redirect, CNN hidden 44/200, CSP `script-src-attr 'none'` / `script-src 'none'`.
+- `npm.cmd test` 113/113; smoke 54/54; packaged 310.8 MB / 20 files, app.asar 1.11 MB, exe 239.47 MB, VMP signed 1301 days; app reopened (10 processes, ~1097 MB working set / ~582 MB private at ~6 s on real profile).
+- Remaining limits: heavy blockers load only on first navigation/extension UI, so the first page waits ~0.4–0.7 s and worker-dependent AdGuard/Ghost features finish after boot; API shims are fallbacks, not full Chrome implementations; idle GC does not remove retained compiled rules or JSON parse slices; no literal 10×/185×/8× claims.

@@ -1894,11 +1894,60 @@ function startChromeWatcher() {
   if (chromeWatcherTimer.unref) chromeWatcherTimer.unref();
 }
 
+let heavyExtensionController = null;
+let heavyExtensionsRequestedEarly = false;
+const heavyExtensionIds = new Set();
+
+function heavyExtensionsReady() {
+  return Boolean(heavyExtensionController && heavyExtensionController.ready);
+}
+
+function ensureHeavyExtensionsLoaded(reason) {
+  if (heavyExtensionController) return heavyExtensionController.ensure(reason);
+  heavyExtensionsRequestedEarly = true;
+  return null;
+}
+
+async function awaitHeavyExtensionsLoaded(reason) {
+  let controller = heavyExtensionController;
+  if (!controller) {
+    // Extension restore begins shortly after the shell reports ready; wait
+    // briefly so an early navigation/action still finds the controller.
+    for (let i = 0; i < 24 && !controller; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      controller = heavyExtensionController;
+    }
+  }
+  if (controller) await controller.ensure(reason);
+}
+
+function targetNeedsHeavyExtensions(targetUrl) {
+  const target = String(targetUrl || '');
+  if (/^https?:\/\//i.test(target)) return true;
+  const extMatch = /^chrome-extension:\/\/([a-p]{32})\//i.exec(target);
+  if (extMatch) {
+    const id = extMatch[1];
+    if (heavyExtensionIds.has(id)) return true;
+    const ext = store && Array.isArray(store.data.extensions)
+      ? store.data.extensions.find((item) => item && (item.runtimeId === id || item.id === id))
+      : null;
+    if (ext) {
+      if (heavyExtensionIds.has(ext.runtimeId) || heavyExtensionIds.has(ext.id)) return true;
+    }
+  }
+  return false;
+}
+
 function extensionStartupWeight(ext) {
   // AdGuard / Ghost-style content blockers compile tens of thousands of DNR
-  // rules in their service worker on first boot. Deferring those heavy workers
-  // keeps the first few seconds after launch responsive; lightweight extensions
-  // (toolbar actions, password manager, etc.) still restore immediately.
+  // rules in their service worker on first boot. Electron executes every
+  // extension service worker when loadExtension runs, so these extensions are
+  // pre-registered with the native DNR engine and only loadExtension-ed on the
+  // first web navigation or extension UI request, keeping cold launch light.
+  try {
+    const compat = JSON.parse(fs.readFileSync(path.join(ext.path, '.rattle-compat.json'), 'utf8'));
+    if (compat && compat.deferSwStartup === true) return 100;
+  } catch { /* no compat metadata yet */ }
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(ext.path, 'manifest.json'), 'utf8'));
     let ruleBytes = 0;
@@ -1927,8 +1976,6 @@ async function restorePersistedExtensions() {
     (extensionStartupWeight(ext) >= 100 ? heavy : light).push(ext);
   }
   let changed = false;
-  const startedAt = Date.now();
-  const HEAVY_EXTENSION_DELAY_MS = 900;
   const loadOne = async (ext) => {
     try {
       if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) throw new Error('manifest.json is missing');
@@ -1953,12 +2000,54 @@ async function restorePersistedExtensions() {
     await sleep(35);
   }
   if (heavy.length) {
-    const wait = HEAVY_EXTENSION_DELAY_MS - (Date.now() - startedAt);
-    if (wait > 0) await sleep(wait);
-    for (let i = 0; i < heavy.length; i += 1) {
-      await loadOne(heavy[i]);
-      if (i < heavy.length - 1) await sleep(200);
+    // Register the native DNR rule data for heavy blockers before loading the
+    // extension itself. This keeps ad/tracker blocking ready while their large
+    // service-worker bundles stay unloaded until the first web page needs them.
+    for (const ext of heavy) {
+      try {
+        if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) throw new Error('manifest.json is missing');
+        prepareExtensionForLoad(ext.path);
+        dnrRegisterExtension(ext.path, null, ext);
+        heavyExtensionIds.add(ext.runtimeId || ext.id);
+      } catch (error) {
+        console.warn(`[extensions] could not register ${ext.name || ext.id}:`, error.message);
+        ext.enabled = false;
+        changed = true;
+      }
     }
+    const usableHeavy = heavy.filter((ext) => ext.enabled);
+    if (usableHeavy.length) {
+      let started = false;
+      let startPromise = null;
+      const start = (reason) => {
+        if (started) return startPromise;
+        started = true;
+        startPromise = (async () => {
+          try {
+            for (const ext of usableHeavy) {
+              if (!ext.enabled) continue;
+              heavyExtensionIds.add(ext.runtimeId || ext.id);
+              await loadOne(ext);
+            }
+            if (changed) store.save();
+          } catch (error) {
+            console.warn('[extensions] deferred extension load failed:', error && error.message ? error.message : error);
+          } finally {
+            if (heavyExtensionController) heavyExtensionController.ready = true;
+          }
+        })();
+        return startPromise;
+      };
+      heavyExtensionController = { ready: false, ensure: (reason) => start(reason) };
+      if (heavyExtensionsRequestedEarly) {
+        heavyExtensionsRequestedEarly = false;
+        start('early');
+      }
+    } else {
+      heavyExtensionController = { ready: true, ensure: async () => {} };
+    }
+  } else {
+    heavyExtensionController = { ready: true, ensure: async () => {} };
   }
   if (changed) store.save();
 }
@@ -2773,6 +2862,11 @@ class BrowserWindowController {
         if (/^https:\/\/([^/]+\.)?google\.com(?=[:/]|$)/i.test(wc.getURL())) scheduleGoogleAccountRefresh(600);
       } catch { /* popup closed */ }
     });
+    wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace && /^https?:\/\//i.test(String(url || ''))) {
+        ensureHeavyExtensionsLoaded('navigation');
+      }
+    });
     const blockPrivileged = (event, url) => {
       if (!/^(https?:|about:blank)/i.test(String(url || ''))) event.preventDefault();
     };
@@ -2842,27 +2936,38 @@ class BrowserWindowController {
     const savedZoom = zoomForUrl(target, tab.zoom || 1, !this.incognito);
     tab.zoom = savedZoom;
     try { wc.setZoomFactor(savedZoom); } catch { /* ignore */ }
-    // Restore back/forward history when a discarded tab is woken up. Only the
-    // lightweight URL/title entries are kept; pageState blobs are dropped so a
-    // sleeping tab holds almost no memory.
-    const history = tab.discardedHistory;
-    if (history && Array.isArray(history.entries) && history.entries.length
-      && history.entries[history.index] && history.entries[history.index].url === target) {
-      tab.discardedHistory = null;
-      try {
-        const restorePromise = wc.navigationHistory.restore(history);
-        if (restorePromise && typeof restorePromise.catch === 'function') {
-          restorePromise.catch(() => {
-            if (tab.wc === wc) wc.loadURL(target).catch(() => { /* did-fail-load handles it */ });
-          });
+    const startLoad = () => {
+      if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed()) return;
+      // Restore back/forward history when a discarded tab is woken up. Only the
+      // lightweight URL/title entries are kept; pageState blobs are dropped so a
+      // sleeping tab holds almost no memory.
+      const history = tab.discardedHistory;
+      if (history && Array.isArray(history.entries) && history.entries.length
+        && history.entries[history.index] && history.entries[history.index].url === target) {
+        tab.discardedHistory = null;
+        try {
+          const restorePromise = wc.navigationHistory.restore(history);
+          if (restorePromise && typeof restorePromise.catch === 'function') {
+            restorePromise.catch(() => {
+              if (tab.wc === wc) wc.loadURL(target).catch(() => { /* did-fail-load handles it */ });
+            });
+          }
+        } catch {
+          try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
         }
-      } catch {
+      } else {
+        tab.discardedHistory = null;
         try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
       }
-    } else {
-      tab.discardedHistory = null;
-      try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
+    };
+    if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
+      const token = (tab.navToken = (tab.navToken || 0) + 1);
+      awaitHeavyExtensionsLoaded('navigation').then(() => {
+        if (tab.wc === wc && tab.navToken === token) startLoad();
+      }).catch(() => {});
+      return tab;
     }
+    startLoad();
     return tab;
   }
 
@@ -3200,7 +3305,17 @@ class BrowserWindowController {
     tab.isLoading = true;
     this.notifyState();
     if (!tab.wc) this.ensureTabView(tab, { initialLoad: false });
-    if (tab.wc) tab.wc.loadURL(target).catch(() => { /* did-fail-load handles it */ });
+    if (!tab.wc) return;
+    if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
+      const token = (tab.navToken = (tab.navToken || 0) + 1);
+      const wc = tab.wc;
+      awaitHeavyExtensionsLoaded('navigation').then(() => {
+        if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token) return;
+        try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
+      }).catch(() => {});
+      return;
+    }
+    tab.wc.loadURL(target).catch(() => { /* did-fail-load handles it */ });
   }
 
   showSafetyWarning(tab, unsafeUrl, threat) {
@@ -3604,6 +3719,7 @@ class BrowserWindowController {
 
     wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
+        if (/^https?:\/\//i.test(String(url || ''))) ensureHeavyExtensionsLoaded('navigation');
         tab.isLoading = true;
         this.syncNav(tab);
         this.notifyState();
@@ -3784,7 +3900,26 @@ class BrowserWindowController {
           setImmediate(() => {
             if (this.tabs.has(tab.id)) this.showSafetyWarning(tab, url, threat);
           });
+          return;
         }
+      }
+      if (targetNeedsHeavyExtensions(url) && !heavyExtensionsReady()) {
+        event.preventDefault();
+        const token = (tab.navToken = (tab.navToken || 0) + 1);
+        awaitHeavyExtensionsLoaded('navigation').then(() => {
+          if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token) return;
+          const target = normalizeForLoad(url);
+          tab.error = null;
+          tab.showingError = false;
+          tab.showingSafety = false;
+          tab.safety = null;
+          tab.targetUrl = target;
+          tab.actualUrl = target;
+          tab.url = urlTools.toDisplayUrl(target);
+          tab.isLoading = true;
+          this.notifyState();
+          try { wc.loadURL(target).catch(() => { /* did-fail-load handles it */ }); } catch { /* tab closing */ }
+        }).catch(() => {});
       }
     });
 
@@ -4584,6 +4719,7 @@ class BrowserWindowController {
       case 'extensions.options': {
         const ext = (store.data.extensions || []).find((item) => item.id === payload.id);
         if (!ext || !ext.enabled) { actionError = 'Enable this extension first.'; break; }
+        await awaitHeavyExtensionsLoaded('options');
         const manifest = getExtensionCompat().readManifest(ext.path);
         const page = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
         if (!page) { actionError = 'This extension has no options page.'; break; }
@@ -4594,6 +4730,7 @@ class BrowserWindowController {
       case 'extensions.action': {
         const ext = (store.data.extensions || []).find((item) => item.id === payload.id);
         if (!ext || !ext.enabled) { actionError = 'Enable this extension first.'; break; }
+        await awaitHeavyExtensionsLoaded('action');
         const manifest = getExtensionCompat().readManifest(ext.path);
         const action = (manifest && manifest.action) || {};
         const runtimeId = ext.runtimeId || ext.id;

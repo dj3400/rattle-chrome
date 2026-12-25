@@ -371,7 +371,7 @@ function compileRule(raw) {
   }
   const condition = raw.condition;
   if (!condition || typeof condition !== 'object') return null;
-  for (const key of Object.keys(condition)) {
+  for (const key in condition) {
     if (!SUPPORTED_CONDITION_KEYS.has(key)) return null;
   }
   if (condition.responseHeaders || condition.excludedResponseHeaders || condition.tabIds || condition.excludedTabIds) return null;
@@ -449,13 +449,24 @@ function compileRule(raw) {
     compiled.kind = 'anyUrl';
     return compiled;
   }
-  const simpleMatch = /^\|\|([A-Za-z0-9.-]+)\^$/.exec(urlFilter);
-  if (simpleMatch && !caseSensitive) {
-    const hostKey = simpleMatch[1].toLowerCase();
-    if (hostKey && !hostKey.startsWith('.') && !hostKey.endsWith('.')) {
-      compiled.kind = 'simpleDomain';
-      compiled.hostKey = hostKey;
-      return compiled;
+  if (!caseSensitive && urlFilter.length >= 4
+    && urlFilter.charCodeAt(0) === 124 && urlFilter.charCodeAt(1) === 124
+    && urlFilter.charCodeAt(urlFilter.length - 1) === 94) {
+    let simpleHost = true;
+    for (let i = 2; i < urlFilter.length - 1; i += 1) {
+      const c = urlFilter.charCodeAt(i);
+      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 45 || c === 46)) {
+        simpleHost = false;
+        break;
+      }
+    }
+    if (simpleHost) {
+      const hostKey = urlFilter.slice(2, -1).toLowerCase();
+      if (hostKey && !hostKey.startsWith('.') && !hostKey.endsWith('.')) {
+        compiled.kind = 'simpleDomain';
+        compiled.hostKey = hostKey;
+        return compiled;
+      }
     }
   }
   if (!caseSensitive && !/[*^|]/.test(urlFilter)) {
@@ -1004,21 +1015,24 @@ function compileRuleSetAsync(rawRules, meta, options) {
   const sliceMs = Math.max(2, (options && options.sliceMs) || 10);
   const raw = state.rawRules;
   let index = 0;
+  const schedule = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
   return new Promise((resolve, reject) => {
     const step = () => {
       try {
         const started = Date.now();
+        let sinceClockCheck = 0;
         while (index < raw.length) {
           addRuleToCompileState(state, raw[index]);
           index += 1;
-          // Check the clock on every rule so giant requestDomains lists are the
-          // only long unit; yielding with a macrotask (setTimeout 0) instead of
-          // setImmediate lets Chromium/native main-thread events run between
-          // slices so UI interactions are not starved while rules compile.
-          if (Date.now() - started >= sliceMs) break;
+          // Check the clock every few rules instead of every rule; giant
+          // requestDomains lists are the only long unit. setImmediate yields to
+          // the main event loop/native IPC each slice without the ~4 ms nested
+          // timer clamp that stretched startup compilation to several seconds.
+          sinceClockCheck += 1;
+          if ((sinceClockCheck & 15) === 0 && Date.now() - started >= sliceMs) break;
         }
         if (index < raw.length) {
-          setTimeout(step, 0);
+          schedule(step);
           return;
         }
         state.rawRules = null;
@@ -1027,7 +1041,7 @@ function compileRuleSetAsync(rawRules, meta, options) {
         reject(error);
       }
     };
-    setTimeout(step, 0);
+    schedule(step);
   });
 }
 

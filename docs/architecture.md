@@ -1156,3 +1156,55 @@ window.
 - Passkey guard probe confirms no Amazon/Prime WebAuthn request can reach native UI.
 - `npm.cmd test` 113/113; smoke 54/54; packaged 310.8 MB / 21 files, app.asar 1.09 MB, exe 239.47 MB,
   VMP signed 1301 days, app reopened.
+
+## Optimization pass 12 — deferred heavy blockers, DNR memory reclaim and extension API shims
+
+### Deferred heavy extensions (`src/main/main.js`)
+
+- `extensionStartupWeight(ext)` returns 100 for `.rattle-compat.json` `deferSwStartup`, manifests with
+  total `declarative_net_request.rule_resources` bytes >2 MiB, and known AdGuard/Ghost ids; light
+  workers still load sequentially with 35 ms spacing.
+- Heavy extensions are prepared (`prepareExtensionForLoad`) and **pre-registered** with the DNR engine
+  (`dnrRegisterExtension(ext.path, null, ext)`, `loaded = null`) without calling `loadExtension`.
+- `heavyExtensionController = { ready, ensure(reason) }` deduplicates the deferred load. It loads the
+  heavy extensions once on the first web navigation, extension options/action, or popup navigation;
+  `navigateTab`, `ensureTabView`, `wireTab` `will-navigate`/`did-start-navigation` and
+  `registerPopupWindow` start/await it, using the existing `tab.navToken` to drop stale navigations.
+- There is deliberately no idle timer: New Tab launches never start AdGuard/Ghost workers.
+
+### DNR pre-registration and memory (`src/main/dnr-engine.js`, `src/main/dnr-filter.js`)
+
+- `registerExtension(dir, loaded, storeExtension)` accepts `loaded = null` for pre-registration,
+  marks `preRegistered`, scans workers, and schedules `refreshExtension`; a later real
+  `loadExtension` with the same directory keeps the compiled rule sets and just rescans/refreshes.
+- Deferred blockers (`deferSwStartup`) no longer need a running worker at launch:
+  `refreshExtension` compiles manifest-enabled static rule sets, then if no worker is attached calls
+  `syncPersistedDynamicRules(ext)` to read Chromium's persisted
+  `Partitions/<partition>/DNR Extension Rules/<runtimeId>/rules.json`, avoiding a forced worker or
+  hidden bridge renderer. Static fingerprints (path/size/mtime/disabled ids) skip recompiles.
+- Heavy compile brackets (`beginHeavyCompile`/`endHeavyCompile`, >1 MB static files or >2000 runtime
+  rules) feed a debounced 900 ms idle `collectMainGarbage()` that lazily exposes V8 GC and reclaims
+  JSON parse/compile peaks.
+- `dnr-filter.js`: char-code fast path for `||host^` simple-domain filters, `for...in` condition
+  scanning, and `setImmediate` sliced compilation (10 ms budget, clock check every 16 rules).
+
+### Extension API shims (`src/main/extension-compat.js`)
+
+- SW shim version `209f28a171`: adds missing Electron extension APIs used at service-worker top level
+  by Claude and others: `tabGroups.Color`/events, `debugger.onEvent`/`onDetach` + command stubs,
+  `downloads` (including `onCreated`), `commands.onCommand`, full `tabs` method/event stubs (created
+  even when Electron omits `chrome.tabs` in SW contexts), `windows` events, `scripting`, `offscreen`,
+  `identity`, `idle`, `alarms`, and in-memory `storage.session`.
+- Unregistered-worker debug logging is deduplicated per runtime id.
+
+### Verified outcomes
+
+- Full-profile New Tab probe: shell ready 301–325 ms; 6 light SWs only; no AdGuard/Ghost SW by 16 s;
+  total private ~644 MB at 4 s / ~607 MB at 16 s; browser private ~251 MB after idle GC.
+- First-nav probe: example.com target 410–679 ms; all 8 SWs attached; doubleclick fetched as a
+  Ghost redirect to local `nooptext.js`, amazon-adsystem rejected; cosmetic selectors hidden; no
+  Extension Error logs.
+- AdGuard broad probe: network blocks + googlesyndication local redirect + CNN cosmetic + CSP
+  modifications verified.
+- `npm.cmd test` 113/113; smoke 54/54; packaged 310.8 MB / 20 files, app.asar 1.11 MB, exe 239.47 MB,
+  VMP signed (1301 days), app reopened (10 processes / ~582 MB private on real profile).

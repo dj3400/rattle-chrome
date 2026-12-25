@@ -14,6 +14,19 @@ const path = require('node:path');
 const { BrowserWindow, ipcMain, app } = require('electron');
 const dnr = require('./dnr-filter');
 
+let exposedGc = null;
+function collectMainGarbage() {
+  try {
+    if (!exposedGc) {
+      const v8 = require('node:v8');
+      const vm = require('node:vm');
+      v8.setFlagsFromString('--expose_gc');
+      exposedGc = vm.runInNewContext('gc');
+    }
+    if (typeof exposedGc === 'function') exposedGc();
+  } catch { /* best effort */ }
+}
+
 const DNR_WORKER_PENDING = Symbol('dnrWorkerPending');
 const DNR_WORKER_PENDING_WINDOW_MS = 15000;
 
@@ -112,6 +125,8 @@ class DnrEngine {
     this.rulesetState = null;
     this.rulesetStateDirty = false;
     this.rulesetStateTimer = null;
+    this.heavyCompiles = 0;
+    this.gcTimer = null;
     this.stats = {
       requests: 0,
       blocked: 0,
@@ -122,6 +137,28 @@ class DnrEngine {
       workerQueries: 0,
       lastBlock: null,
     };
+  }
+
+  beginHeavyCompile() {
+    this.heavyCompiles += 1;
+    if (this.gcTimer) {
+      clearTimeout(this.gcTimer);
+      this.gcTimer = null;
+    }
+  }
+
+  endHeavyCompile() {
+    this.heavyCompiles = Math.max(0, this.heavyCompiles - 1);
+    if (this.heavyCompiles !== 0) return;
+    if (this.gcTimer) clearTimeout(this.gcTimer);
+    // Parse/compile peaks (tens of MB of raw JSON rule objects) inflate V8's
+    // committed heap even after the filters are compacted. Reclaim that space
+    // once all heavy rulesets have settled and the main thread is idle.
+    this.gcTimer = setTimeout(() => {
+      this.gcTimer = null;
+      if (this.heavyCompiles === 0) collectMainGarbage();
+    }, 900);
+    if (this.gcTimer.unref) this.gcTimer.unref();
   }
 
   rulesetStatePath() {
@@ -305,7 +342,11 @@ class DnrEngine {
     const runtimeId = match[1];
     const ext = this.extensions.get(runtimeId);
     if (!ext) {
-      debugLog('worker running for unregistered extension', runtimeId);
+      if (!this.unregisteredWorkerLog) this.unregisteredWorkerLog = new Set();
+      if (!this.unregisteredWorkerLog.has(runtimeId)) {
+        this.unregisteredWorkerLog.add(runtimeId);
+        debugLog('worker running for unregistered extension', runtimeId);
+      }
       return null;
     }
     const previousRuntimeState = this.workerStateByRuntime.get(runtimeId);
@@ -604,6 +645,22 @@ class DnrEngine {
   async registerExtension(dir, loaded, storeExtension) {
     const runtimeId = (loaded && loaded.id) || (storeExtension && (storeExtension.runtimeId || storeExtension.id));
     if (!runtimeId || !dir) return;
+    // Heavy extensions are pre-registered from disk before loadExtension so
+    // their DNR protection is active without starting their worker. When the
+    // extension is finally loaded for a page navigation, keep the already
+    // compiled rule sets and just rescan for the newly started worker.
+    const existing = this.extensions.get(runtimeId);
+    if (existing) {
+      let sameDir = false;
+      try { sameDir = path.resolve(existing.dir) === path.resolve(dir); } catch { /* ignore */ }
+      if (sameDir && (existing.preRegistered || !loaded)) {
+        existing.preRegistered = !loaded ? true : false;
+        existing.loadedAt = Date.now();
+        this.scanRunningWorkers();
+        this.scheduleRefresh(existing, 60);
+        return;
+      }
+    }
     // A reload replaces any previous state for this extension id.
     for (const [key, existing] of this.extensions) {
       if (key === runtimeId || (storeExtension && existing.id && existing.id === storeExtension.id) || (existing.dir && path.resolve(existing.dir) === path.resolve(dir))) {
@@ -640,11 +697,24 @@ class DnrEngine {
       workerState: null,
       workerBroken: false,
       dormant: false,
+      deferSwStartup: false,
+      preRegistered: !loaded,
+      persistedDynamicStat: '',
       loadedAt: Date.now(),
     };
-    const resources = manifest.declarative_net_request && Array.isArray(manifest.declarative_net_request.rule_resources)
+    let resources = manifest.declarative_net_request && Array.isArray(manifest.declarative_net_request.rule_resources)
       ? manifest.declarative_net_request.rule_resources
       : [];
+    // prepareExtension() rewrites the manifest copies that Chromium loads to
+    // tiny stub rulesets (saving native DNR compile time/memory) and keeps the
+    // real rule file paths in .rattle-compat.json. Enforce the original files.
+    try {
+      const compat = JSON.parse(fs.readFileSync(path.join(dir, '.rattle-compat.json'), 'utf8'));
+      if (compat && Array.isArray(compat.dnrRuleResources) && compat.dnrRuleResources.length) {
+        resources = compat.dnrRuleResources;
+      }
+      if (compat && compat.deferSwStartup === true) ext.deferSwStartup = true;
+    } catch { /* use manifest resources */ }
     for (const resource of resources) {
       if (!resource || typeof resource.id !== 'string' || typeof resource.path !== 'string') continue;
       ext.manifestRuleResources.set(resource.id, {
@@ -905,11 +975,16 @@ class DnrEngine {
 
   async compileStaticRuleset(ext, resource, disabledIds, fingerprint) {
     const startedAt = Date.now();
+    let heavy = false;
     try {
       const full = path.join(ext.dir, resource.path);
       if (!fs.existsSync(full)) return null;
       const source = await fs.promises.readFile(full, 'utf8');
       if (!this.extensions.has(ext.runtimeId)) return null;
+      if (source.length > 1024 * 1024) {
+        heavy = true;
+        this.beginHeavyCompile();
+      }
       const raw = JSON.parse(source);
       let rules = raw;
       if (disabledIds && disabledIds.size) rules = raw.filter((rule) => !rule || !disabledIds.has(rule.id));
@@ -927,12 +1002,16 @@ class DnrEngine {
     } catch (error) {
       console.warn(`[adblock] could not compile ruleset ${resource.id} for ${ext.id}:`, error && error.message ? error.message : error);
       return null;
+    } finally {
+      if (heavy) this.endHeavyCompile();
     }
   }
 
   async compileRuntimeRuleset(ext, kind, rawRules, fingerprint) {
     if (!Array.isArray(rawRules) || rawRules.length === 0) return null;
     const startedAt = Date.now();
+    const heavy = rawRules.length > 2000;
+    if (heavy) this.beginHeavyCompile();
     try {
       const compiled = await dnr.compileRuleSetAsync(rawRules, {
         extensionId: ext.id,
@@ -947,6 +1026,8 @@ class DnrEngine {
     } catch (error) {
       console.warn(`[adblock] could not compile ${kind} rules for ${ext.id}:`, error && error.message ? error.message : error);
       return null;
+    } finally {
+      if (heavy) this.endHeavyCompile();
     }
   }
 
@@ -976,6 +1057,51 @@ class DnrEngine {
     this.rebuildActive(ext);
   }
 
+  persistedDynamicRulesPath(ext) {
+    try {
+      const partition = String(this.partition || '');
+      if (!partition.startsWith('persist:')) return '';
+      const name = partition.slice('persist:'.length);
+      if (!name) return '';
+      return path.join(app.getPath('userData'), 'Partitions', name, 'DNR Extension Rules', ext.runtimeId, 'rules.json');
+    } catch { return ''; }
+  }
+
+  // Heavy extensions keep their service worker asleep during app launch. Their
+  // dynamic DNR rules are still persisted by Chromium, so load them straight
+  // from the extension's DNR store for immediate network protection without
+  // booting the worker (which later wakes on the first page and reuses the same
+  // compiled snapshot because the rule fingerprint matches).
+  async syncPersistedDynamicRules(ext) {
+    const file = this.persistedDynamicRulesPath(ext);
+    if (!file) return;
+    let stat;
+    try { stat = await fs.promises.stat(file); } catch { return; }
+    const statKey = `${stat.size}:${stat.mtimeMs}`;
+    if (ext.persistedDynamicStat === statKey) return;
+    let rules = [];
+    try {
+      const text = await fs.promises.readFile(file, 'utf8');
+      const parsed = JSON.parse(text);
+      rules = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.rules) ? parsed.rules : []);
+    } catch { return; }
+    if (!this.extensions.has(ext.runtimeId)) return;
+    ext.persistedDynamicStat = statKey;
+    const fingerprint = runtimeRulesFingerprint('dynamic', rules);
+    if (rules.length) {
+      if (!ext.dynamicRuleSet || ext.dynamicFingerprint !== fingerprint) {
+        const compiled = await this.compileRuntimeRuleset(ext, 'dynamic', rules, fingerprint);
+        if (!this.extensions.has(ext.runtimeId)) return;
+        ext.dynamicRuleSet = compiled;
+        ext.dynamicFingerprint = fingerprint;
+      }
+    } else {
+      ext.dynamicRuleSet = null;
+      ext.dynamicFingerprint = '';
+    }
+    this.rebuildActive(ext);
+  }
+
   rebuildActive(ext) {
     const active = [];
     for (const id of ext.enabledRulesetIds) {
@@ -1001,7 +1127,23 @@ class DnrEngine {
       // slip through while the extension's service worker boots.
       await this.syncStaticRuleSets(ext);
       if (!this.extensions.has(ext.runtimeId)) return;
-      let state = await this.queryWorkerState(ext);
+      let state;
+      if (ext.deferSwStartup) {
+        // Don't force-start heavy blocker workers at launch. If one is already
+        // running (for example after the first page navigation), query it;
+        // otherwise enforce its persisted dynamic rules directly and wait for
+        // the worker's registered/changed events to trigger a refresh.
+        this.scanRunningWorkers();
+        if (this.workerStateByRuntime.has(ext.runtimeId)) {
+          state = await this.queryWorkerState(ext);
+        } else {
+          await this.syncPersistedDynamicRules(ext);
+          ext.compiledReady = true;
+          return;
+        }
+      } else {
+        state = await this.queryWorkerState(ext);
+      }
       if (state === DNR_WORKER_PENDING) {
         // Worker is still booting; manifest-default static rulesets are already
         // active. Check back shortly instead of creating a hidden bridge window
