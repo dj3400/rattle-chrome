@@ -170,6 +170,17 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     }
   }
 
+  function tabAgo(timestamp) {
+    const seconds = Math.max(0, Math.round((Date.now() - timestamp) / 1000));
+    if (seconds < 60) return `${seconds} sec${seconds === 1 ? '' : 's'} ago`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes} min ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} hr${hours === 1 ? '' : 's'} ago`;
+    const days = Math.floor(hours / 24);
+    return `${days} day${days === 1 ? '' : 's'} ago`;
+  }
+
   function internalIconFor(tab) {
     const match = /^rattle:\/\/([^/?#]+)/i.exec(tab.actualUrl || '');
     if (!match) return null;
@@ -2339,7 +2350,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       return `${tab.title} ${tab.url}`.toLowerCase().includes(query);
     });
     if (tabSearchSelected >= tabs.length) tabSearchSelected = Math.max(0, tabs.length - 1);
-    const tabsSignature = tabs.map((tab) => `${tab.id}~${tab.title || ''}~${tab.url || ''}~${tab.favicon || ''}~${tab.isInternal ? 1 : 0}~${tab.id === state.activeTabId ? 1 : 0}`).join('|');
+    const tabsSignature = tabs.map((tab) => `${tab.id}~${tab.title || ''}~${tab.url || ''}~${tab.favicon || ''}~${tab.lastActiveAt || 0}~${tab.isInternal ? 1 : 0}~${tab.id === state.activeTabId ? 1 : 0}`).join('|');
     const signature = `${query}|${tabsSignature}`;
     if (signature === tabSearchListSignature) {
       updateTabSearchSelection();
@@ -2348,6 +2359,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     tabSearchListSignature = signature;
 
     tabSearchList.textContent = '';
+    tabSearchList.appendChild(el('div', 'tab-search-section', 'Open Tabs'));
     if (tabs.length === 0) {
       tabSearchList.appendChild(el('div', 'tab-search-empty', 'No tabs found'));
       return;
@@ -2356,9 +2368,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       const row = el('button', 'tab-search-row');
       row.type = 'button';
       if (index === tabSearchSelected) row.classList.add('selected');
+      const iconWrap = el('span', 'tab-search-favicon');
       const tabSearchFallback = () => {
-        if (tab.isInternal) row.replaceChild(svgIcon(internalIconFor(tab) || 'i-info', 'icon icon-16'), row.firstChild);
-        else row.replaceChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url), row.firstChild);
+        if (tab.isInternal) iconWrap.replaceChildren(svgIcon(internalIconFor(tab) || 'i-info', 'icon icon-16'));
+        else iconWrap.replaceChildren(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url));
       };
       if (tab.favicon) {
         const img = document.createElement('img');
@@ -2366,14 +2379,28 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         img.decoding = 'async';
         img.src = tab.favicon;
         img.addEventListener('error', tabSearchFallback, { once: true });
-        row.appendChild(img);
+        iconWrap.appendChild(img);
       } else if (tab.isInternal) {
-        row.appendChild(svgIcon(internalIconFor(tab) || 'i-info', 'icon icon-16'));
+        iconWrap.appendChild(svgIcon(internalIconFor(tab) || 'i-info', 'icon icon-16'));
       } else {
-        row.appendChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url));
+        iconWrap.appendChild(fallbackFaviconLetter(tab.title, tab.actualUrl || tab.url));
       }
-      row.appendChild(el('span', '', tab.title || tab.url));
-      if (tab.id === state.activeTabId) row.appendChild(el('em', '', 'Current tab'));
+      const text = el('span', 'tab-search-text');
+      text.appendChild(el('span', 'tab-search-title', tab.title || tab.url));
+      const url = tab.actualUrl || tab.url || '';
+      const subtitle = [hostOf(url), tab.lastActiveAt ? tabAgo(tab.lastActiveAt) : ''].filter(Boolean).join(' • ');
+      text.appendChild(el('span', 'tab-search-sub', subtitle));
+      const close = el('span', 'tab-search-close');
+      close.setAttribute('role', 'button');
+      close.title = 'Close';
+      close.appendChild(svgIcon('i-close', 'icon icon-16'));
+      close.addEventListener('click', (event) => {
+        event.stopPropagation();
+        api.command({ type: 'tab:close', id: tab.id });
+      });
+      row.appendChild(iconWrap);
+      row.appendChild(text);
+      row.appendChild(close);
       row.addEventListener('mouseenter', () => {
         tabSearchSelected = index;
         updateTabSearchSelection();

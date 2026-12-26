@@ -6498,6 +6498,7 @@ class BrowserWindowController {
       title: tab.title || hostOf(url) || 'New Tab',
       url: tab.url,
       actualUrl: tab.actualUrl,
+      lastActiveAt: Number(tab.lastActiveAt) || 0,
       favicon: tab.favicon,
       isLoading: tab.isLoading,
       canGoBack: tab.canGoBack,
