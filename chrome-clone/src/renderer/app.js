@@ -1106,16 +1106,18 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       items.push({ type: 'search', primary: text, secondary: 'Google Search', value: text });
     }
 
-    const seenUrls = new Set(items.filter((item) => item.type === 'url').map((item) => item.value));
-    for (const entry of result.history || []) {
-      if (seenUrls.has(entry.url)) continue;
-      seenUrls.add(entry.url);
-      items.push({ type: 'history', primary: entry.title || entry.url, secondary: entry.url, url: entry.url });
-    }
-    for (const entry of result.bookmarks || []) {
-      if (seenUrls.has(entry.url)) continue;
-      seenUrls.add(entry.url);
-      items.push({ type: 'bookmark', primary: entry.title || entry.url, secondary: entry.url, url: entry.url });
+    const seenUrls = new Set(items.filter((item) => item.type === 'url').map((item) => String(item.value).toLowerCase()));
+    // The main process supplies one ranked local list. Retain the old arrays
+    // as a fallback for older preload/demo hosts and for API compatibility.
+    const localEntries = Array.isArray(result.local)
+      ? result.local
+      : [...(result.history || []).map((entry) => ({ ...entry, source: 'history' })), ...(result.bookmarks || []).map((entry) => ({ ...entry, source: 'bookmark' }))];
+    for (const entry of localEntries) {
+      const key = String(entry.url || '').toLowerCase();
+      if (!key || seenUrls.has(key)) continue;
+      seenUrls.add(key);
+      const type = entry.source === 'bookmark' ? 'bookmark' : 'history';
+      items.push({ type, primary: entry.title || entry.url, secondary: entry.url, url: entry.url });
     }
     return items.slice(0, 10);
   }
@@ -1260,6 +1262,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
           const merged = {
             history: result.history || [],
             bookmarks: result.bookmarks || [],
+            local: result.local,
             searches: [...(result.searches || []), ...extraSearches],
             entities: [...(result.entities || []), ...extraEntities],
           };

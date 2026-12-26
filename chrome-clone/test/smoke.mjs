@@ -612,6 +612,20 @@ async function main() {
     const bookmarks = track(await connectTarget(bookmarksTarget, 'bookmarks'));
     await waitFor(async () => (await bookmarks.evaluate(`[...document.querySelectorAll('.row-title')].some((node) => node.textContent === 'Smoke Second')`)) === true, { label: 'bookmark listed' });
     ok('bookmark added and listed on chrome://bookmarks');
+    // Add a distinct bookmark through the real manager action. The bookmarked
+    // current page also has a history row, so a second URL makes this test
+    // exercise mixed-source ranking rather than duplicate-URL precedence.
+    const distinctBookmarkUrl = `http://127.0.0.1:${sitePort}/bookmark-only`;
+    const bookmarked = await bookmarks.evaluate(`window.chromeClone.action('bookmarks.add', { title: 'Smoke Bookmark', url: ${JSON.stringify(distinctBookmarkUrl)}, folder: 'Bookmarks bar' })`);
+    assert(bookmarked && !bookmarked.actionError, 'distinct bookmark action succeeds');
+    const rankedSuggestions = await shell.evaluate(`window.browserAPI.suggest('Smoke')`);
+    assert(Array.isArray(rankedSuggestions.local), 'suggestion API returns the combined local ranking');
+    assert(rankedSuggestions.local.some((entry) => entry.source === 'history'), 'combined ranking includes history');
+    assert(rankedSuggestions.local.some((entry) => entry.source === 'bookmark' && entry.url === distinctBookmarkUrl), 'combined ranking includes the distinct bookmark');
+    assertEqual(new Set(rankedSuggestions.local.map((entry) => entry.url.toLowerCase())).size, rankedSuggestions.local.length, 'combined ranking deduplicates URLs');
+    ok('omnibox ranks history and bookmarks together without duplicate URLs');
+    // Remove the fixture so the existing manager deletion checks remain isolated.
+    await bookmarks.evaluate(`window.chromeClone.action('bookmarks.remove', { id: ${JSON.stringify(bookmarked.bookmarks.find((item) => item.url === distinctBookmarkUrl)?.id)} })`);
     await screenshot(bookmarks, 'smoke-bookmarks.png');
     // Add-bookmark validation (page-level fix from the audit): invalid URLs must
     // show an inline error and leave the modal open.

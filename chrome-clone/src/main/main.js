@@ -26,6 +26,7 @@ const { execFile, execFileSync } = require('node:child_process');
 const { Store } = require('./store');
 const urlTools = require('../shared/url');
 const calculator = require('../shared/calculator');
+const { rankLocalSuggestions } = require('../shared/omnibox');
 const { parseCoreOutput } = require('../shared/core-protocol');
 const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
@@ -6620,12 +6621,21 @@ class BrowserWindowController {
   async getSuggestions(text) {
     const q = String(text || '').trim();
     if (!q) return { history: [], bookmarks: [], searches: [] };
-    const history = store.searchHistory(q, 5).map((item) => ({
+    // Rank history and bookmarks together so a strong bookmark is not hidden
+    // behind five weaker history rows. Keep the source arrays for compatibility
+    // with the renderer's existing fallback and remote-suggestion merge path.
+    const history = store.searchHistory(q, 10).map((item) => ({
       title: item.title,
       url: item.url,
       lastVisitTime: item.lastVisitTime,
+      visitCount: item.visitCount,
     }));
-    const bookmarks = store.searchBookmarks(q, 3).map((item) => ({ title: item.title, url: item.url }));
+    const bookmarks = store.searchBookmarks(q, 10).map((item) => ({
+      title: item.title,
+      url: item.url,
+      dateAdded: item.dateAdded,
+    }));
+    const local = rankLocalSuggestions(q, history, bookmarks, 10);
     // Return local history/bookmark rows immediately; the renderer asks for
     // remote Google suggestions separately so a slow network never delays the
     // dropdown while typing.
@@ -6644,7 +6654,7 @@ class BrowserWindowController {
     if (calc !== null) {
       entities.push({ entity: 'calculator', primary: `= ${calc}`, secondary: 'Calculator', value: calc, action: 'copy' });
     }
-    return { history, bookmarks, searches, entities };
+    return { history, bookmarks, local, searches, entities };
   }
 
   async getRemoteSuggestions(text) {

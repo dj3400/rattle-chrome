@@ -26,6 +26,7 @@ const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-proto
 const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
+const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
 
 test('evaluateExpression powers the omnibox calculator entity', () => {
   assert.equal(evaluateExpression('2+2'), '4');
@@ -293,6 +294,26 @@ test('store: history deduplicates, orders by recency, searches and removes', () 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('omnibox local ranking combines history and bookmarks by match and frecency', () => {
+  const now = Date.UTC(2026, 0, 15);
+  const history = [
+    { url: 'https://weak.example.net/', title: 'Weak history', visitCount: 1, lastVisitTime: now - 100000 },
+    { url: 'https://strong.example.net/', title: 'Strong history', visitCount: 30, lastVisitTime: now - 100000 },
+    { url: 'https://duplicate.example.net/', title: 'Duplicate history', visitCount: 2, lastVisitTime: now - 100000 },
+  ];
+  const bookmarks = [
+    { url: 'https://bookmark.example.net/', title: 'Bookmark match', dateAdded: now - 100000 },
+    { url: 'https://duplicate.example.net/', title: 'Duplicate bookmark', dateAdded: now - 100000 },
+  ];
+  const ranked = rankLocalSuggestions('example', history, bookmarks, 10, now);
+  assert.equal(ranked[0].url, 'https://strong.example.net/', 'frequent history wins within a match tier');
+  assert(ranked.some((entry) => entry.source === 'bookmark'), 'bookmarks participate in the same ranking');
+  assert.equal(ranked.filter((entry) => entry.url === 'https://duplicate.example.net/').length, 1, 'duplicate URL is emitted once');
+  assert.equal(matchTier('alpha beta', { url: 'https://example.net/', title: 'Beta alpha' }), 1, 'all-token match is supported');
+  assert.equal(matchTier('missing', history[0]), 0, 'non-matches are excluded');
+  assert.equal(rankLocalSuggestions('example', history, bookmarks, 1, now).length, 1, 'limit is bounded');
 });
 
 test('store: media engagement counts base domains incrementally', () => {
