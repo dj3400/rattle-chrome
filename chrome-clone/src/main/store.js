@@ -936,12 +936,21 @@ class Store {
   // ---------- Session ----------
   saveSession(session) {
     this.data.session = {
-      tabs: (session.tabs || []).map((tab) => ({
-        url: normalizeSessionUrl(tab.url),
-        title: tab.title || '',
-        pinned: Boolean(tab.pinned),
-        favicon: typeof tab.favicon === 'string' && tab.favicon.length <= 32000 ? tab.favicon : '',
-      })).filter((tab) => tab.url),
+      tabs: (session.tabs || []).map((tab) => {
+        const out = {
+          url: normalizeSessionUrl(tab.url),
+          title: tab.title || '',
+          pinned: Boolean(tab.pinned),
+          favicon: typeof tab.favicon === 'string' && tab.favicon.length <= 32000 ? tab.favicon : '',
+        };
+        const h = tab.history;
+        if (h && Array.isArray(h.entries) && h.entries.length >= 2 && Number.isInteger(h.index)) {
+          const entries = h.entries.slice(0, 40).filter((e) => e && typeof e.url === 'string' && e.url && e.url.length <= 4096)
+            .map((e) => ({ url: e.url, title: typeof e.title === 'string' ? e.title.slice(0, 300) : '' }));
+          if (entries.length >= 2 && h.index >= 0 && h.index < h.entries.length) out.history = { entries, index: Math.min(h.index, entries.length - 1) };
+        }
+        return out;
+      }).filter((tab) => tab.url),
       activeIndex: Number.isInteger(session.activeIndex) ? session.activeIndex : 0,
       closed: (session.closed || []).slice(0, 25),
     };

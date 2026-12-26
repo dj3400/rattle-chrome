@@ -506,9 +506,9 @@ test('store: shortcuts and session persistence', () => {
 
     store.saveSession({
       tabs: [
-        { url: 'https://example.com/a', title: 'A', pinned: true },
+        { url: 'https://example.com/a', title: 'A', pinned: true, history: { entries: [{ url: 'https://example.com/', title: 'Home' }, { url: 'https://example.com/a', title: 'A' }], index: 1 } },
         { url: 'javascript:alert(1)', title: 'bad' },
-        { url: 'rattle://history/', title: 'History' },
+        { url: 'rattle://history/', title: 'History', history: { entries: [{ url: 'https://x.example/' }], index: 9 } },
         { url: 'rattle://unknown/?host=x', title: 'Unknown' },
       ],
       activeIndex: 2,
@@ -518,6 +518,8 @@ test('store: shortcuts and session persistence', () => {
     const reloaded = new Store(file);
     assert.deepEqual(reloaded.data.session.tabs.map((tab) => tab.url), ['https://example.com/a', 'rattle://history/', 'rattle://newtab/']);
     assert.equal(reloaded.data.session.tabs[0].pinned, true);
+    assert.deepEqual(reloaded.data.session.tabs[0].history, { entries: [{ url: 'https://example.com/', title: 'Home' }, { url: 'https://example.com/a', title: 'A' }], index: 1 });
+    assert.equal(reloaded.data.session.tabs[1].history, undefined);
     assert.equal(reloaded.data.session.activeIndex, 2);
     assert.equal(reloaded.data.session.closed[0].url, 'https://example.org/');
   } finally {

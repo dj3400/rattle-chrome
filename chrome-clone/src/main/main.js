@@ -3393,6 +3393,44 @@ function normalizeForLoad(targetUrl) {
   return resolveInput(targetUrl).url;
 }
 
+// Per-tab back/forward history persisted with the session so restored and
+// reopened tabs keep Chrome's navigation stack, not just the current URL.
+// Only lightweight URL/title entries are stored (no pageState), capped like
+// the in-memory discarded-tab history.
+const SESSION_HISTORY_MAX = 40;
+function snapshotNavigationHistory(wc) {
+  if (!wc || wc.isDestroyed()) return null;
+  try {
+    const all = wc.navigationHistory.getAllEntries();
+    if (!Array.isArray(all) || all.length < 2) return null;
+    const start = Math.max(0, all.length - SESSION_HISTORY_MAX);
+    const active = wc.navigationHistory.getActiveIndex();
+    return sanitizeSessionHistory({
+      entries: all.slice(start).map((entry) => ({ url: entry.url, title: entry.title || '' })),
+      index: Math.max(0, Math.min(all.length - start - 1, active - start)),
+    }, wc.getURL());
+  } catch { return null; }
+}
+function sanitizeSessionHistory(history, target) {
+  if (!history || !Array.isArray(history.entries)) return null;
+  const entries = [];
+  for (const entry of history.entries) {
+    if (!entry || typeof entry.url !== 'string' || !entry.url || entry.url.length > 4096) continue;
+    if (!/^(https?:|file:|rattle:|view-source:)/i.test(entry.url)) continue;
+    entries.push({ url: normalizeForLoad(entry.url), title: typeof entry.title === 'string' ? entry.title.slice(0, 300) : '' });
+    if (entries.length >= SESSION_HISTORY_MAX) break;
+  }
+  if (entries.length < 2) return null;
+  if (entries.every((entry) => /^rattle:/i.test(entry.url))) return null;
+  const wanted = normalizeForLoad(target || '');
+  let index = Number(history.index);
+  if (!Number.isInteger(index) || index < 0 || index >= history.entries.length || !entries[index] || entries[index].url !== wanted) {
+    index = entries.findIndex((entry) => entry.url === wanted);
+    if (index < 0) return null;
+  }
+  return { entries, index };
+}
+
 // Single navigation allowlist shared by window.open, will-navigate,
 // will-redirect and the page context menu's link actions. Remote web content
 // may open other web URLs, but rattle:// and file: targets are only reachable
@@ -3762,6 +3800,7 @@ class BrowserWindowController {
             activate: false,
             focusOmnibox: false,
             fromSession: true,
+            history: savedTab.history || null,
           });
         }
         const index = Math.max(0, Math.min(Number(saved.activeIndex) || 0, this.tabOrder.length - 1));
@@ -3833,6 +3872,7 @@ class BrowserWindowController {
         activate: false,
         focusOmnibox: false,
         fromSession: true,
+        history: savedTab.history || null,
       });
       if (created && i === activeIndex) activeId = created.id;
     }
@@ -4117,6 +4157,7 @@ class BrowserWindowController {
       focusOmnibox = null,
       background = false,
       fromSession = false,
+      history = null,
       favicon = '',
       blockAudibleAutoplay = false,
     } = options;
@@ -4158,6 +4199,7 @@ class BrowserWindowController {
       error: null,
       showingError: false,
       discarded: Boolean(fromSession),
+      discardedHistory: sanitizeSessionHistory(history, target),
       lastActiveAt: Date.now(),
     };
 
@@ -4628,6 +4670,8 @@ class BrowserWindowController {
   closeTab(id) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    const closedHistory = tab.wc ? snapshotNavigationHistory(tab.wc)
+      : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, tab.actualUrl || tab.targetUrl) : null);
     if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
     const index = this.tabOrder.indexOf(id);
     const wasActive = this.activeTabId === id;
@@ -4651,7 +4695,9 @@ class BrowserWindowController {
     }
 
     if (tab.url && !this.incognito && !urlTools.isInternalUrl(tab.actualUrl)) {
-      this.closedTabs.unshift({ url: tab.url, title: tab.title });
+      const entry = { url: tab.url, title: tab.title };
+      if (closedHistory) entry.history = closedHistory;
+      this.closedTabs.unshift(entry);
       if (this.closedTabs.length > 25) this.closedTabs.length = 25;
     }
 
@@ -4763,7 +4809,7 @@ class BrowserWindowController {
       entry = savedClosed.shift() || null;
     }
     if (!entry || !entry.url) return;
-    this.createTab({ url: normalizeForLoad(entry.url), activate: true, blockAudibleAutoplay: true });
+    this.createTab({ url: normalizeForLoad(entry.url), activate: true, blockAudibleAutoplay: true, history: entry.history || null });
   }
 
   cycleTab(direction) {
@@ -6098,6 +6144,9 @@ class BrowserWindowController {
         pinned: tab.isPinned,
         favicon: tab.favicon && tab.favicon.length <= 32000 ? tab.favicon : '',
       });
+      const history = tab.wc ? snapshotNavigationHistory(tab.wc)
+        : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
+      if (history) tabs[tabs.length - 1].history = history;
     }
     // While the startup New Tab page is untouched and the Restore prompt is
     // still available, keep the previous session in profile.json so closing

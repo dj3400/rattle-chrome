@@ -1481,3 +1481,16 @@ generic native selectors (`.adace-popup-detector`, `.ad-space`) hide via
 content script. Note AdGuard's engine returns no cosmetic rules for bare IP
 hosts (e.g. `127.0.0.1`), matching upstream behaviour; network/DNR blocking and
 generic hiding were already covered by smoke test 15.
+
+## Pass 25 — per-tab navigation history survives restore/reopen
+
+Session persistence now stores each tab's back/forward stack (capped at 40
+lightweight URL/title entries, sanitized in `store.saveSession`) alongside its
+URL. Restored tabs (Continue startup and the Restore-pages prompt) and tabs
+reopened with Ctrl+Shift+T recreate the stack via
+`webContents.navigationHistory.restore()` when first materialized, falling back
+to a plain load of the current URL on any failure — matching Chrome, where a
+restored tab keeps working Back/Forward buttons instead of starting with an
+empty history. Verified with a two-page probe (A→B, quit, restore, Back lands
+on A), unit tests (122/122, history passthrough in the session test) and smoke
+(58/58).
