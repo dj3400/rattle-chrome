@@ -685,6 +685,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // --- Tab hover card (Chrome shows favicon + title + domain on hover) ---
   let tabHoverTimer = null;
   let tabHoverCard = null;
+  const tabHoverThumbCache = new Map();
   function hideTabHoverCard() {
     if (tabHoverTimer) { clearTimeout(tabHoverTimer); tabHoverTimer = null; }
     if (tabHoverCard) tabHoverCard.hidden = true;
@@ -712,10 +713,35 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     card.appendChild(texts);
     const rect = anchorNode.getBoundingClientRect();
     card.hidden = false;
+    card.dataset.tabId = tab.id;
     const cardWidth = card.offsetWidth || 300;
     const left = Math.max(4, Math.min(rect.left, window.innerWidth - cardWidth - 4));
     card.style.left = `${left}px`;
     card.style.top = `${rect.bottom + 4}px`;
+    // Chrome's card also carries a live page thumbnail. Fetch it async and
+    // append only if this card is still showing the same tab.
+    if (typeof api.captureThumbnail === 'function') {
+      const cacheKey = `${tab.id}|${tab.actualUrl || tab.url || ''}`;
+      const cached = tabHoverThumbCache.get(cacheKey);
+      const applyThumb = (dataUrl) => {
+        if (!dataUrl || card.hidden || card.dataset.tabId !== tab.id) return;
+        if (!card.querySelector('.tab-hover-thumb')) {
+          const img = document.createElement('img');
+          img.className = 'tab-hover-thumb';
+          img.alt = '';
+          img.src = dataUrl;
+          card.appendChild(img);
+        }
+      };
+      if (cached) applyThumb(cached);
+      else api.captureThumbnail(tab.id).then((dataUrl) => {
+        if (dataUrl) {
+          tabHoverThumbCache.set(cacheKey, dataUrl);
+          if (tabHoverThumbCache.size > 24) tabHoverThumbCache.delete(tabHoverThumbCache.keys().next().value);
+        }
+        applyThumb(dataUrl);
+      }).catch(() => {});
+    }
   }
 
   function buildTabNode(tab) {
@@ -2611,6 +2637,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       async setOverlay() { return null; },
       async permissionDecision() { return true; },
       async dangerDecision() { return true; },
+      async captureThumbnail() { return null; },
       async suggest(text) {
         const q = String(text || '').trim();
         if (!q) return { history: [], bookmarks: [], searches: [] };

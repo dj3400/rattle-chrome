@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
   // context menu) is visible, the main process hides the native tab view and
   // returns a snapshot of the page so the popup can be painted above it.
   setOverlay: (open) => ipcRenderer.invoke('shell:overlay', Boolean(open)),
+  captureThumbnail: (tabId) => ipcRenderer.invoke('shell:thumbnail', tabId),
   permissionDecision: (id, allow) => ipcRenderer.invoke('shell:permission-decision', { id, allow: Boolean(allow) }),
   dangerDecision: (id, keep) => ipcRenderer.invoke('shell:danger-decision', { id, keep: Boolean(keep) }),
   onState: (callback) => {

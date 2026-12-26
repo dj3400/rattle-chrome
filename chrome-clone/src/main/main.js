@@ -4844,6 +4844,22 @@ class BrowserWindowController {
     return true;
   }
 
+  // Small JPEG thumbnail of a tab's current frame, for the hover card.
+  // Internal pages and discarded tabs have no useful frame: return null.
+  async captureTabThumbnail(id) {
+    const tab = this.tabs.get(id);
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return null;
+    const url = tab.actualUrl || tab.targetUrl || tab.url || '';
+    if (!/^https?:/i.test(url)) return null;
+    const image = await tab.wc.capturePage();
+    if (!image || image.isEmpty()) return null;
+    const size = image.getSize();
+    const resized = size.width > 320 ? image.resize({ width: 320 }) : image;
+    const jpeg = resized.toJPEG(70);
+    if (jpeg && jpeg.length) return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+    return resized.toDataURL();
+  }
+
   setPinned(id, pinned) {
     const tab = this.tabs.get(id);
     if (!tab || tab.isPinned === pinned) return;
@@ -7816,6 +7832,17 @@ function registerIpc() {
     if (!controller) return null;
     try {
       return await controller.setShellOverlay(Boolean(open));
+    } catch {
+      return null;
+    }
+  });
+
+  // Tab hover-card thumbnails: a small JPEG of the tab's current frame.
+  ipcMain.handle(IPC.SHELL_THUMBNAIL, async (event, tabId) => {
+    const controller = controllerByShell.get(event.sender.id);
+    if (!controller) return null;
+    try {
+      return await controller.captureTabThumbnail(String(tabId || ''));
     } catch {
       return null;
     }

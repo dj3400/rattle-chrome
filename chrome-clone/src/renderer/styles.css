@@ -389,10 +389,11 @@ html[data-theme="dark"] .restore-prompt-btn:active {
   position: fixed;
   z-index: 650;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 10px;
-  max-width: 320px;
-  min-width: 180px;
+  width: 300px;
+  max-width: calc(100vw - 8px);
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--surface, #fff);
@@ -418,6 +419,14 @@ html[data-theme="dark"] .restore-prompt-btn:active {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tab-hover-thumb {
+  flex: 1 1 100%;
+  width: 100%;
+  border-radius: 6px;
+  display: block;
 }
 
 .tab-hover-title {
