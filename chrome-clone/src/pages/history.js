@@ -31,6 +31,8 @@
     if (cached && cached._rattleSignature === signature) return cached;
     const row = P.el('div', 'row');
     row._rattleSignature = signature;
+    // Chrome's history rows are single-line: time, favicon, title, URL.
+    row.appendChild(P.el('span', 'row-time', P.formatTime(entry.lastVisitTime)));
     row.appendChild(P.faviconIcon(entry.url, data.favicons));
 
     const main = P.el('div', 'row-main');
@@ -39,9 +41,9 @@
     title.title = entry.url;
     title.dataset.historyUrl = entry.url;
     main.appendChild(title);
-    let host;
-    try { host = new URL(entry.url).hostname; } catch { host = entry.url; }
-    main.appendChild(P.el('div', 'row-sub', `${host} · ${P.formatTime(entry.lastVisitTime)}${entry.visitCount > 1 ? ` · ${entry.visitCount} visits` : ''}`));
+    let hostPath;
+    try { const u = new URL(entry.url); hostPath = u.hostname + (u.pathname && u.pathname !== '/' ? u.pathname : ''); } catch { hostPath = entry.url; }
+    main.appendChild(P.el('div', 'row-sub', `${hostPath}${entry.visitCount > 1 ? ` · ${entry.visitCount} visits` : ''}`));
     row.appendChild(main);
 
     const actions = P.el('div', 'row-actions');
@@ -131,8 +133,9 @@
       const key = P.dayKey(entry.lastVisitTime);
       if (key !== currentKey) {
         currentKey = key;
-        fragment.appendChild(P.el('div', 'group-label', P.dayLabel(entry.lastVisitTime)));
+        // Chrome groups visits under a card-title header inside the card.
         card = P.el('div', 'card');
+        card.appendChild(P.el('div', 'card-title', P.dayLabel(entry.lastVisitTime)));
         fragment.appendChild(card);
       }
       card.appendChild(historyRow(entry));

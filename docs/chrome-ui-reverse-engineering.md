@@ -549,7 +549,9 @@ Not covered by automated tests:
   matches the same measured geometry: 56px bar with title text at x=67,
   266px flush-left menu column with 40px/14px-500 items from y=64, content
   column at x=349 with 680px cards (Chrome cr-link-row is 48px single-line;
-  Rattle two-line rows with descriptions land at ~65px).
+  Rattle two-line rows with descriptions land at ~65px). History rows match
+  Chrome's measured single-line layout: 960px column at x=280, card-title
+  header inside the card, 36px rows (time, favicon, 12px/500 title, URL).
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

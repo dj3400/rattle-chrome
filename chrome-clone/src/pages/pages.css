@@ -456,6 +456,86 @@ h2 {
   margin-top: 4px;
 }
 
+/* History page geometry measured on chrome://history (1264px viewport):
+   list column x=280 w=945, card-title 16px/500 in a ~60px header zone,
+   single-line 36px rows (time 96px, favicon at +157, title 12px/500,
+   URL 12px secondary inline). */
+body.history-page .page.narrow {
+  margin: 0 32px 0 280px;
+  max-width: 960px;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+body.history-page .card {
+  border-radius: 8px;
+}
+
+body.history-page .card-title {
+  padding: 20px 24px 14px;
+  font-size: 16px;
+  font-weight: 500;
+}
+
+body.history-page .row {
+  min-height: 36px;
+  padding: 0 14px 0 50px;
+  gap: 12px;
+}
+
+body.history-page .row-time {
+  flex: none;
+  width: 96px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+body.history-page .row-icon {
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  border-radius: 4px;
+}
+
+body.history-page .row-icon img {
+  width: 16px;
+  height: 16px;
+}
+
+body.history-page .row-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+body.history-page .row-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+body.history-page .row-title {
+  width: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12px;
+}
+
+body.history-page .row-sub {
+  margin-top: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@media (max-width: 1100px) {
+  body.history-page .page.narrow {
+    margin: 0 auto;
+    max-width: 780px;
+    padding-left: 32px;
+    padding-right: 32px;
+  }
+}
+
 .empty {
   display: flex;
   flex-direction: column;
