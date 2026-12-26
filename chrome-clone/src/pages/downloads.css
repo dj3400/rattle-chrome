@@ -98,3 +98,58 @@ html[data-theme="dark"] .dl-progress::-webkit-progress-value {
 .dl-card .row-actions {
   align-self: center;
 }
+
+/* Geometry measured on chrome://downloads (1264px viewport): centered
+   680px column, date header 14px/400 in a 32px row, flat (borderless)
+   96px rows, 32px file icon at +24/+18, title 13px/500, sub 13px/20px
+   at +6 below the title, 32px action buttons at the top-right. */
+.downloads-page .page.narrow {
+  max-width: 744px;
+}
+
+.downloads-page .group-label {
+  margin: 10px 0 12px;
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.downloads-page .dl-card {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.downloads-page .dl-card .row {
+  min-height: 96px;
+  padding: 18px 12px 32px 24px;
+  border-top: 0;
+  border-radius: 8px;
+}
+
+.downloads-page .dl-file-icon {
+  width: 32px;
+  height: 32px;
+  margin-top: 2px;
+}
+
+.downloads-page .dl-card .row-title {
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.downloads-page .dl-card .row-sub {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.downloads-page .dl-card .row-actions {
+  align-self: flex-start;
+  margin-top: -6px;
+}
+
+/* Chrome title text starts 104px into the row (icon zone + gap). */
+.downloads-page .dl-card .row-main {
+  margin-left: 34px;
+}

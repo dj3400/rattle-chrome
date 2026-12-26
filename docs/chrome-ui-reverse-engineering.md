@@ -552,6 +552,8 @@ Not covered by automated tests:
   Rattle two-line rows with descriptions land at ~65px). History rows match
   Chrome's measured single-line layout: 960px column at x=280, card-title
   header inside the card, 36px rows (time, favicon, 12px/500 title, URL).
+  Downloads rows likewise match: centered 680px column, 14px date headers,
+  flat borderless 96px rows with 32px file icon and 13px title/sub.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

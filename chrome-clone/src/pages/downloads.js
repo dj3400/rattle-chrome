@@ -28,7 +28,7 @@
     if (item.state === 'completed') {
       const parts = [];
       if (item.url) {
-        try { parts.push(new URL(item.url).hostname); } catch { /* ignore */ }
+        try { const host = new URL(item.url).hostname; if (host) parts.push(host); } catch { /* ignore */ }
       }
       parts.push(P.formatBytes(item.totalBytes || item.receivedBytes));
       if (item.endTime) parts.push(`${P.dayLabel(item.endTime)}, ${P.formatTime(item.endTime)}`);
