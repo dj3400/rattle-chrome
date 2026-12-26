@@ -1,22 +1,26 @@
+/* Toolbar geometry measured on chrome://settings (1264px viewport):
+   56px bar, title text x=67 22px/500, search pill 692x36, menu column
+   266px flush left with 40px items (14px/500, label x=64). */
 .settings-top {
   position: sticky;
   top: 0;
   z-index: 20;
-  height: 64px;
+  height: 56px;
   display: flex;
   align-items: center;
   gap: 20px;
-  padding: 0 26px;
+  padding: 0 16px;
   background: var(--bg);
-  border-bottom: 1px solid var(--divider);
 }
 
 .settings-brand {
   flex: none;
+  width: 250px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 20px;
+  gap: 29px;
+  font-size: 22px;
+  line-height: 30px;
   font-weight: 500;
 }
 
@@ -26,8 +30,20 @@
 
 .settings-search {
   flex: 1 1 320px;
-  max-width: 560px;
+  max-width: 692px;
   margin: 0 auto;
+}
+
+.settings-search input {
+  height: 36px;
+  border-radius: 18px;
+  font-size: 12px;
+  font-weight: 500;
+  padding-left: 38px;
+}
+
+.settings-search svg {
+  left: 12px;
 }
 
 .settings-top-right {
@@ -57,17 +73,15 @@
 .settings-layout {
   display: flex;
   align-items: flex-start;
-  max-width: 1240px;
-  margin: 0 auto;
 }
 
 .settings-nav {
-  width: 276px;
+  width: 266px;
   flex: none;
-  padding: 18px 12px 64px;
+  padding: 8px 1px 64px;
   position: sticky;
-  top: 64px;
-  max-height: calc(100vh - 64px);
+  top: 56px;
+  max-height: calc(100vh - 56px);
   overflow-y: auto;
 }
 
@@ -82,16 +96,17 @@
 
 .settings-nav-item {
   width: 100%;
-  min-height: 38px;
-  padding: 0 14px;
+  min-height: 40px;
+  padding: 0 16px 0 24px;
   border: 0;
-  border-radius: 19px;
+  border-radius: 20px;
   background: transparent;
   color: var(--text);
   display: flex;
   align-items: center;
-  gap: 12px;
-  font-size: 13px;
+  gap: 20px;
+  font-size: 14px;
+  font-weight: 500;
   text-align: left;
   cursor: default;
 }
@@ -110,7 +125,7 @@
 .settings-nav-item.active {
   background: var(--accent-soft);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .settings-nav-item.active svg {
@@ -120,7 +135,7 @@
 .settings-main {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 22px 36px 80px 26px;
+  padding: 22px 36px 80px 83px;
   max-width: 920px;
 }
 
@@ -717,6 +732,9 @@ html[data-theme="dark"] .toggle[aria-checked="true"]::after {
   }
   .settings-brand span {
     display: none;
+  }
+  .settings-brand {
+    width: auto;
   }
   .settings-top {
     padding: 0 14px;

@@ -545,7 +545,10 @@ Not covered by automated tests:
   article title exactly matches the query; question/how-to searches excluded,
   cached 10 minutes). Internal-page toolbars (History/Downloads/Extensions)
   now match Chrome's measured cr-toolbar geometry: 56px bar, title at x=67
-  (22px/500), centered 692x36 search pill with 12px/500 input.
+  (22px/500), centered 692x36 search pill with 12px/500 input. Settings
+  matches the same measured geometry: 56px bar with title text at x=67,
+  266px flush-left menu column with 40px/14px-500 items from y=64, content
+  column at x=349.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
