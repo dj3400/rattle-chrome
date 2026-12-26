@@ -543,7 +543,9 @@ Not covered by automated tests:
   scoreboard entries with scores/status, cached 60 seconds) and a knowledge
   card (`eiffel tower` -> Wikipedia entity title/description when the top
   article title exactly matches the query; question/how-to searches excluded,
-  cached 10 minutes).
+  cached 10 minutes). Internal-page toolbars (History/Downloads/Extensions)
+  now match Chrome's measured cr-toolbar geometry: 56px bar, title at x=67
+  (22px/500), centered 692x36 search pill with 12px/500 input.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

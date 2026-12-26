@@ -122,6 +122,51 @@ select:focus-visible {
   color: var(--text-secondary);
 }
 
+/* Chrome cr-toolbar pattern (measured on chrome://history + chrome://downloads
+   at 1264px viewport): 56px bar, title x=67 22px/500, search pill 692x36
+   centered, input 12px/500. */
+.page-toolbar {
+  height: 56px;
+  display: flex;
+  align-items: center;
+  padding: 0 16px 0 67px;
+  gap: 24px;
+}
+
+.page-toolbar h1 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 30px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.page-toolbar .search-field {
+  flex: 1 1 auto;
+  max-width: 692px;
+  margin: 0 auto;
+}
+
+.page-toolbar .search-field input {
+  height: 36px;
+  border-radius: 18px;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0 12px 0 38px;
+}
+
+.page-toolbar .search-field svg {
+  left: 12px;
+  width: 18px;
+  height: 18px;
+}
+
+.page-subtitle {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
 h2 {
   margin: 26px 0 10px;
   font-size: 16px;
@@ -430,9 +475,24 @@ h2 {
 
 .empty h2 {
   margin: 4px 0 0;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 500;
   color: var(--text);
+}
+
+/* Pages with the cr-toolbar header: content starts closer under the bar
+   (Chrome empty-state title measured 95px below the 56px toolbar). */
+.page-toolbar ~ .page {
+  padding-top: 8px;
+}
+
+.page-toolbar ~ .page .empty {
+  padding-top: 8px;
+}
+
+.page-toolbar ~ .page .empty svg {
+  width: 40px;
+  height: 40px;
 }
 
 .empty p {

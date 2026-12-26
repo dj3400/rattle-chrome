@@ -9,23 +9,17 @@
   <link rel="stylesheet" href="downloads.css">
 </head>
 <body>
-  <main class="page narrow">
-    <header class="page-header">
-      <div>
-        <h1>Downloads</h1>
-        <p id="downloadsSummary" class="subtitle"></p>
-      </div>
-      <div class="toolbar-line dl-tools">
-        <button id="clearDownloadsBtn" class="link-btn" type="button">Clear all</button>
-      </div>
-    </header>
+  <header class="page-toolbar">
+    <h1>Downloads</h1>
+    <label class="search-field">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
+      <input id="downloadsSearch" type="search" placeholder="Search downloads" spellcheck="false" autocomplete="off" aria-label="Search downloads">
+    </label>
+    <button id="clearDownloadsBtn" class="link-btn" type="button">Clear all</button>
+  </header>
 
-    <div class="toolbar-line">
-      <label class="search-field">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
-        <input id="downloadsSearch" type="search" placeholder="Search downloads" spellcheck="false" autocomplete="off" aria-label="Search downloads">
-      </label>
-    </div>
+  <main class="page narrow">
+    <p id="downloadsSummary" class="page-subtitle"></p>
 
     <div id="downloadsList"></div>
   </main>
