@@ -1027,3 +1027,28 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - 9.5 s idle tail after last load: `mainLag` max **74 ms** (single sync/GC event) vs **156/208 ms** heavy-worker spikes before pass 20; no heavy `loadExtension` during active browsing.
 - Packaged/signed build: **310.9 MB / 21 files**, `app.asar` **1.23 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature valid (**1300 days**), app reopened (11 processes / **~650 MB private** / **~1,202 MB working set**).
 - Honest limits: 10 s load not reproduced in the copy probe (copy excludes private Cookies/HTTP cache and navigates via CDP, not UI click); YouTube/Netflix remain ~1.5–2.3 s wall / ~1.1–1.9 s load mostly from site scripts/network; heavy blocker cosmetic filters only boot on blur/minimize or extension UI; idle tabs still sleep after 2 minutes; no literal 10×/185×/8× claims.
+
+## Optimization pass 21 — YouTube start, lossy Wi-Fi/Ethernet recovery, media-tab warmth
+
+**Scope:** user reported YouTube video loading still snagging (up to ~5 s where ~1 s expected) and asked to optimize for McDonald's Wi-Fi/Ethernet dropouts and packet loss. Compared against system Chrome 156 on the same network and added targeted probes (`test-output/probe-video-chrome.mjs`, `probe-retry.mjs`, `probe-online.mjs`; `probe-video.mjs`/`probe-video-restore.mjs` updated).
+
+| Area | Finding | Fix |
+|---|---|---|
+| Failed navigation used stale URL | CDP probe navigating to a refused port: `did-fail-load` reused `tab.url`, still the previous page until `did-navigate`, so retry reloaded the previous page or showed the wrong error URL. | Prefer `validatedURL` when `http(s)` before falling back to `tab.url`; retries/error page always target the URL that failed. |
+| Transient network failures | Only one 900 ms retry; `ERR_NETWORK_CHANGED` (-21), `ERR_CONNECTION_CLOSED` (-100), `ERR_ADDRESS_UNREACHABLE` (-109) were not retried; error page stayed after connectivity returned. | `TRANSIENT_NET_ERROR_CODES` extended; 3 retries at **0.7 s / 1.5 s / 3 s** (~5.2 s window), reset on fresh navigation/success. Shell `online` listener sends `network:online`; main reloads up to 6 transient-error tabs, active first, staggered 0.9 s. |
+| Restored tabs cold connection | `ensureTabView()` skipped `preconnectForUrl()` for restored/discarded tabs. | Preconnect initial `http(s)` target before loading restored tab. |
+| Paused video tabs slept after 2 min | Returning to a paused YouTube/Netflix tab forced a full cold reload. | Media hosts now use `TAB_MEDIA_IDLE_MS` (10 min default, env override) for idle discard; pressure eviction and Energy Saver unchanged; non-media tabs stay at 2 min. |
+| Cache budgets | 128 MB HTTP / 32 MB media cache; cleanup 192/192/32 MB. | 256 MB HTTP / 96 MB media cache; cleanup 384 MB Cache / 256 MB Code Cache / 32 MB GPU. |
+| DNR path rebuild | `persistedDynamicRulesPath()` repeated `path.join` (127 ms main-thread profile hotspot). | Engine-level partition dir cache + per-extension full path cache. |
+
+### Verification (pass 21)
+
+- `npm.cmd test`: **122/122**; `node test\smoke.mjs`: **58/58**.
+- `probe-retry.mjs` (packaged clean profile, refused local port): retries at ~23 ms, ~846 ms, ~2390 ms, ~5431 ms; `rattle://error/` at **5.45–5.60 s**.
+- `probe-online.mjs` (packaged clean profile): error page at **5.46 s**; after starting server + shell `online` event, recovered page in **122 ms**.
+- `probe-video-chrome.mjs` (system Chrome 156, autoplay allowed, headless): `n9pLvDKo62g` first video 1080–1238 ms / loadeddata 1450–1606 ms / playing 1713–2127 ms; `Rctu_sCDeHE` 1140 / 1495 / 2177 ms.
+- `probe-video.mjs` (packaged live-profile copy, UNLOCK=1): `n9pLvDKo62g` first video ~0.87–1.15 s / loadeddata ~1.1–1.6 s / playing ~1.2–1.7 s; `cR1jolmNtuo` ~0.84–0.93 / ~1.09–1.37 / ~1.2–1.48 s.
+- `probe-video-restore.mjs` (packaged, 10-tab live session click on discarded YouTube tab): click→target 23–34 ms; first video ~0.95–1.31 s; loadeddata ~1.35–1.75 s; playing ~1.48–1.86 s (faster run) or 2.1–2.26 s (slower run, matching Chrome's 2.13–2.18 s).
+- Full live-profile probe on slower-network window: Google 949 ms wall / 594 ms load; YouTube home 2,593 / 1,851 ms; Netflix 4,464 / 4,101 ms (TTFB 2,228 ms); example.com 552 / 196 ms; mainLag max **13–16 ms**; one shell rAF gap 106 ms during Google (main lag 13 ms).
+- Packaged build: ~311 MB / 20 files, `app.asar` ~1.23 MB, `Rattle Chrome.exe` 239.47 MB; production EVS VMP signature applied and app reopened.
+- Honest limits: YouTube/Netflix remain ~1.5–2.1 s in Chrome and Rattle on this network; no 5 s YouTube stall reproduced in probes (spinner wait in link-opened tabs is intentional no-autoplay-until-gesture behavior); retries cannot prevent dropouts or in-flight media loss; live-profile copy excludes private Cookies and uses CDP navigation; no literal 10x/185x/8x claims.

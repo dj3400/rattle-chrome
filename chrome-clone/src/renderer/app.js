@@ -1220,6 +1220,13 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   omniboxInput.addEventListener('blur', releaseOmniboxFocus);
 
+  // Chromium's network-change notifier fires `online` in the shell when Wi-Fi
+  // or Ethernet comes back. Ask main to reload tabs parked on transient
+  // network error pages instead of leaving stale error pages after a dropout.
+  window.addEventListener('online', () => {
+    try { window.browserAPI.command({ type: 'network:online' }); } catch { /* ignore */ }
+  });
+
   // Moving focus into a tab's WebContentsView (for example clicking the New Tab
   // search box) blurs the shell window without firing a DOM blur on the input.
   // Treat that like Chrome treats leaving the omnibox: drop focus state and show

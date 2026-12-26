@@ -189,7 +189,17 @@ const BOOKMARKS_BAR_HEIGHT = 34;
 // Memory Saver: background tabs are discarded after two minutes idle, or
 // sooner when total private memory exceeds the soft budget.
 const TAB_DISCARD_IDLE_MS = Math.max(15000, Number(process.env.RATTLE_TAB_DISCARD_MS) || 120000);
+const TAB_MEDIA_IDLE_MS = Math.max(TAB_DISCARD_IDLE_MS, Number(process.env.RATTLE_TAB_MEDIA_DISCARD_MS) || 10 * 60 * 1000);
 const TAB_MEMORY_SWEEP_MS = Math.max(1000, Number(process.env.RATTLE_MEMORY_SWEEP_MS) || 20000);
+// Video sites are expensive to wake (player script + media manifest + buffer);
+// keeping a paused YouTube/Netflix tab warm for 10 minutes avoids a ~1.5-3 s
+// reload snag when the user switches back. Memory pressure still evicts them.
+function isMediaTabUrl(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl || '')).hostname.toLowerCase();
+    return /(^|\.)(youtube\.com|youtu\.be|netflix\.com|primevideo\.com|hulu\.com|disneyplus\.com|spotify\.com|twitch\.tv|max\.com|peacocktv\.com)$/.test(host);
+  } catch { return false; }
+}
 // Scale the soft memory budget with installed RAM instead of discarding tabs
 // at a fixed 560 MB forever. On a 32 GB machine a 560 MB cap made Memory Saver
 // reload every background tab during normal browsing (the tab-switch reload
@@ -2905,6 +2915,10 @@ const heavyExtensionIds = new Set();
 // A broken/slow extension must never leave a navigation spinner hanging.
 const EXTENSION_LOAD_TIMEOUT_MS = 4000;
 const HEAVY_EXTENSION_WAIT_TIMEOUT_MS = 4500;
+// Chromium net errors that are normally caused by a Wi-Fi/Ethernet dropout,
+// packet loss or a network switch rather than a broken site.
+const TRANSIENT_NET_ERROR_CODES = new Set([-7, -21, -100, -101, -102, -105, -106, -109, -118, -324]);
+const TRANSIENT_RETRY_DELAYS_MS = [700, 1500, 3000];
 
 function heavyExtensionsReady() {
   return Boolean(heavyExtensionController && heavyExtensionController.ready);
@@ -4166,6 +4180,10 @@ class BrowserWindowController {
     const target = tab.error
       ? formatErrorUrl(tab.error)
       : normalizeForLoad(tab.actualUrl || tab.targetUrl || 'rattle://newtab/');
+    // Restored and discarded tabs skip createTab's preconnect; warm DNS/TCP/TLS
+    // now so waking a YouTube/Netflix tab starts fetching its document sooner,
+    // which also shortens recovery after a lossy Wi-Fi reconnect.
+    if (/^https?:\/\//i.test(target) && !this.incognito) preconnectForUrl(target);
     const token = bumpTabNavToken(tab);
     let threat = null;
     if (/^https?:\/\//i.test(target) && !this.safetyBypass.has(target)) {
@@ -4260,6 +4278,40 @@ class BrowserWindowController {
     return true;
   }
 
+  // When Wi-Fi/Ethernet connectivity returns after a longer dropout, reload
+  // tabs sitting on a transient network error page. The renderer sends this
+  // after Chromium's navigator.onLine fires `online`; capped and staggered so
+  // a machine with many failed tabs does not start them all at once.
+  recoverNetworkErrorTabs() {
+    const targets = [];
+    for (const tab of this.tabs.values()) {
+      if (!tab || !tab.showingError || !tab.error) continue;
+      if (!TRANSIENT_NET_ERROR_CODES.has(Number(tab.error.code))) continue;
+      if (!/^https?:\/\//i.test(tab.error.url || '')) continue;
+      if (!tab.wc || tab.wc.isDestroyed()) continue;
+      targets.push({ tab, url: tab.error.url });
+    }
+    if (!targets.length) return;
+    const activeId = this.activeTabId;
+    targets.sort((a, b) => (b.tab.id === activeId ? 1 : 0) - (a.tab.id === activeId ? 1 : 0));
+    if (this._networkRecoveryTimer) clearTimeout(this._networkRecoveryTimer);
+    const run = (index) => {
+      if (index >= targets.length || index >= 6) return;
+      const { tab, url } = targets[index];
+      if (this.tabs.has(tab.id) && tab.showingError && tab.error && tab.error.url === url) {
+        this.navigateTab(tab, url);
+      }
+      if (index + 1 < targets.length && index + 1 < 6) {
+        this._networkRecoveryTimer = setTimeout(() => {
+          this._networkRecoveryTimer = null;
+          run(index + 1);
+        }, 900);
+        if (this._networkRecoveryTimer.unref) this._networkRecoveryTimer.unref();
+      }
+    };
+    run(0);
+  }
+
   maybeDiscardBackgroundTabs() {
     if (!this.win || this.win.isDestroyed()) return;
     const memorySaverOn = store.settings.memorySaver !== false;
@@ -4275,7 +4327,10 @@ class BrowserWindowController {
     if (!candidates.length) return;
     let discarded = 0;
     for (const tab of candidates) {
-      if (now - (tab.lastActiveAt || now) >= idleLimit) {
+      const tabIdleLimit = (!energySaverOn && isMediaTabUrl(tab.actualUrl || tab.url))
+        ? Math.max(idleLimit, TAB_MEDIA_IDLE_MS)
+        : idleLimit;
+      if (now - (tab.lastActiveAt || now) >= tabIdleLimit) {
         if (this.discardTabView(tab, 'idle')) discarded += 1;
       }
     }
@@ -4574,6 +4629,12 @@ class BrowserWindowController {
     tab.showingError = false;
     tab.showingSafety = false;
     tab.safety = null;
+    if (tab.autoRetryTimer) {
+      clearTimeout(tab.autoRetryTimer);
+      tab.autoRetryTimer = null;
+    }
+    tab.autoRetryFor = null;
+    tab.autoRetryCount = 0;
     tab.targetUrl = target;
     tab.actualUrl = target;
     tab.url = displayUrl != null ? displayUrl : urlTools.toDisplayUrl(target);
@@ -5133,6 +5194,11 @@ class BrowserWindowController {
       tab.showingSafety = false;
       tab.safety = null;
       tab.autoRetryFor = null;
+      tab.autoRetryCount = 0;
+      if (tab.autoRetryTimer) {
+        clearTimeout(tab.autoRetryTimer);
+        tab.autoRetryTimer = null;
+      }
       tab.targetUrl = url;
       tab.actualUrl = url;
       tab.url = urlTools.toDisplayUrl(url);
@@ -5194,29 +5260,45 @@ class BrowserWindowController {
         return;
       }
       if (/^rattle:\/\/(?:error|safe-browsing)\//i.test(validatedURL || '')) return;
-      const failedUrl = tab.url && !/^chrome:\/\//i.test(tab.url) && !/^rattle:\/\//i.test(tab.url)
-        ? tab.url
-        : (validatedURL || tab.url || '');
-      // Wi-Fi / Ethernet hiccups often surface as a transient DNS or connection
-      // failure. Retry once automatically (after a short pause) before showing
-      // the error page so pages recover without a manual reload.
-      const transient = new Set([-7, -101, -102, -105, -106, -118, -324]);
-      if (transient.has(errorCode) && /^https?:\/\//i.test(failedUrl) && tab.autoRetryFor !== failedUrl) {
-        tab.autoRetryFor = failedUrl;
-        tab.isLoading = true;
-        tab.url = failedUrl;
-        tab.targetUrl = failedUrl;
-        this.syncNav(tab);
-        this.notifyState();
-        if (tab.autoRetryTimer) clearTimeout(tab.autoRetryTimer);
-        tab.autoRetryTimer = setTimeout(() => {
-          tab.autoRetryTimer = null;
-          if (!this.tabs.has(tab.id) || tab.wc !== wc) return;
-          if (tab.url !== failedUrl && tab.targetUrl !== failedUrl) return;
-          try { wc.loadURL(failedUrl).catch(() => {}); } catch { /* tab closed */ }
-        }, 900);
-        if (tab.autoRetryTimer.unref) tab.autoRetryTimer.unref();
-        return;
+      // Prefer the URL Chromium actually failed to load. A page-initiated
+      // navigation (link click, redirect, CDP navigate) fails before
+      // did-navigate updates tab.url, so tab.url can still be the previous
+      // page; retrying/showing that URL would silently bounce the user back
+      // instead of retrying the destination.
+      const failedUrl = /^https?:\/\//i.test(validatedURL || '')
+        ? validatedURL
+        : (tab.url && !/^chrome:\/\//i.test(tab.url) && !/^rattle:\/\//i.test(tab.url)
+          ? tab.url
+          : (validatedURL || tab.url || ''));
+      // Wi-Fi / Ethernet hiccups and packet loss often surface as a transient
+      // DNS, connection or network-change failure. Retry with a short backoff
+      // (0.7 s, 1.5 s, 3 s) before showing the error page so a brief dropout
+      // recovers on its own without a manual reload; a fresh navigation resets
+      // the counter.
+      if (TRANSIENT_NET_ERROR_CODES.has(errorCode) && /^https?:\/\//i.test(failedUrl)) {
+        if (tab.autoRetryFor === failedUrl) {
+          tab.autoRetryCount = (tab.autoRetryCount || 0) + 1;
+        } else {
+          tab.autoRetryFor = failedUrl;
+          tab.autoRetryCount = 0;
+        }
+        if (tab.autoRetryCount < TRANSIENT_RETRY_DELAYS_MS.length) {
+          const delay = TRANSIENT_RETRY_DELAYS_MS[tab.autoRetryCount];
+          tab.isLoading = true;
+          tab.url = failedUrl;
+          tab.targetUrl = failedUrl;
+          this.syncNav(tab);
+          this.notifyState();
+          if (tab.autoRetryTimer) clearTimeout(tab.autoRetryTimer);
+          tab.autoRetryTimer = setTimeout(() => {
+            tab.autoRetryTimer = null;
+            if (!this.tabs.has(tab.id) || tab.wc !== wc) return;
+            if (tab.url !== failedUrl && tab.targetUrl !== failedUrl) return;
+            try { wc.loadURL(failedUrl).catch(() => {}); } catch { /* tab closed */ }
+          }, delay);
+          if (tab.autoRetryTimer.unref) tab.autoRetryTimer.unref();
+          return;
+        }
       }
       tab.isLoading = false;
       tab.error = { code: errorCode, description: errorDescription || 'ERR_FAILED', url: failedUrl };
@@ -7122,6 +7204,9 @@ class BrowserWindowController {
       case 'ui:find-close':
         this.closeFind();
         break;
+      case 'network:online':
+        this.recoverNetworkErrorTabs();
+        break;
       default:
         break;
     }
@@ -7491,8 +7576,8 @@ async function cleanupProfileCaches() {
   try {
     const partitionDir = path.join(app.getPath('userData'), 'Partitions', 'rattle-chrome');
     const targets = [
-      { name: 'Cache', maxBytes: 192 * 1024 * 1024 },
-      { name: 'Code Cache', maxBytes: 192 * 1024 * 1024 },
+      { name: 'Cache', maxBytes: 384 * 1024 * 1024 },
+      { name: 'Code Cache', maxBytes: 256 * 1024 * 1024 },
       { name: 'GPUCache', maxBytes: 32 * 1024 * 1024 },
     ];
     for (const target of targets) {
@@ -7541,8 +7626,10 @@ app.commandLine.appendSwitch('enable-features', [
 // file:// browser shell window) share a process: new windows reuse the already
 // warm shell renderer (~3x faster) and repeated-site tabs use less RAM.
 app.commandLine.appendSwitch('process-per-site');
-app.commandLine.appendSwitch('disk-cache-size', String(128 * 1024 * 1024));
-app.commandLine.appendSwitch('media-cache-size', String(32 * 1024 * 1024));
+// A larger HTTP/media cache keeps repeat YouTube/Netflix assets and recently
+// played video chunks on disk, so reloads and lossy Wi-Fi retries re-fetch less.
+app.commandLine.appendSwitch('disk-cache-size', String(256 * 1024 * 1024));
+app.commandLine.appendSwitch('media-cache-size', String(96 * 1024 * 1024));
 
 // On Windows, Chromium's system proxy lookup (WPAD/auto-detect) can block the
 // very first HTTP request for close to a second even when no proxy is

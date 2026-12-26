@@ -1103,12 +1103,19 @@ class DnrEngine {
   }
 
   persistedDynamicRulesPath(ext) {
+    if (ext.persistedRulesPath) return ext.persistedRulesPath;
     try {
-      const partition = String(this.partition || '');
-      if (!partition.startsWith('persist:')) return '';
-      const name = partition.slice('persist:'.length);
-      if (!name) return '';
-      return path.join(app.getPath('userData'), 'Partitions', name, 'DNR Extension Rules', ext.runtimeId, 'rules.json');
+      if (this._persistedRulesDir === undefined) {
+        const partition = String(this.partition || '');
+        const name = partition.startsWith('persist:') ? partition.slice('persist:'.length) : '';
+        this._persistedRulesDir = name
+          ? path.join(app.getPath('userData'), 'Partitions', name, 'DNR Extension Rules')
+          : '';
+      }
+      if (!this._persistedRulesDir) return '';
+      const file = path.join(this._persistedRulesDir, ext.runtimeId, 'rules.json');
+      ext.persistedRulesPath = file;
+      return file;
     } catch { return ''; }
   }
 

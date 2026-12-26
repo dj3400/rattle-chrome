@@ -1530,3 +1530,32 @@ trusted key event.
 - Honest limits: YouTube/Netflix still need ~1.5–2.3 s wall / ~1.1–1.9 s load in the probe;
   heavy blocker cosmetic filters only boot on blur/minimize or extension UI; no 10 s load
   reproduced; no literal 10x/185x/8x claims.
+
+## Optimization pass 21 — YouTube start, lossy Wi-Fi/Ethernet recovery, media-tab warmth
+
+### Network recovery (`src/main/main.js`, `src/renderer/app.js`)
+
+- **Failed-URL bug fixed:** `did-fail-load` now prefers Chromium's `validatedURL` when it is `http(s)` before falling back to `tab.url`. Page-initiated failures (link click/redirect/CDP) happen before `did-navigate` updates `tab.url`, so the old retry/show-error path reused the previous page URL and could silently bounce back to it.
+- **Transient retry backoff:** `TRANSIENT_NET_ERROR_CODES` = `-7` (TIMED_OUT), `-21` (NETWORK_CHANGED), `-100` (CONNECTION_CLOSED), `-101` (CONNECTION_RESET), `-102` (CONNECTION_REFUSED), `-105` (NAME_NOT_RESOLVED), `-106` (INTERNET_DISCONNECTED), `-109` (ADDRESS_UNREACHABLE), `-118` (CONNECTION_TIMED_OUT), `-324` (EMPTY_RESPONSE). `TRANSIENT_RETRY_DELAYS_MS` = `[700, 1500, 3000]` (3 auto retries, ~5.2 s). A fresh `navigateTab()` or successful `did-navigate` resets `autoRetryFor`/`autoRetryCount` and clears the timer.
+- **Online recovery:** shell renderer listens for `window` `online` and sends `network:online`; `recoverNetworkErrorTabs()` reloads up to 6 tabs showing transient error pages, active tab first, staggered 900 ms. Only `showingError` tabs whose `tab.error.code` is a transient code and whose `tab.error.url` is `http(s)` are reloaded.
+- **Preconnect restored tabs:** `ensureTabView()` calls `preconnectForUrl(target)` for initial `http(s)` loads before creating the view (restored/discarded tabs previously bypassed `createTab`'s preconnect path).
+- **Media-tab idle warmth:** `TAB_MEDIA_IDLE_MS` defaults to 10 minutes (`RATTLE_TAB_MEDIA_DISCARD_MS` override) for video hosts (YouTube, Netflix, Prime Video, Hulu, Disney+, Spotify, Twitch, Max, Peacock). `maybeDiscardBackgroundTabs()` uses it for idle discard only when Energy Saver is off; memory-pressure eviction still uses the normal age guard, and other sites keep the 2-minute idle discard.
+- **Caches:** `disk-cache-size` 256 MB, `media-cache-size` 96 MB; `cleanupProfileCaches()` budgets Cache 384 MB, Code Cache 256 MB, GPUCache 32 MB.
+- **DNR path cache:** `dnr-engine.js` computes the persisted-rules directory once per engine and caches the full `rules.json` path on each extension record, removing repeated `path.join`/`app.getPath` work during refresh loops.
+
+### Verified outcomes (pass 21)
+
+- Unit **122/122**, smoke **58/58** (`npm.cmd test`, `node test\smoke.mjs`).
+- Refused-port retry probe (`probe-retry.mjs`, packaged): failures at ~23 ms, ~846 ms, ~2390 ms, ~5431 ms; `rattle://error/` at **5.45–5.60 s** (3 retries, correct failed URL).
+- Offline→online probe (`probe-online.mjs`, packaged): error page at **5.46 s**; after server starts and shell `online` fires, recovered page loads in **122 ms**.
+- Chrome 156 baseline (`probe-video-chrome.mjs`): `n9pLvDKo62g` first video 1080–1238 ms / loadeddata 1450–1606 ms / playing 1713–2127 ms; `Rctu_sCDeHE` 1140 / 1495 / 2177 ms.
+- Rattle packaged live-profile copy (`probe-video.mjs`): `n9pLvDKo62g` ~0.87–1.15 s first video / ~1.1–1.6 s loadeddata / ~1.2–1.7 s playing; `cR1jolmNtuo` ~0.84–0.93 / ~1.09–1.37 / ~1.2–1.48 s.
+- Restored 10-tab live session (`probe-video-restore.mjs`): click→target 23–34 ms; first video ~0.95–1.31 s; playing ~1.48–1.86 s (faster-network window) or 2.1–2.26 s (slower window matching Chrome's 2.13–2.18 s).
+- Full live-profile probe on the slower-network window: Google 949 ms wall / 594 ms load; YouTube home 2,593 / 1,851 ms; Netflix 4,464 / 4,101 ms (TTFB 2,228 ms); example.com 552 / 196 ms; mainLag max 13–16 ms; one shell rAF gap 106 ms during Google (main lag 13 ms).
+- Packaged build before signing: ~311 MB / 20 files, app.asar ~1.23 MB, exe 239.47 MB; signed and reopened by `finish-evs-signup.py --sign-only`.
+
+### Honest limits (pass 21)
+
+- YouTube/Netflix latency is dominated by their own scripts, ads and network responses; Rattle is at Chrome parity, not a literal 1 s for every video.
+- App-side retries cannot prevent dropouts or recover in-flight media segments; Chromium/YouTube ABR handles those.
+- The live-profile probe copy lacks private Cookies and navigates via CDP rather than UI clicks.
