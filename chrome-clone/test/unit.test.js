@@ -15,6 +15,7 @@ const {
   isWebUrl,
   keywordSearchResult,
   exactHistoryHostUrl,
+  financeTickerFromQuery,
   normalizeTypedUrl,
 } = require('../src/shared/url');
 const { Store } = require('../src/main/store');
@@ -73,6 +74,19 @@ test('exactHistoryHostUrl maps a lone token to a visited host (what-you-typed he
   assert.equal(exactHistoryHostUrl('youtube cats', entries), null, 'multi-word input searches');
   assert.equal(exactHistoryHostUrl('youtube', []), null);
   assert.equal(exactHistoryHostUrl('youtube', [{ url: 'not a url' }]), null, 'bad rows are skipped');
+});
+
+test('financeTickerFromQuery recognizes finance entity triggers only', () => {
+  assert.equal(financeTickerFromQuery('$AAPL'), 'AAPL');
+  assert.equal(financeTickerFromQuery('$aapl'), 'AAPL');
+  assert.equal(financeTickerFromQuery('AAPL stock'), 'AAPL');
+  assert.equal(financeTickerFromQuery('price of MSFT'), 'MSFT');
+  assert.equal(financeTickerFromQuery('MSFT'), 'MSFT', 'bare ALL-CAPS ticker');
+  assert.equal(financeTickerFromQuery('cat'), null, 'lowercase words never trigger');
+  assert.equal(financeTickerFromQuery('cat stock'), 'CAT', 'explicit stock suffix resolves the ticker');
+  assert.equal(financeTickerFromQuery('weather dallas'), null);
+  assert.equal(financeTickerFromQuery('hello world'), null);
+  assert.equal(financeTickerFromQuery('TOOLONGTICKER'), null);
 });
 
 test('resolveInput sends empty input to the New Tab page', () => {

@@ -3636,6 +3636,36 @@ async function fetchWeatherEntity(city) {
   return entity;
 }
 
+// Finance entity (Chrome shows a quote card for tickers). Quotes come from
+// Yahoo's public chart endpoint; cached for 60s, every failure is null.
+const financeEntityCache = new Map(); // ticker -> { at, entity }
+async function fetchFinanceEntity(ticker) {
+  const cached = financeEntityCache.get(ticker);
+  if (cached && Date.now() - cached.at < 60 * 1000) return cached.entity;
+  const data = await httpsGetJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?range=1d&interval=1d`);
+  const meta = data && data.chart && Array.isArray(data.chart.result) ? data.chart.result[0]?.meta : null;
+  if (!meta || typeof meta.regularMarketPrice !== 'number') return null;
+  const price = meta.regularMarketPrice;
+  const prev = typeof meta.chartPreviousClose === 'number' ? meta.chartPreviousClose : null;
+  let changeText = '';
+  if (prev && prev > 0) {
+    const pct = ((price - prev) / prev) * 100;
+    changeText = ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+  }
+  const currency = meta.currency || 'USD';
+  const name = meta.longName || meta.shortName || ticker;
+  const entity = {
+    entity: 'finance',
+    primary: `${ticker} $${price.toFixed(2)}${changeText}`,
+    secondary: `${name} • ${meta.exchangeName || meta.fullExchangeName || currency}`,
+    value: `https://finance.yahoo.com/quote/${encodeURIComponent(ticker)}`,
+    action: 'open',
+  };
+  if (financeEntityCache.size >= 20) financeEntityCache.clear();
+  financeEntityCache.set(ticker, { at: Date.now(), entity });
+  return entity;
+}
+
 // Warm DNS/TCP/TLS before a navigation is committed. The first connection to
 // a site is often the slowest part of opening a page; starting it while the
 // window/shell is still loading hides most of that latency.
@@ -6539,6 +6569,13 @@ class BrowserWindowController {
         const entity = await fetchWeatherEntity(city);
         if (entity) out.push(entity);
       } catch { /* weather is optional */ }
+    }
+    const ticker = urlTools.financeTickerFromQuery(q);
+    if (ticker) {
+      try {
+        const entity = await fetchFinanceEntity(ticker);
+        if (entity) out.push(entity);
+      } catch { /* finance is optional */ }
     }
     const engine = store.settings.searchEngine || 'google';
     if (engine === 'google') {

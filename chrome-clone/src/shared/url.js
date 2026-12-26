@@ -210,7 +210,25 @@ function exactHistoryHostUrl(text, entries) {
   return null;
 }
 
+// Finance entity trigger: `$AAPL`, `AAPL stock`, `price of AAPL`, or a bare
+// ALL-CAPS 1-6 letter token (Chrome shows a quote card for tickers). Returns
+// the uppercase ticker or null. Lowercase bare words never trigger, so plain
+// searches like `cat` are left alone.
+function financeTickerFromQuery(text) {
+  const q = String(text == null ? '' : text).trim();
+  if (!q || q.length > 40) return null;
+  let m = /^\$([A-Za-z]{1,6})$/.exec(q);
+  if (m) return m[1].toUpperCase();
+  m = /^(?:price|value) of \$?([A-Za-z]{1,6})$/i.exec(q);
+  if (m) return m[1].toUpperCase();
+  m = /^\$?([A-Za-z]{1,6})\s+(?:stock|shares|share price)$/i.exec(q);
+  if (m) return m[1].toUpperCase();
+  if (/^[A-Z]{1,6}$/.test(q)) return q;
+  return null;
+}
+
 module.exports = {
+  financeTickerFromQuery,
   exactHistoryHostUrl,
   INTERNAL_HOSTS,
   INTERNAL_TITLES,

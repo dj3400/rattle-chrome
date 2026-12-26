@@ -537,7 +537,9 @@ Not covered by automated tests:
   `youtube`, navigates to that host), and two rich entities: a calculator row
   (`2+3*4` -> `= 14`, Enter/click copies the result) and a weather row
   (`weather dallas` -> current temperature/condition from Open-Meteo, cached
-  10 minutes). Sports/finance/knowledge-graph entity cards are not included.
+  10 minutes) and a finance row (`$AAPL`, `AAPL stock`, `price of MSFT`, or a
+  bare ALL-CAPS ticker -> live quote from Yahoo's chart endpoint, cached
+  60 seconds). Sports and knowledge-graph entity cards are not included.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
