@@ -3518,6 +3518,13 @@ class BrowserWindowController {
         sandbox: true,
         nodeIntegration: false,
         spellcheck: false,
+        // Keep the window's compositor presenting frames while Rattle is
+        // unfocused/covered by another app (Discord/OBS window shares). Electron
+        // only swaps frames for a covered BrowserWindow when at least one of
+        // its webContents has backgroundThrottling disabled; doing it on the
+        // tiny shell (not the tabs) keeps the shared window non-black while
+        // tab pages still get Chromium's native occlusion throttling.
+        backgroundThrottling: false,
         // Cache compiled shell JS so later windows and launches skip V8
         // parsing/compilation of the 100 KB renderer on every open.
         v8CacheOptions: 'bypassHeatCheck',
@@ -4159,8 +4166,11 @@ class BrowserWindowController {
         // background throttling. Native window occlusion detection marks the
         // page hidden when the window is covered or minimized, so a heavy
         // WebGL/video tab cannot keep the GPU process saturated while the user
-        // is in another app. Windows Graphics Capture (Discord/OBS window
-        // shares) holds the last composited frame instead of going black.
+        // is in another app. The shell webContents keeps backgroundThrottling
+        // disabled (see BrowserWindow below), which makes Electron keep
+        // drawing/swapping frames for the whole window while it is covered, so
+        // Discord/OBS Windows Graphics Capture shares stay non-black instead
+        // of freezing on a stale/cleared DWM surface.
         backgroundThrottling: true,
       },
     });
@@ -4374,12 +4384,13 @@ class BrowserWindowController {
   }
 
   applyTabThrottling() {
-    // Keep Chromium's normal background throttling on every WebContents,
+    // Keep Chromium's normal background throttling on every tab WebContents,
     // including the active tab. With process-per-site same-site tabs share a
-    // renderer; leaving any WebContents unthrottled would let a shared renderer
-    // keep running rAF/timers at full speed while the window is covered or
-    // minimized. Native occlusion marks the page hidden and stops that work;
-    // the last composited frame remains available to window screen shares.
+    // renderer; leaving any tab unthrottled would let a shared renderer keep
+    // running rAF/timers at full speed while the window is covered or
+    // minimized. Native occlusion marks the tab hidden and stops that work;
+    // the unthrottled shell webContents keeps the window's compositor
+    // presenting the last tab frame so external window shares stay non-black.
     for (const tab of this.tabs.values()) {
       if (!tab || !tab.wc || tab.wc.isDestroyed()) continue;
       try { tab.wc.setBackgroundThrottling(true); } catch { /* ignore */ }

@@ -192,10 +192,12 @@ Read this before anything else in this repository.
     (hidden tabs drop from ~120 timer ticks/s to ~1.5 ticks/s and rAF stops, cutting CPU
     dramatically while streams stay alive). Native Windows occlusion detection stays enabled:
     covering or minimizing the window marks the active page hidden and stops its rAF/timers
-    so a heavy WebGL/video tab cannot peg the GPU process while the user is in another app;
-    window screen shares (Windows Graphics Capture in Discord/OBS) keep the last composited
-    frame instead of turning black, and rendering resumes as soon as the window is visible
-    again. `process-per-site`
+    so a heavy WebGL/video tab cannot peg the GPU process while the user is in another app.
+    The small browser shell WebContents keeps `backgroundThrottling: false` (pass 22) so
+    Electron keeps drawing/swapping frames for the whole window while covered — window screen
+    shares (Windows Graphics Capture in Discord/OBS) keep receiving the last composited tab
+    frame instead of black, and rendering resumes as soon as the window is visible again.
+    `process-per-site`
     shares one renderer per site (including the browser shell), so new windows reuse the warm
     shell renderer — new-window ready dropped from ~280–330 ms to ~170–185 ms and new-window URL
     pages from ~280–570 ms to ~40–50 ms in local probes — while keeping sites isolated and
@@ -670,6 +672,29 @@ relay overhead.
 - `probe-stuck2.mjs`: cancel/stop leave `loading:false` with 0 Google targets; new example.org tab loads `Example Domain`, `loading:false`.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
+
+### Screenshare focus-loss fix pass 22 — keep covered Rattle window frames presenting without unthrottling tabs
+
+**Scope:** user reported that when Rattle Chrome is out of focus, their Discord screenshare goes black on the tab they are watching, while Chrome does not do that. This was a regression from pass 18.
+
+| Item | Finding | Fix in pass 22 |
+|---|---|---|
+| Why the share went black | Pass 18 set `backgroundThrottling: true` on **every** WebContents (tabs and shell) and re-enabled native occlusion. Electron only draws/swaps frames for a covered `BrowserWindow` when at least one WebContents in it has `backgroundThrottling: false` (Electron docs). With all of them throttled, the browser window's DWM surface could stop presenting when another app covered/took focus, so Discord's Windows Graphics Capture showed black while a local Electron capture could still hold the last frame. | Kept `backgroundThrottling: true` + native occlusion on every **tab** (so hidden tabs still stop rAF/timers and the heavy WebGL GPU burn stays fixed), but set **`backgroundThrottling: false` on the small browser-shell WebContents** in the `BrowserWindow` `webPreferences`. Per Electron's window rule this keeps frames drawn and swapped for the whole window while covered, while page visibility in tabs goes `hidden`, rAF freezes, and video pauses as in Chrome. |
+| Verification limitation of pass 18 | Pass 18's probe tested a static canvas with Electron's own `desktopCapturer` capture; it saw a frozen non-black frame but did not exercise Discord's external capture path after focus loss. | Added `test-output/probe-capture-video.mjs` (playing video page + external Electron WGC capture of the Rattle window while covered by an always-on-top capture window) and compared with system Chrome 156 (`probe-capture-video.mjs chrome`). |
+
+#### Pass 22 verified behaviour (dev/package probes)
+- Covered video-tab probe: tab `visibilityState: hidden`, rAF frozen, video paused (`paused:true`) — matching Chrome under the same cover (`chrome` variant: `hidden`, rAF frozen, video paused).
+- While covered, external capture samples stayed **non-black** (`nonBlack > 0` on every sample) and the captured frame hash changed across samples, confirming the covered window's compositor keeps presenting frames instead of freezing/blacking the DWM surface.
+- With all tabs throttled (the pass-18 failure mode) covered capture samples were a single frozen hash; with the unthrottled shell the `probe-capture-share` canvas probe showed 20/20 non-black covered samples and 10 distinct frame hashes.
+- Native occlusion remains enabled, so a covered active WebGL/video tab still has hidden visibility and frozen rAF (GPU-burn mitigation from pass 18 is preserved); no tab WebContents is made unthrottled.
+- Unit **122/122**, smoke **58/58** (run after the change).
+- Packaged/signed build: **~310.95 MB / 20 files**, `app.asar` **1.23 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature valid (**1300 days**), app reopened.
+
+#### Honest limits after pass 22
+- Outside screen capture, a covered window intentionally freezes hidden tabs' rAF/video decoding; Chrome behaves the same way in the covered probe (video pauses, page hidden). The fix ensures external capture receives a persistently presented non-black frame rather than a cleared/black surface; it does not force hidden sites to keep animating.
+- True Discord desktop WGC could not be automated in this environment; verification used Electron's own Windows Graphics Capture-based `desktopCapturer`/`getDisplayMedia` probe plus a direct Chrome comparison.
+- `backgroundThrottling: false` on the shell keeps the window compositor swapping while covered (small GPU presentation overhead); hidden tab rendering stays paused, so the pass-18 heavy-WebGL GPU fix remains.
+- No literal 10×/185×/8× claims are made.
 
 ### Loading-hitch, YouTube-start and lossy-network fix pass 21
 

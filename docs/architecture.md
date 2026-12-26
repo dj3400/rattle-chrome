@@ -1559,3 +1559,30 @@ trusted key event.
 - YouTube/Netflix latency is dominated by their own scripts, ads and network responses; Rattle is at Chrome parity, not a literal 1 s for every video.
 - App-side retries cannot prevent dropouts or recover in-flight media segments; Chromium/YouTube ABR handles those.
 - The live-profile probe copy lacks private Cookies and navigates via CDP rather than UI clicks.
+
+## Fix pass 22 — screenshare stays non-black when Rattle loses focus
+
+### Root cause
+
+Pass 18 set `backgroundThrottling: true` on every WebContents (including the browser shell) and re-enabled native occlusion. Electron's `backgroundThrottling` contract states that when at least one webContents displayed in a BrowserWindow has `backgroundThrottling` disabled, frames are drawn and swapped for the whole window and the other webContents it displays. With every WebContents throttled, covering/focusing another app over Rattle could stop the BrowserWindow's DWM frame presentation; local Electron window-capture probes still held a frozen last frame, but Discord's external Windows Graphics Capture showed black.
+
+### Change (`src/main/main.js`)
+
+- BrowserWindow shell `webPreferences` now sets `backgroundThrottling: false`.
+- Tab `WebContentsView` `webPreferences` keep `backgroundThrottling: true`; `applyTabThrottling()` keeps `setBackgroundThrottling(true)` on every tab WebContents; native Windows occlusion stays enabled (`CalculateNativeWinOcclusion` is not disabled).
+- Result: when Rattle is covered/unfocused, tab pages still become hidden (`visibilityState: hidden`, rAF stops, video pauses) so heavy hidden tabs do not burn GPU, while the whole window continues drawing/swapping its last composited tab frame so external window shares remain non-black.
+
+### Verification (pass 22)
+
+- New `test-output/probe-capture-video.mjs` serves a looping local video page in Rattle (or system Chrome), captures the Rattle window from a separate Electron `desktopCapturer`/`getDisplayMedia` WGC app, and covers/focuses over it with an always-on-top window.
+- Rattle dev (shell unthrottled): covered state `{vis:"hidden", raf frozen, paused:true}`; all covered capture samples non-black; captured frame hash changed across samples (window compositor still presenting frames).
+- System Chrome 156 same probe: covered state `{vis:"hidden", raf frozen, paused:true}` and non-black frozen frame.
+- Pre-fix packaged build (all WebContents throttled): covered video probe samples all share one frozen hash; covered canvas probe samples in the earlier run also stayed frozen; shell-unthrottled dev canvas probe showed 20/20 non-black covered samples with 10 distinct hashes.
+- Unit **122/122**, smoke **58/58**.
+- Packaged/signed build verified after repackaging: ~310.95 MB / 20 files, app.asar ~1.23 MB, exe 239.47 MB, VMP valid 1300 days, app reopened.
+
+### Honest limits
+
+- Hidden tab pages intentionally remain throttled (matching Chrome's covered-window behaviour: page hidden, video paused); the fix keeps the window surface presenting frames for external capture instead of blacking out.
+- Discord desktop app capture itself cannot be scripted here; the probe uses Electron's Windows Graphics Capture-based desktop capture path and compares against system Chrome.
+- Shell `backgroundThrottling: false` adds small compositor presentation work while covered; hidden tab rAF/GPU work stays paused.
