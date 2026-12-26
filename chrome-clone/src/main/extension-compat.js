@@ -19,6 +19,168 @@ const SHIM_FILES = {
     };
     return api;
   };
+  // Content <-> service-worker message bus. Electron delivers runtime.sendMessage
+  // from a content script to the worker, but async sendResponse()/promise
+  // replies never reach the content script, so extension requests such as
+  // AdGuard's GetCosmeticData hang forever. chrome.runtime.connect ports do
+  // support two-way messaging, so content scripts route sendMessage() through
+  // a private port handled here and dispatched to the extension's own
+  // onMessage listeners (with the real MessageSender from port.sender).
+  const rattleInternalMessageListeners = new Set();
+  const rattleExtensionMessageListeners = new Set();
+  let rattlePendingNavCount = 0;
+  const rattleNavWaiters = new Set();
+  const settleRattleNav = () => {
+    rattlePendingNavCount = Math.max(0, rattlePendingNavCount - 1);
+    if (rattlePendingNavCount === 0) {
+      for (const fn of [...rattleNavWaiters]) { try { fn(); } catch {} }
+      rattleNavWaiters.clear();
+    }
+  };
+  const waitForRattleNav = () => (rattlePendingNavCount === 0 ? Promise.resolve() : new Promise((resolve) => { rattleNavWaiters.add(resolve); }));
+  const addRattleInternalListener = (fn) => {
+    if (typeof fn === 'function') rattleInternalMessageListeners.add(fn);
+  };
+  try {
+    const nativeOnMessage = chromeApi.runtime && chromeApi.runtime.onMessage ? chromeApi.runtime.onMessage : null;
+    const nativeOnConnect = chromeApi.runtime && chromeApi.runtime.onConnect ? chromeApi.runtime.onConnect : null;
+    const rattleOnConnectListeners = new Set();
+    if (chromeApi.runtime && nativeOnMessage) {
+      const wrappedOnMessage = {
+        addListener (fn) {
+          if (typeof fn !== 'function') return;
+          rattleExtensionMessageListeners.add(fn);
+          try { if (typeof nativeOnMessage.addListener === 'function') nativeOnMessage.addListener(fn); } catch {}
+        },
+        removeListener (fn) {
+          rattleExtensionMessageListeners.delete(fn);
+          try { if (typeof nativeOnMessage.removeListener === 'function') nativeOnMessage.removeListener(fn); } catch {}
+        },
+        hasListener (fn) { return rattleExtensionMessageListeners.has(fn); },
+        _listeners: rattleExtensionMessageListeners,
+      };
+      try { chromeApi.runtime.onMessage = wrappedOnMessage; } catch {}
+    }
+    if (chromeApi.runtime && nativeOnConnect) {
+      const wrappedOnConnect = {
+        addListener (fn) { if (typeof fn === 'function') rattleOnConnectListeners.add(fn); },
+        removeListener (fn) { rattleOnConnectListeners.delete(fn); },
+        hasListener (fn) { return rattleOnConnectListeners.has(fn); },
+        _listeners: rattleOnConnectListeners,
+      };
+      try { chromeApi.runtime.onConnect = wrappedOnConnect; } catch {}
+      try {
+        nativeOnConnect.addListener((port) => {
+          try {
+            if (!port) return;
+            if (port.name === '__rattle_msg_port') {
+              if (!port.onMessage) return;
+              port.onMessage.addListener((req) => {
+                try {
+                  if (!req || req.__rattlePortMsg !== 1) return;
+                  const msg = req.message;
+                  const isInternal = msg && typeof msg === 'object' && typeof msg.__rattleCompat === 'string';
+                  let sender = port.sender && typeof port.sender === 'object' ? port.sender : {};
+                  if (!sender.url && req.url) sender = Object.assign({}, sender, { url: req.url });
+                  if (!sender.tab || !sender.tab.id) {
+                    const fallbackTab = req.sender && req.sender.tab ? req.sender.tab : null;
+                    if (fallbackTab) sender = Object.assign({}, sender, { tab: fallbackTab });
+                  }
+                  if (typeof sender.frameId !== 'number' && req.frameId != null) sender = Object.assign({}, sender, { frameId: Number(req.frameId) || 0 });
+                  let settled = false;
+                  const reply = (ok, response, error) => {
+                    if (settled) return;
+                    settled = true;
+                    try { port.postMessage({ __rattlePortResp: 1, id: req.id, ok: Boolean(ok), response: ok ? response : undefined, error: ok ? undefined : String(error || 'message failed') }); } catch {}
+                  };
+                  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+                  const dispatchOnce = (listeners) => new Promise((resolve) => {
+                    let done = false;
+                    let pending = 0;
+                    const finish = (responded, value) => {
+                      if (done) return;
+                      done = true;
+                      resolve({ responded, value });
+                    };
+                    const idle = () => { if (!done && pending === 0) finish(false, undefined); };
+                    for (const fn of [...listeners]) {
+                      if (done) break;
+                      let result;
+                      try { result = fn(msg, sender, (response) => { finish(true, response); }); } catch (error) { continue; }
+                      if (result === true) {
+                        pending += 1;
+                      } else if (result && typeof result.then === 'function') {
+                        pending += 1;
+                        result.then((value) => {
+                          if (value !== undefined) finish(true, value);
+                          else { pending = Math.max(0, pending - 1); idle(); }
+                        }, () => { pending = Math.max(0, pending - 1); idle(); });
+                      } else if (result !== undefined) {
+                        finish(true, result);
+                      }
+                    }
+                    idle();
+                  });
+                  const handle = async () => {
+                    // Electron ports from content scripts often lack
+                    // sender.tab. Blockers key all per-tab state (frame
+                    // contexts, cosmetic data) off sender.tab.id and bail
+                    // when it is missing, so resolve the tab by URL here.
+                    if ((!sender.tab || !sender.tab.id) && sender.url) {
+                      try {
+                        const allTabs = await invokeFallback('tabs.query', [{}], []);
+                        const hit = Array.isArray(allTabs) ? allTabs.find((t) => t && t.url === sender.url) : null;
+                        if (hit && hit.id != null) sender = Object.assign({}, sender, { tab: { id: hit.id, url: hit.url } });
+                      } catch {}
+                    }
+                    if (isInternal) {
+                      if (!rattleInternalMessageListeners.size) { reply(false, undefined, 'Could not establish connection. Receiving end does not exist.'); return; }
+                      const info = await dispatchOnce(rattleInternalMessageListeners);
+                      reply(true, info.value, null);
+                      return;
+                    }
+                    await waitForRattleNav();
+                    let waited = 0;
+                    while (!rattleExtensionMessageListeners.size && waited < 10000) {
+                      await sleep(50);
+                      waited += 50;
+                    }
+                    if (!rattleExtensionMessageListeners.size) {
+                      reply(false, undefined, 'Could not establish connection. Receiving end does not exist.');
+                      return;
+                    }
+                    const isCosmeticQuery = msg && typeof msg === 'object' && msg.handlerName === 'tsWebExtension'
+                      && (msg.type === 'getCosmeticData' || msg.type === 'getScriptletData' || msg.type === 'getContentScriptData' || msg.type === 'getCookieRules');
+                    let info = await dispatchOnce(rattleExtensionMessageListeners);
+                    // The extension worker can register its message listener before
+                    // its filter engine finishes initializing (AdGuard answers
+                    // undefined until started). Retry cosmetic queries briefly.
+                    if (isCosmeticQuery && (!info.responded || info.value === undefined)) {
+                      for (let attempt = 0; attempt < 80; attempt += 1) {
+                        await sleep(100);
+                        if (!rattleExtensionMessageListeners.size) continue;
+                        const again = await dispatchOnce(rattleExtensionMessageListeners);
+                        if (again.responded && again.value !== undefined) { info = again; break; }
+                      }
+                    }
+                    reply(true, info.value, null);
+                  };
+                  handle().catch((error) => reply(false, undefined, error && error.message ? error.message : String(error)));
+                } catch (error) {
+                  try { port.postMessage({ __rattlePortResp: 1, id: req && req.id, ok: false, error: String(error && error.message ? error.message : error) }); } catch {}
+                }
+              });
+              return;
+            }
+            for (const fn of [...rattleOnConnectListeners]) {
+              try { fn(port); } catch (error) { console.error('[rattle-compat]', error); }
+            }
+          } catch {}
+        });
+      } catch {}
+    }
+  } catch {}
+
   // Service-worker preloads expose the bridge through Electron's
   // contextBridge. Depending on the Chromium version the isolated-world
   // global is the worker global itself or a separate preload global, so also
@@ -636,8 +798,8 @@ const SHIM_FILES = {
   // ruleset in webNavigation.onBeforeNavigate and then apply CSS/scriptlets in
   // onCommitted; emitting only onCommitted left their frame context empty so
   // cosmetic filtering and YouTube scriptlets never ran.
-  if (chromeApi.runtime && chromeApi.runtime.onMessage) {
-    chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (chromeApi.runtime) {
+    addRattleInternalListener((message, sender, sendResponse) => {
       try {
         if (!message || message.__rattleCompat !== 'nav') return undefined;
         const webNav = chromeApi.webNavigation || {};
@@ -661,20 +823,100 @@ const SHIM_FILES = {
           parentFrameId: frameId === 0 ? -1 : 0,
           documentLifecycle: 'active',
         };
-        if (kind === 'history') {
-          emit('onHistoryStateUpdated', { ...details, transitionType: 'link' });
-        } else if (kind === 'completed') {
-          emit('onDOMContentLoaded', details);
-          emit('onCompleted', details);
-        } else {
-          emit('onBeforeNavigate', details);
-          emit('onCommitted', details);
-          emit('onDOMContentLoaded', details);
-        }
+        const hasWebNavListeners = () => {
+          const names = ['onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onHistoryStateUpdated', 'onCompleted'];
+          for (const name of names) {
+            const ev = webNav[name];
+            if (ev && ev._listeners && ev._listeners.size) return true;
+          }
+          return false;
+        };
+        rattlePendingNavCount += 1;
+        return new Promise((resolve) => {
+          let attempts = 0;
+          const flush = () => {
+            try {
+              if (kind === 'history') {
+                emit('onHistoryStateUpdated', { ...details, transitionType: 'link' });
+              } else if (kind === 'completed') {
+                emit('onDOMContentLoaded', details);
+                emit('onCompleted', details);
+              } else {
+                emit('onBeforeNavigate', details);
+                emit('onCommitted', details);
+                emit('onDOMContentLoaded', details);
+              }
+              try { globalThis.__rattleLastNav = { kind, tabId: details.tabId, frameId: details.frameId, url: details.url, at: Date.now() }; globalThis.__rattleNavCount = (globalThis.__rattleNavCount || 0) + 1; } catch {}
+              // Blockers register webNavigation listeners late (after their
+              // filter engines compile). If this first flush raced that
+              // registration, their frame context stays empty and cosmetic
+              // CSS is never applied. Re-emit the committed pair once the
+              // listeners exist; their same-frame dedupe window (100ms)
+              // has long passed, so this recalculates cleanly.
+              if (kind !== 'history' && kind !== 'completed') {
+                setTimeout(() => {
+                  try {
+                    if (!hasWebNavListeners()) return;
+                    const again = { ...details, timeStamp: Date.now() };
+                    emit('onBeforeNavigate', again);
+                    emit('onCommitted', again);
+                  } catch {}
+                }, 2000);
+              }
+            } finally {
+              settleRattleNav();
+              resolve(undefined);
+            }
+          };
+          const check = () => {
+            if (hasWebNavListeners() || attempts >= 240) { flush(); return; }
+            attempts += 1;
+            setTimeout(check, 50);
+          };
+          check();
+        });
       } catch (error) {
         console.error('[rattle-compat]', error);
       }
       return undefined;
+    });
+  }
+
+  // Relay chrome.storage calls from content scripts (Electron omits the
+  // storage API in content scripts) to the extension's real storage backend.
+  if (chromeApi.runtime) {
+    addRattleInternalListener((message, sender, sendResponse) => {
+      try {
+        if (!message || message.__rattleCompat !== 'rattle-storage') return undefined;
+        const area = String(message.area || 'local');
+        const op = String(message.op || '');
+        const store = chromeApi.storage && chromeApi.storage[area];
+        if (!store || typeof store[op] !== 'function') {
+          try { sendResponse({ ok: false, error: 'storage area unavailable: ' + area }); } catch {}
+          return false;
+        }
+        const args = Array.isArray(message.args) ? message.args : [];
+        let result;
+        try {
+          result = store[op](...args);
+        } catch (error) {
+          try { sendResponse({ ok: false, error: String(error && error.message ? error.message : error) }); } catch {}
+          return false;
+        }
+        if (result && typeof result.then === 'function') {
+          result.then((value) => {
+            try { sendResponse({ ok: true, result: value }); } catch {}
+          }, (error) => {
+            try { sendResponse({ ok: false, error: String(error && error.message ? error.message : error) }); } catch {}
+          });
+          return true;
+        }
+        try { sendResponse({ ok: true, result }); } catch {}
+        return false;
+      } catch (error) {
+        try { sendResponse({ ok: false, error: String(error && error.message ? error.message : error) }); } catch {}
+        return false;
+      }
     });
   }
 
@@ -909,7 +1151,7 @@ const SHIM_FILES = {
 
   // Action click relay support.
   if (chromeApi.action && chromeApi.action.onClicked && chromeApi.action.onClicked._emit) {
-    chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    addRattleInternalListener((message, sender, sendResponse) => {
       try {
         if (!message || message.__rattleCompat !== 'action-click') return undefined;
         const tab = sender && sender.tab ? sender.tab : { id: sender && sender.tab ? sender.tab.id : 0, url: message.url || '' };
@@ -940,6 +1182,120 @@ const SHIM_FILES = {
     };
   };
 
+  // In Electron's isolated world chrome.runtime exists but onMessage is
+  // often undefined; blockers (AdGuard's MessageHandler.init) call
+  // runtime.onMessage.addListener() at startup and die when it is missing.
+  try {
+    if (!chromeApi.runtime || typeof chromeApi.runtime !== 'object') chromeApi.runtime = {};
+    if (!chromeApi.runtime.onMessage || typeof chromeApi.runtime.onMessage.addListener !== 'function') chromeApi.runtime.onMessage = makeEvent();
+    if (!chromeApi.runtime.onConnect || typeof chromeApi.runtime.onConnect.addListener !== 'function') chromeApi.runtime.onConnect = makeEvent();
+  } catch (e) {}
+
+  // Electron's native runtime.sendMessage from content scripts is one-way
+  // (responses never come back). Route it over a runtime.connect port to the
+  // service-worker shim, which dispatches to the extension's onMessage
+  // listeners and returns their asynchronous sendResponse() result.
+  if (chromeApi.runtime && chromeApi.runtime.id && typeof chromeApi.runtime.connect === 'function') {
+    try {
+      let rattlePort = null;
+      let rattleSeq = 0;
+      const pendingMessages = new Map();
+      const failPending = (message) => {
+        for (const entry of [...pendingMessages.values()]) {
+          try { entry.fail(new Error(message)); } catch (e) {}
+        }
+        pendingMessages.clear();
+      };
+      const openPort = () => {
+        let port = null;
+        try { port = chromeApi.runtime.connect({ name: '__rattle_msg_port' }); } catch (e) { port = null; }
+        if (!port) return null;
+        rattlePort = port;
+        try {
+          port.onMessage.addListener((response) => {
+            try {
+              if (!response || response.__rattlePortResp !== 1) return;
+              const entry = pendingMessages.get(response.id);
+              if (!entry) return;
+              pendingMessages.delete(response.id);
+              if (response.ok) entry.resolve(response.response);
+              else entry.fail(new Error(response.error || 'Could not establish connection. Receiving end does not exist.'));
+            } catch (e) {}
+          });
+          port.onDisconnect.addListener(() => {
+            try { void chromeApi.runtime.lastError; } catch (e) {}
+            if (rattlePort === port) rattlePort = null;
+            failPending('Could not establish connection. Receiving end does not exist.');
+          });
+        } catch (e) {}
+        return port;
+      };
+      // At document_start the extension's service worker may still be booting
+      // (Electron does not queue runtime.connect until it is ready). Retry
+      // briefly instead of dropping AdGuard's storage/cosmetic/navigation calls.
+      const ensurePort = async () => {
+        if (rattlePort) return rattlePort;
+        for (let attempt = 0; attempt < 120; attempt += 1) {
+          if (rattlePort) return rattlePort;
+          const port = openPort();
+          if (port) return port;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return null;
+      };
+      const sendThroughPort = (message) => new Promise((resolve, reject) => {
+        ensurePort().then((port) => {
+          if (!port) { reject(new Error('Could not establish connection. Receiving end does not exist.')); return; }
+          const id = ++rattleSeq;
+          let timer = null;
+          const cleanup = () => { if (timer) { clearTimeout(timer); timer = null; } };
+          const entry = {
+            resolve: (value) => { cleanup(); if (pendingMessages.get(id) === entry) pendingMessages.delete(id); resolve(value); },
+            fail: (error) => { cleanup(); if (pendingMessages.get(id) === entry) pendingMessages.delete(id); reject(error); },
+          };
+          pendingMessages.set(id, entry);
+          timer = setTimeout(() => {
+            if (pendingMessages.get(id) === entry) {
+              pendingMessages.delete(id);
+              cleanup();
+              reject(new Error('The message port closed before a response was received.'));
+            }
+          }, 30000);
+          try {
+            port.postMessage({ __rattlePortMsg: 1, id, message, url: location.href });
+          } catch (error) {
+            pendingMessages.delete(id);
+            cleanup();
+            if (rattlePort === port) rattlePort = null;
+            reject(error);
+          }
+        }).catch(reject);
+      });
+      const wrappedSendMessage = function (...args) {
+        const list = args.slice();
+        let callback = null;
+        if (list.length && typeof list[list.length - 1] === 'function') callback = list.pop();
+        let message;
+        if (list.length >= 2 && typeof list[0] === 'string') message = list[1];
+        else message = list[0];
+        const promise = sendThroughPort(message);
+        if (typeof callback === 'function') {
+          promise.then((value) => {
+            try { delete chromeApi.runtime.lastError; } catch (e) {}
+            try { callback(value); } catch (error) { console.error('[rattle-compat]', error); }
+          }, (error) => {
+            try { chromeApi.runtime.lastError = { message: error && error.message ? error.message : String(error) }; } catch (e) {}
+            try { callback(undefined); } catch (e) {}
+            try { delete chromeApi.runtime.lastError; } catch (e) {}
+          });
+          return undefined;
+        }
+        return promise;
+      };
+      try { chromeApi.runtime.sendMessage = wrappedSendMessage; } catch (e) {}
+    } catch (e) {}
+  }
+
   if (!chromeApi.webNavigation) {
     chromeApi.webNavigation = {
       onCommitted: makeEvent(),
@@ -952,6 +1308,57 @@ const SHIM_FILES = {
       getFrame () { return Promise.resolve(null); },
       getAllFrames () { return Promise.resolve([]); },
     };
+  }
+
+  // Electron gives content scripts chrome.runtime but omits chrome.storage.
+  // Content scripts of real blockers (AdGuard's cosmetic engine, storage-backed
+  // toggles in Dark Mode/others) read storage.local at startup; without this
+  // proxy they throw immediately and cosmetic filtering never initializes.
+  // Relay storage calls to the service-worker compatibility shim, which has
+  // the real extension storage API.
+  if (chromeApi.runtime && typeof chromeApi.runtime.sendMessage === 'function' && chromeApi.runtime.id) {
+    try {
+      const needsStorage = !chromeApi.storage || !chromeApi.storage.local || typeof chromeApi.storage.local.get !== 'function';
+      if (needsStorage) {
+        const storageRequest = (area, op, args) => new Promise((resolve, reject) => {
+          try {
+            chromeApi.runtime.sendMessage({ __rattleCompat: 'rattle-storage', area, op, args }, (response) => {
+              const lastError = chromeApi.runtime.lastError;
+              if (lastError) { reject(new Error(lastError.message || String(lastError))); return; }
+              if (!response) { reject(new Error('storage bridge unavailable')); return; }
+              if (!response.ok) { reject(new Error(response.error || 'storage error')); return; }
+              resolve(response.result);
+            });
+          } catch (error) { reject(error); }
+        });
+        const makeArea = (area) => {
+          const call = (op, args, callback) => {
+            const promise = storageRequest(area, op, args);
+            if (typeof callback === 'function') {
+              promise.then((value) => { try { callback(value); } catch (error) { console.error('[rattle-compat]', error); } }, (error) => {
+                try { chromeApi.runtime.lastError = { message: error && error.message ? error.message : String(error) }; callback(undefined); } catch (e) {}
+                try { delete chromeApi.runtime.lastError; } catch (e) {}
+              });
+              return undefined;
+            }
+            return promise;
+          };
+          return {
+            get (keys, callback) { return call('get', keys === undefined ? [] : [keys], typeof keys === 'function' ? keys : callback); },
+            set (items, callback) { return call('set', [items], callback); },
+            remove (keys, callback) { return call('remove', [keys], callback); },
+            clear (callback) { return call('clear', [], callback); },
+            getBytesInUse (keys, callback) { return call('getBytesInUse', [keys == null ? null : keys], typeof keys === 'function' ? keys : callback); },
+          };
+        };
+        const storageObj = chromeApi.storage && typeof chromeApi.storage === 'object' ? chromeApi.storage : {};
+        if (!storageObj.local) storageObj.local = makeArea('local');
+        if (!storageObj.sync) storageObj.sync = makeArea('sync');
+        if (!storageObj.session) storageObj.session = makeArea('session');
+        if (!storageObj.onChanged) storageObj.onChanged = makeEvent();
+        try { chromeApi.storage = storageObj; } catch (e) {}
+      }
+    } catch (e) {}
   }
 
   // Sub-frames also relay committed/completed so extensions (AdGuard's cosmetic

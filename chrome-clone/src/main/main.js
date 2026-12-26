@@ -366,9 +366,29 @@ function broadcastExtensionEvent(channel, ...args) {
 
 function getExtensionTabId(controller, tab) {
   if (!tab) return -1;
+  // Chromium reports sender.tab.id to content scripts / service workers as the
+  // tab WebContents' id. Extension APIs (scripting.insertCSS/executeScript,
+  // tabs.*, webNavigation relays) must use the same numeric id or a blocker's
+  // cosmetic CSS lands in the wrong tab. Keep the id derived from the live
+  // WebContents and refresh the lookup whenever a discarded tab gets a new one.
+  let liveWcId = 0;
+  try {
+    if (tab.wc && !tab.wc.isDestroyed()) liveWcId = Number(tab.wc.id) || 0;
+  } catch { liveWcId = 0; }
   let id = extTabIdByObject.get(tab);
+  if (liveWcId) {
+    if (id !== liveWcId) {
+      if (id) extTabRefs.delete(id);
+      id = liveWcId;
+      extTabIdByObject.set(tab, id);
+      extTabRefs.set(id, { controller, tabId: tab.id });
+    }
+    return id;
+  }
   if (!id) {
-    id = ++extTabSeq;
+    // Fallback for a tab that has not created its WebContents yet.
+    const reserved = new Set(extTabRefs.keys());
+    do { id = ++extTabSeq; } while (reserved.has(id));
     extTabIdByObject.set(tab, id);
     extTabRefs.set(id, { controller, tabId: tab.id });
   }
@@ -1076,22 +1096,56 @@ function buildExtensionWorkerHandlers() {
       if (!hit || !hit.tab.wc || hit.tab.wc.isDestroyed()) return [];
       const wc = hit.tab.wc;
       let code = '';
-      if (typeof injection.funcSource === 'string' && injection.funcSource) {
+      const isFunc = typeof injection.funcSource === 'string' && Boolean(injection.funcSource);
+      if (isFunc) {
         let argsJson = '[]';
         try { argsJson = JSON.stringify(Array.isArray(injection.args) ? injection.args : []); } catch { argsJson = '[]'; }
         code = '(' + injection.funcSource + ').apply(null, ' + argsJson + ')';
       } else if (Array.isArray(injection.files) && injection.files.length) {
         const chunks = readExtensionInjectionFiles(runtimeId, injection.files);
-        if (chunks.length) code = chunks.join('\n;\n');
+        if (chunks.length) {
+          // Extensions that inject their own content scripts via
+          // scripting.executeScript (AdGuard does) bypass the declarative
+          // shim prelude, so chrome.storage/tabs/scripting are undefined and
+          // the script dies before it can ask for cosmetic rules. The shim
+          // is idempotent (__rattleCompatContentShim guard), so prepending
+          // it here is safe even when it already ran declaratively.
+          const wantsMain = String(injection.world || '').toUpperCase() === 'MAIN';
+          const hasShim = injection.files.some((f) => String(f).replace(/^\/+/, '').endsWith('rattle-content-shim.js'));
+          const shimChunks = (!wantsMain && !hasShim) ? readExtensionInjectionFiles(runtimeId, ['rattle-content-shim.js']) : [];
+          code = [...shimChunks, ...chunks].join('\n;\n');
+        }
       }
       if (!code) return [];
       const frames = framesForExtensionInjection(wc, target);
       const results = [];
       const main = wc.mainFrame;
+      // Chrome's default execution world is ISOLATED. Running every injection
+      // in the page's MAIN world leaks helpers into the page and breaks
+      // functions that expect extension-only globals (for example AdGuard's
+      // keep-alive function calls chrome.runtime.connect). Explicit
+      // world:'MAIN' scriptlets stay in the page world as requested.
+      const explicitWorld = typeof injection.world === 'string' ? injection.world.toUpperCase() : '';
+      const runInMainWorld = explicitWorld === 'MAIN';
+      const isolatedPrelude = `(function(){try{var c=globalThis.chrome&&typeof globalThis.chrome==='object'?globalThis.chrome:(globalThis.chrome={});if(!c.runtime||typeof c.runtime.connect!=='function'){var ev=function(){return{addListener:function(){},removeListener:function(){},hasListener:function(){return false;}};};c.runtime={id:${JSON.stringify(String(runtimeId || ''))},connect:function(info){return{name:(info&&info.name)||'',onDisconnect:ev(),onMessage:ev(),postMessage:function(){},disconnect:function(){}};},sendMessage:function(){var a=arguments,cb=null;for(var i=0;i<a.length;i++){if(typeof a[i]==='function')cb=a[i];}if(cb){try{cb(undefined);}catch(e){}}return Promise.resolve(undefined);},getURL:function(p){return 'chrome-extension://'+${JSON.stringify(String(runtimeId || ''))}+'/'+String(p||'').replace(/^\\//,'');},getManifest:function(){return {};}};} }catch(e){}})();\n`;
       for (const frame of frames) {
-        const frameId = frame === main ? 0 : (Number(frame.frameTreeNodeId) || 0);
+        const frameId = (frame === main || (main && Number(frame.frameTreeNodeId) === Number(main.frameTreeNodeId))) ? 0 : (Number(frame.frameTreeNodeId) || 0);
         try {
-          const result = await promiseWithTimeout(frame.executeJavaScript(code), 3000, undefined);
+          let pending;
+          if (runInMainWorld) {
+            pending = frame.executeJavaScript(code);
+          } else if (frameId === 0 && typeof wc.executeJavaScriptInIsolatedWorld === 'function') {
+            pending = wc.executeJavaScriptInIsolatedWorld(10891, [{ code: isolatedPrelude + code }]);
+          } else if (frameId === 0 && typeof frame.executeJavaScriptInIsolatedWorld === 'function') {
+            pending = frame.executeJavaScriptInIsolatedWorld(10891, [{ code: isolatedPrelude + code }]);
+          } else {
+            // Sub-frames have no isolated-world API on WebFrameMain; pass a
+            // local chrome shim so extension helpers still run without
+            // exposing them on the page's window.
+            const shim = `{runtime:{id:${JSON.stringify(String(runtimeId || ''))},connect:function(info){var ev={addListener:function(){},removeListener:function(){},hasListener:function(){return false;}};return{name:(info&&info.name)||'',onDisconnect:ev,onMessage:ev,postMessage:function(){},disconnect:function(){}};},sendMessage:function(){return Promise.resolve(undefined);},getURL:function(p){return 'chrome-extension://'+${JSON.stringify(String(runtimeId || ''))}+'/'+String(p||'').replace(/^\\//,'');},getManifest:function(){return {};}}}`;
+            pending = frame.executeJavaScript(`(function(chrome){${code}\n})( ${shim} );`);
+          }
+          const result = await promiseWithTimeout(pending, 3000, undefined);
           results.push({ frameId, result: result === undefined ? null : result });
         } catch {
           results.push({ frameId, result: null });
@@ -2978,7 +3032,13 @@ function ensureHeavyExtensionsLoaded(reason) {
 }
 
 function isHeavyExtensionTarget(targetUrl) {
-  return /^chrome-extension:\/\//i.test(String(targetUrl || '')) && targetNeedsHeavyExtensions(targetUrl);
+  const target = String(targetUrl || '');
+  // Every web page needs the blockers' cosmetic/scriptlet content scripts, so
+  // load the deferred helper extensions before the first http(s) navigation
+  // instead of waiting for the window to blur. Their network rules are already
+  // active from the DNR snapshot; this only registers their content scripts.
+  if (/^https?:\/\//i.test(target)) return true;
+  return /^chrome-extension:\/\//i.test(target) && targetNeedsHeavyExtensions(target);
 }
 
 async function awaitHeavyExtensionsLoaded(reason, timeoutMs = HEAVY_EXTENSION_WAIT_TIMEOUT_MS) {
