@@ -1066,6 +1066,16 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       items.push({ type: 'url', primary: text, secondary: 'Open URL', value: text });
     }
 
+    // Rich entities (calculator result, weather card) sit right under what
+    // you typed, mirroring Chrome's entity rows.
+    for (const entity of result.entities || []) {
+      if (!entity || !entity.primary) continue;
+      items.push({
+        type: 'entity', kind: entity.entity || '', primary: entity.primary,
+        secondary: entity.secondary || '', value: entity.value, action: entity.action || 'open',
+      });
+    }
+
     const seenSearches = new Set();
     for (const suggestion of result.searches || []) {
       const key = String(suggestion).toLowerCase();
@@ -1230,10 +1240,15 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
           if (omniboxInput.value.trim() !== text.trim()) return;
           const extra = Array.isArray(remote) ? remote : [];
           if (!extra.length) return;
+          // Remote rows are plain search strings, except rich entity objects
+          // (weather) which merge into the entities list instead.
+          const extraSearches = extra.filter((item) => typeof item === 'string');
+          const extraEntities = extra.filter((item) => item && typeof item === 'object');
           const merged = {
             history: result.history || [],
             bookmarks: result.bookmarks || [],
-            searches: [...(result.searches || []), ...extra],
+            searches: [...(result.searches || []), ...extraSearches],
+            entities: [...(result.entities || []), ...extraEntities],
           };
           suggestionItems = buildSuggestionItems(merged, text);
           if (selectedSuggestion >= suggestionItems.length) selectedSuggestion = 0;
@@ -1275,7 +1290,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   function chooseSuggestion(item) {
     closeDropdown();
     omniboxInput.blur();
-    if (item.type === 'search') {
+    if (item.type === 'entity') {
+      if (item.action === 'copy') api.command({ type: 'omnibox:copy-result', text: item.value });
+      else api.command({ type: 'nav:go', input: item.value });
+    } else if (item.type === 'search') {
       api.command({ type: 'nav:search', query: item.value });
     } else if (item.type === 'url') {
       api.command({ type: 'nav:go', input: item.value });

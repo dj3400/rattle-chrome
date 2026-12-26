@@ -25,6 +25,7 @@ const { execFile, execFileSync } = require('node:child_process');
 
 const { Store } = require('./store');
 const urlTools = require('../shared/url');
+const calculator = require('../shared/calculator');
 const { parseCoreOutput } = require('../shared/core-protocol');
 const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
@@ -3560,6 +3561,81 @@ function googleSuggest(query) {
   });
 }
 
+// Omnibox weather entity (Chrome shows a weather card for `weather <city>`).
+// Data comes from Open-Meteo (no key); results are cached for 10 minutes and
+// every failure path resolves to null so the dropdown simply omits the row.
+function httpsGetJson(url, timeoutMs = 1800) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let guard = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (guard) clearTimeout(guard);
+      resolve(value);
+    };
+    const req = https.get(url, { timeout: timeoutMs, headers: { 'User-Agent': userAgentForSession() } }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 128 * 1024) { finish(null); req.destroy(); }
+      });
+      res.on('end', () => { try { finish(JSON.parse(body)); } catch { finish(null); } });
+      res.on('error', () => finish(null));
+    });
+    req.on('timeout', () => { req.destroy(); finish(null); });
+    req.on('error', () => finish(null));
+    guard = setTimeout(() => { finish(null); try { req.destroy(); } catch { /* ignore */ } }, timeoutMs + 400);
+  });
+}
+
+const WEATHER_CODE_TEXT = new Map([
+  [0, 'Clear'], [1, 'Mostly clear'], [2, 'Partly cloudy'], [3, 'Overcast'],
+  [45, 'Fog'], [48, 'Fog'], [51, 'Light drizzle'], [53, 'Drizzle'], [55, 'Drizzle'],
+  [56, 'Freezing drizzle'], [57, 'Freezing drizzle'], [61, 'Light rain'], [63, 'Rain'],
+  [65, 'Heavy rain'], [66, 'Freezing rain'], [67, 'Freezing rain'], [71, 'Light snow'],
+  [73, 'Snow'], [75, 'Heavy snow'], [77, 'Snow grains'], [80, 'Light showers'],
+  [81, 'Showers'], [82, 'Heavy showers'], [85, 'Snow showers'], [86, 'Snow showers'],
+  [95, 'Thunderstorm'], [96, 'Thunderstorm with hail'], [99, 'Thunderstorm with hail'],
+]);
+const weatherEntityCache = new Map(); // city -> { at, entity }
+
+function weatherCityFromQuery(text) {
+  const q = String(text || '').trim();
+  let m = /^weather\s+(?:in\s+|for\s+)?(.{2,60})$/i.exec(q);
+  if (m) return m[1].trim();
+  m = /^(.{2,60}?)\s+weather$/i.exec(q);
+  if (m) return m[1].trim();
+  return null;
+}
+
+async function fetchWeatherEntity(city) {
+  const key = city.toLowerCase();
+  const cached = weatherEntityCache.get(key);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.entity;
+  const geo = await httpsGetJson(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`);
+  const place = geo && Array.isArray(geo.results) ? geo.results[0] : null;
+  if (!place) return null;
+  const unit = place.country_code === 'US' ? 'fahrenheit' : 'celsius';
+  const forecast = await httpsGetJson(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,weather_code&temperature_unit=${unit}`);
+  const current = forecast && forecast.current;
+  if (!current || typeof current.temperature_2m !== 'number') return null;
+  const condition = WEATHER_CODE_TEXT.get(current.weather_code) || 'Unknown';
+  const symbol = unit === 'fahrenheit' ? '°F' : '°C';
+  const placeName = [place.name, place.country_code].filter(Boolean).join(', ');
+  const entity = {
+    entity: 'weather',
+    primary: `${Math.round(current.temperature_2m)}${symbol} ${condition} in ${placeName}`,
+    secondary: 'Weather',
+    value: `https://www.wttr.in/${encodeURIComponent(place.name)}`,
+    action: 'open',
+  };
+  if (weatherEntityCache.size >= 20) weatherEntityCache.clear();
+  weatherEntityCache.set(key, { at: Date.now(), entity });
+  return entity;
+}
+
 // Warm DNS/TCP/TLS before a navigation is committed. The first connection to
 // a site is often the slowest part of opening a page; starting it while the
 // window/shell is still loading hides most of that latency.
@@ -6440,7 +6516,14 @@ class BrowserWindowController {
       preconnectForUrl(SEARCH_ENGINE_TEMPLATES[engine] || SEARCH_ENGINE_TEMPLATES.google);
     }
     const searches = resolution.kind === 'search' ? [q] : [];
-    return { history, bookmarks, searches };
+    // Local rich entities: the calculator row is synchronous; weather is
+    // fetched on the remote path so typing never waits on the network.
+    const entities = [];
+    const calc = calculator.evaluateExpression(q);
+    if (calc !== null) {
+      entities.push({ entity: 'calculator', primary: `= ${calc}`, secondary: 'Calculator', value: calc, action: 'copy' });
+    }
+    return { history, bookmarks, searches, entities };
   }
 
   async getRemoteSuggestions(text) {
@@ -6448,10 +6531,21 @@ class BrowserWindowController {
     if (!q) return [];
     const resolution = urlTools.resolveInput(q);
     if (resolution.kind !== 'search') return [];
+    const out = [];
+    // Weather entity (object rows are merged as rich entities by the shell).
+    const city = weatherCityFromQuery(q);
+    if (city) {
+      try {
+        const entity = await fetchWeatherEntity(city);
+        if (entity) out.push(entity);
+      } catch { /* weather is optional */ }
+    }
     const engine = store.settings.searchEngine || 'google';
-    if (engine !== 'google') return [];
-    const remote = await googleSuggest(q);
-    return remote.filter((item) => String(item || '').toLowerCase() !== q.toLowerCase()).slice(0, 5);
+    if (engine === 'google') {
+      const remote = await googleSuggest(q);
+      out.push(...remote.filter((item) => String(item || '').toLowerCase() !== q.toLowerCase()).slice(0, 5));
+    }
+    return out;
   }
 
   // ----- internal page API -----
@@ -7403,6 +7497,10 @@ class BrowserWindowController {
       }
       case 'tab:open-url':
         if (payload.url) this.createTab({ url: String(payload.url), activate: payload.background !== true, focusOmnibox: false });
+        break;
+      case 'omnibox:copy-result':
+        // Calculator entity: Chrome copies the result to the clipboard.
+        try { clipboard.writeText(String(payload.text || '')); } catch { /* ignore */ }
         break;
       case 'tab:reload':
         this.reloadTab(payload.id ? this.tabs.get(payload.id) : active);

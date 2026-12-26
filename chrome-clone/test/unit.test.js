@@ -21,6 +21,28 @@ const { Store } = require('../src/main/store');
 const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-protocol');
 const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
+const { evaluateExpression } = require('../src/shared/calculator');
+
+test('evaluateExpression powers the omnibox calculator entity', () => {
+  assert.equal(evaluateExpression('2+2'), '4');
+  assert.equal(evaluateExpression('2*3+4'), '10');
+  assert.equal(evaluateExpression('(2+3)*4'), '20');
+  assert.equal(evaluateExpression('10/4'), '2.5');
+  assert.equal(evaluateExpression('2^10'), '1024');
+  assert.equal(evaluateExpression('2^3^2'), '512', 'exponent is right-associative');
+  assert.equal(evaluateExpression('sqrt(16)'), '4');
+  assert.equal(evaluateExpression('-5+3'), '-2');
+  assert.equal(evaluateExpression('3*-2'), '-6');
+  assert.equal(evaluateExpression('0.1+0.2'), '0.3', 'float noise trimmed');
+  assert.equal(evaluateExpression('2(3+4)'), '14', 'implicit multiplication');
+  assert.equal(evaluateExpression('10%3'), '1');
+  assert.equal(evaluateExpression('hello'), null);
+  assert.equal(evaluateExpression('42'), null, 'bare numbers are not expressions');
+  assert.equal(evaluateExpression('1/0'), null);
+  assert.equal(evaluateExpression('2+'), null);
+  assert.equal(evaluateExpression('sqrt(-1)'), null);
+  assert.equal(evaluateExpression('(2+3'), null);
+});
 
 test('keywordSearchResult routes <engine-domain> queries to that search engine', () => {
   const templates = {

@@ -534,8 +534,10 @@ Not covered by automated tests:
   (`youtube.com cats` searches YouTube), Chrome-style inline autocomplete
   (selected completion suffix from history/bookmarks), and the "what you typed"
   host heuristic (a lone token matching a visited host's first label, e.g.
-  `youtube`, navigates to that host). No rich entities (weather, sports,
-  finance cards) in the dropdown.
+  `youtube`, navigates to that host), and two rich entities: a calculator row
+  (`2+3*4` -> `= 14`, Enter/click copies the result) and a weather row
+  (`weather dallas` -> current temperature/condition from Open-Meteo, cached
+  10 minutes). Sports/finance/knowledge-graph entity cards are not included.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
