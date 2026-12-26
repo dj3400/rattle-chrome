@@ -242,14 +242,10 @@ search  https://www.google.com/search?q=hello%5Cworld  hello\\world  hello\\worl
 
 ---
 
-### L8. `chrome://settings/#privacy` (Ctrl+Shift+Delete) loses its hash/path, so the Privacy section is never targeted
-**Files:** `src/shared/url.js:33-43` (`internalPage` drops path/query/hash), `src/main/main.js:1836` (`navigateActiveInput('chrome://settings/#privacy')`), `src/pages/settings.js` (no `location.hash` handling)
+### L8. Resolved — known internal-page deep links and Settings targets are preserved
+**Files:** `src/shared/url.js`, `src/pages/settings.js`, `test/unit.test.js`, `test/smoke.mjs`
 
-**Description:** `internalPage()` always builds `rattle://<page>/` from the host only; the `#privacy` fragment is discarded. Ctrl+Shift+Delete therefore opens Settings at the top ("You and Google") and does not scroll to Privacy and security. There is also no `hashchange`/initial-hash scroll logic in `settings.js` for deep links like `chrome://settings/#downloads`.
-
-**Reproduction / impact:** Press Ctrl+Shift+Delete on any page → Settings opens scrolled to the top with the "You and Google" nav item active, instead of the Privacy block. Cosmetic/feature-completeness; harmless.
-
-**Suggested minimal fix:** Preserve allowed fragments in `internalPage`/`toTargetUrl` (e.g. append `#privacy` for known settings sections) and in `settings.js` call `navigateToBlock(location.hash.slice(1))` on boot and `hashchange`.
+**Resolution:** The resolver now preserves paths, query strings and fragments for known internal pages, while unknown hosts retain their existing behavior. Settings applies both pathname targets (for example `/privacy`) and fragment targets (for example `#privacy`) on initial load, and responds to fragment changes. Unit and parity tests cover the resolver; Electron smoke checks cover Ctrl+Shift+Delete plus path, query and fragment deep links.
 
 ---
 

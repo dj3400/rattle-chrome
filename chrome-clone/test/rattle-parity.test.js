@@ -19,6 +19,8 @@ const VECTORS = [
   'chrome://newtab',
   'chrome://history',
   'chrome://settings/privacy',
+  'chrome://settings/#privacy',
+  'chrome://settings?section=privacy',
   'chrome://downloads?q=1',
   'CHROME://Bookmarks',
   'chrome://omnibox',

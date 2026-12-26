@@ -52,8 +52,19 @@ const INTERNAL_HOSTS: [(&str, &str); 12] = [
     ("safe-browsing", "safe-browsing"),
 ];
 
-fn internal_page(host: &str) -> Resolution {
+fn internal_suffix(suffix: &str) -> String {
+    if suffix.is_empty() {
+        "/".to_string()
+    } else if suffix.starts_with('/') {
+        suffix.to_string()
+    } else {
+        format!("/{}", suffix)
+    }
+}
+
+fn internal_page(host: &str, suffix: &str) -> Resolution {
     let lower = host.to_ascii_lowercase();
+    let ending = internal_suffix(suffix);
     let mut found = "unknown";
     for (key, page) in INTERNAL_HOSTS.iter() {
         if *key == lower {
@@ -73,8 +84,8 @@ fn internal_page(host: &str) -> Resolution {
         Resolution {
             kind: Kind::Internal,
             page: found.to_string(),
-            url: format!("rattle://{}/", found),
-            display_url: format!("chrome://{}/", lower),
+            url: format!("rattle://{}{}", found, ending),
+            display_url: format!("chrome://{}{}", lower, ending),
             query: String::new(),
         }
     }
@@ -222,7 +233,7 @@ fn about_internal(input: &str, name: &str) -> bool {
 pub fn resolve_input(raw_input: &str) -> Resolution {
     let input = raw_input.trim();
     if input.is_empty() {
-        return internal_page("newtab");
+        return internal_page("newtab", "");
     }
 
     // chrome://host... or rattle://host...
@@ -231,10 +242,10 @@ pub fn resolve_input(raw_input: &str) -> Resolution {
     if chrome_like {
         let rest = &input[9..];
         let end = find_first_of(rest, &['/', '?', '#']).unwrap_or(rest.len());
-        return internal_page(&rest[..end]);
+        return internal_page(&rest[..end], &rest[end..]);
     }
     if about_internal(input, "about:newtab") || about_internal(input, "about:blank") {
-        return internal_page("newtab");
+        return internal_page("newtab", "");
     }
 
     // Explicit scheme with "://".
@@ -374,6 +385,9 @@ mod tests {
     fn internal_pages_are_mapped() {
         assert_eq!(resolve_input("chrome://history").page, "history");
         assert_eq!(resolve_input("chrome://settings/privacy").page, "settings");
+        assert_eq!(resolve_input("chrome://settings/privacy").url, "rattle://settings/privacy");
+        assert_eq!(resolve_input("chrome://settings/#privacy").url, "rattle://settings/#privacy");
+        assert_eq!(resolve_input("chrome://downloads?q=1").url, "rattle://downloads/?q=1");
         assert_eq!(resolve_input("rattle://downloads").page, "downloads");
         assert_eq!(resolve_input("about:newtab").page, "newtab");
         let unknown = resolve_input("chrome://omnibox");

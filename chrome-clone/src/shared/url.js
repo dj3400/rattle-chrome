@@ -38,14 +38,23 @@ const INTERNAL_TITLES = {
 
 const INTERNAL_HOSTS = Object.keys(INTERNAL_TITLES);
 
-function internalPage(host) {
-  const page = INTERNAL_PAGES.get(host) || 'unknown';
-  const target = page === 'unknown' ? `rattle://unknown/?host=${encodeURIComponent(host)}` : `rattle://${page}/`;
+function internalSuffix(suffix) {
+  if (!suffix) return '/';
+  return suffix.startsWith('/') ? suffix : `/${suffix}`;
+}
+
+function internalPage(host, suffix = '') {
+  const lower = String(host || '').toLowerCase();
+  const page = INTERNAL_PAGES.get(lower) || 'unknown';
+  const ending = internalSuffix(suffix);
+  const target = page === 'unknown'
+    ? `rattle://unknown/?host=${encodeURIComponent(host)}`
+    : `rattle://${page}${ending}`;
   return {
     kind: 'internal',
     page,
     url: target,
-    displayUrl: `chrome://${host}/`,
+    displayUrl: page === 'unknown' ? `chrome://${host}/` : `chrome://${lower}${ending}`,
     query: '',
   };
 }
@@ -90,7 +99,8 @@ function resolveInput(rawInput) {
   // Internal pages: chrome://, rattle://, about:newtab / about:blank.
   let internalMatch = /^(?:chrome|rattle):\/\/([^/?#]+)/i.exec(input);
   if (internalMatch) {
-    return internalPage(internalMatch[1].toLowerCase());
+    const host = internalMatch[1].toLowerCase();
+    return internalPage(host, input.slice(internalMatch[0].length));
   }
   if (/^about:newtab\/?$/i.test(input) || /^about:blank\/?$/i.test(input)) {
     return internalPage('newtab');
@@ -126,17 +136,18 @@ function resolveInput(rawInput) {
 
 function toDisplayUrl(url) {
   const value = String(url || '');
-  const m = /^rattle:\/\/([^/?#]+)/i.exec(value);
+  const m = /^rattle:\/\/([^/?#]+)([\s\S]*)$/i.exec(value);
   if (!m) return value;
-  return `chrome://${m[1].toLowerCase()}/`;
+  const host = m[1].toLowerCase();
+  if (host === 'unknown') return 'chrome://unknown/';
+  return `chrome://${host}${internalSuffix(m[2])}`;
 }
 
 function toTargetUrl(url) {
   const value = String(url || '');
-  const m = /^chrome:\/\/([^/?#]+)/i.exec(value);
+  const m = /^chrome:\/\/([^/?#]+)([\s\S]*)$/i.exec(value);
   if (!m) return value;
-  const page = INTERNAL_PAGES.get(m[1].toLowerCase());
-  return page ? `rattle://${page}/` : `rattle://unknown/?host=${encodeURIComponent(m[1])}`;
+  return internalPage(m[1], m[2]).url;
 }
 
 function internalTitle(url) {

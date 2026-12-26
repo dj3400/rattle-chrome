@@ -368,16 +368,17 @@ scheme here. The app therefore serves its pages from a custom privileged scheme:
    type (from the file extension), so page assets avoid per-request `existsSync` + `file://` fetch
    overhead.
 3. Display/target conversion lives in `src/shared/url.js`: `toDisplayUrl('rattle://history/')`
-   → `chrome://history/`; `toTargetUrl('chrome://settings/privacy')` → `rattle://settings/`;
+   → `chrome://history/`; `toTargetUrl('chrome://settings/privacy')` →
+   `rattle://settings/privacy`. Known internal pages preserve their path, query and fragment;
    unknown hosts → `rattle://unknown/?host=<host>`. The resolver (`resolveInput`) performs
    the same mapping for typed text. `normalizeForLoad` applies it to every requested URL.
 4. Internal pages are ordinary tabs, so they are subject to the same partition, layout and
    keyboard handling as web pages. When an internal page loads, its script calls
    `chromeClone.getBootstrap()`; subsequent profile changes arrive through
    `chromeClone.onData` and `chromeClone.refresh()`.
-5. Fragments are not part of the resolver's internal-page mapping, so `Ctrl+Shift+Delete`
-   opens `rattle://settings/#privacy` directly through `navigateTab`; `settings.js` scrolls to
-   `location.hash` on load and on `hashchange`. Internal pages render cached favicons from
+5. `Ctrl+Shift+Delete` opens `rattle://settings/#privacy` directly through `navigateTab`;
+   `settings.js` applies either the hash or pathname deep-link target on initial load and
+   applies fragment changes on `hashchange`. Internal pages render cached favicons from
    `data.favicons` (`pages-common.js` `faviconData`) and request missing ones through the
    `favicons.ensure` action; when no icon is cached they draw an offline letter circle from
    an FNV-1a hash of the hostname. No third-party favicon service is contacted.

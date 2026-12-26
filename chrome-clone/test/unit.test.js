@@ -130,7 +130,11 @@ test('resolveInput sends empty input to the New Tab page', () => {
 
 test('resolveInput maps internal pages and keeps unknown chrome:// hosts explicit', () => {
   assert.equal(resolveInput('chrome://history').url, 'rattle://history/');
-  assert.equal(resolveInput('chrome://settings/privacy').page, 'settings');
+  assert.deepEqual(resolveInput('chrome://settings/privacy'), {
+    kind: 'internal', page: 'settings', url: 'rattle://settings/privacy', displayUrl: 'chrome://settings/privacy', query: '',
+  });
+  assert.equal(resolveInput('chrome://settings/#privacy').url, 'rattle://settings/#privacy');
+  assert.equal(resolveInput('chrome://downloads?q=1').url, 'rattle://downloads/?q=1');
   assert.equal(resolveInput('rattle://downloads').url, 'rattle://downloads/');
   assert.equal(resolveInput('CHROME://Bookmarks').page, 'bookmarks');
   assert.equal(resolveInput('about:newtab').page, 'newtab');
@@ -173,9 +177,12 @@ test('resolveInput searches Google for ordinary text and ambiguous input', () =>
 
 test('display/target URL helpers round-trip internal pages', () => {
   assert.equal(toDisplayUrl('rattle://history/'), 'chrome://history/');
+  assert.equal(toDisplayUrl('rattle://settings/privacy?x=1#privacy'), 'chrome://settings/privacy?x=1#privacy');
   assert.equal(toDisplayUrl('https://example.com/'), 'https://example.com/');
-  assert.equal(toTargetUrl('chrome://settings/privacy'), 'rattle://settings/');
+  assert.equal(toTargetUrl('chrome://settings/privacy'), 'rattle://settings/privacy');
+  assert.equal(toTargetUrl('chrome://settings/#privacy'), 'rattle://settings/#privacy');
   assert.equal(toTargetUrl('chrome://madeup'), 'rattle://unknown/?host=madeup');
+  assert.equal(toTargetUrl('chrome://MadeUp'), 'rattle://unknown/?host=MadeUp');
   assert.equal(internalTitle('rattle://downloads/'), 'Downloads');
   assert.equal(internalTitle('https://example.com/'), '');
   assert.equal(isInternalUrl('rattle://newtab/'), true);

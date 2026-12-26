@@ -762,6 +762,20 @@ async function main() {
     await waitFor(async () => (await settings.evaluate(`document.querySelector('.settings-nav-item.active')?.dataset.target === 'privacy' && document.getElementById('privacy').getBoundingClientRect().top < 140`)) === true, { label: 'Settings scrolled to Privacy section', timeout: 4000 });
     ok('Ctrl+Shift+Delete opens Settings scrolled to the Privacy section');
 
+    const settingsDeepLink = 'chrome://settings/privacy?from=smoke#privacy';
+    await navigateViaOmnibox(shell, settingsDeepLink);
+    const settingsDeepLinkTarget = await tabTarget(cdpPort, (item) => item.url === 'rattle://settings/privacy?from=smoke#privacy', 'Settings path deep link');
+    const settingsDeepLinkPage = track(await connectTarget(settingsDeepLinkTarget, 'settings deep link'));
+    await waitFor(async () => (await settingsDeepLinkPage.evaluate(`document.querySelector('.settings-nav-item.active')?.dataset.target === 'privacy' && document.getElementById('privacy').getBoundingClientRect().top < 140`)) === true, { label: 'Settings path deep link targets Privacy', timeout: 8000 });
+    assertEqual(await shell.evaluate(`document.querySelector('#omniboxInput').value`), settingsDeepLink, 'omnibox preserves the internal deep link');
+    ok('internal Settings path, query and fragment survive omnibox navigation');
+
+    await navigateViaOmnibox(shell, 'chrome://settings/#downloads');
+    const settingsFragmentTarget = await tabTarget(cdpPort, (item) => item.url === 'rattle://settings/#downloads', 'Settings fragment deep link');
+    const settingsFragmentPage = track(await connectTarget(settingsFragmentTarget, 'settings fragment deep link'));
+    await waitFor(async () => (await settingsFragmentPage.evaluate(`document.querySelector('.settings-nav-item.active')?.dataset.target === 'downloads' && document.getElementById('downloads').getBoundingClientRect().top < 140`)) === true, { label: 'Settings fragment deep link targets Downloads', timeout: 8000 });
+    ok('internal Settings fragment survives omnibox navigation');
+
     // ------------------------------------------------------------------
     console.log('9. Ctrl+T new tab, tab context menu, tab search');
     // Dispatch the chord to the shell window itself: Ctrl+T makes the shell the

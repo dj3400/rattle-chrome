@@ -527,12 +527,14 @@
   }
 
   function applyHashTarget(instant = false) {
-    const id = (location.hash || '').replace(/^#/, '');
+    const hash = (location.hash || '').replace(/^#/, '');
+    const path = (location.pathname || '').replace(/^\/+/, '').replace(/\/+$/, '');
+    const id = hash || path;
     if (!id) return;
     try {
       const decoded = decodeURIComponent(id);
       if (document.getElementById(decoded)) navigateToBlock(decoded, instant);
-    } catch { /* ignore malformed hash */ }
+    } catch { /* ignore malformed deep-link target */ }
   }
 
   window.addEventListener('hashchange', () => applyHashTarget(false));
@@ -584,8 +586,8 @@
     } catch {
       render();
     }
-    // Deep links such as rattle://settings/#privacy (Ctrl+Shift+Delete) open
-    // scrolled to the matching section once the page has rendered.
+    // Deep links such as rattle://settings/privacy and rattle://settings/#privacy
+    // open scrolled to the matching section once the page has rendered.
     requestAnimationFrame(() => applyHashTarget(true));
   })();
 })();
