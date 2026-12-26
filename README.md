@@ -1468,3 +1468,16 @@ and [Site compatibility notes (Amazon sign-in)](#site-compatibility-notes-amazon
   supported limits and test coverage.
 - [`rattle-core/README.md`](rattle-core/README.md) — the core resolver, its CLI protocol, how
   the app calls it, the Cargo stand-in build, and what a real Rattle build would require.
+
+## Pass 24 — blocker cosmetic filtering verified end-to-end
+
+AdGuard cosmetic filtering now works in Rattle Chrome675: with the content-shim
+fixes in `b74bfa2` (shim prepended to `scripting.executeScript` file injections,
+guaranteed `runtime.onMessage`, `sender.tab` resolution in the service-worker
+shim, navigation re-emit), AdGuard's engine returns cosmetic data and applies
+it on real hostnames — verified against a local test page served as `lvh.me`:
+generic native selectors (`.adace-popup-detector`, `.ad-space`) hide via
+`scripting.insertCSS`, and ext CSS rules (`#adbd.overdiv`) hide via the in-page
+content script. Note AdGuard's engine returns no cosmetic rules for bare IP
+hosts (e.g. `127.0.0.1`), matching upstream behaviour; network/DNR blocking and
+generic hiding were already covered by smoke test 15.
