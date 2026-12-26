@@ -273,6 +273,17 @@ function ensureDnrEngine() {
       partition: PERSIST_PARTITION,
       preloadPath: path.join(PRELOAD_DIR, 'extension-bridge-preload.js'),
     });
+    // Defer DNR refreshes while any tab is loading: extension workers wake
+    // on navigation, and their state queries/compiles landing mid-load made
+    // pages (YouTube especially) feel slower than in Chrome.
+    dnrEngineInstance.refreshGate = () => {
+      for (const controller of controllers) {
+        for (const tab of controller.tabs.values()) {
+          if (tab && tab.isLoading) return false;
+        }
+      }
+      return true;
+    };
   }
   return dnrEngineInstance;
 }

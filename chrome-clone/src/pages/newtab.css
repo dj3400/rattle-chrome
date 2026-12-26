@@ -1,5 +1,7 @@
-/* Chrome 159-style New Tab page. Measured from local light/dark captures:
-   logo image ~270x92 at y≈222 (window), search field 758x46 at y≈344 (1280px window). */
+/* Chrome 159-style New Tab page. Measured from local Chrome 1280x860 captures
+   (CDP page viewport 1264x765): logo ink top at page y=142, logo image ~270x92,
+   search field 758x46. Our margin-top below reproduces that page-relative
+   offset; earlier builds sat 6px higher (y=136). */
 
 html[data-theme="dark"] {
   --bg: #3c3c3c;
@@ -164,7 +166,7 @@ body.ntp {
 .ntp-logo {
   width: 270px;
   height: 92px;
-  margin-top: 136px;
+  margin-top: 142px;
   object-fit: contain;
   pointer-events: none;
   user-select: none;

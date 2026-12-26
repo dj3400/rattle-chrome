@@ -15,19 +15,6 @@ const crypto = require('node:crypto');
 const { BrowserWindow, ipcMain, app } = require('electron');
 const dnr = require('./dnr-filter');
 
-let exposedGc = null;
-function collectMainGarbage() {
-  try {
-    if (!exposedGc) {
-      const v8 = require('node:v8');
-      const vm = require('node:vm');
-      v8.setFlagsFromString('--expose_gc');
-      exposedGc = vm.runInNewContext('gc');
-    }
-    if (typeof exposedGc === 'function') exposedGc();
-  } catch { /* best effort */ }
-}
-
 const DNR_WORKER_PENDING = Symbol('dnrWorkerPending');
 const DNR_WORKER_PENDING_WINDOW_MS = 15000;
 
@@ -146,7 +133,7 @@ class DnrEngine {
     this.rulesetStateDirty = false;
     this.rulesetStateTimer = null;
     this.heavyCompiles = 0;
-    this.gcTimer = null;
+    this.refreshGate = null;
     this.stats = {
       requests: 0,
       blocked: 0,
@@ -161,24 +148,17 @@ class DnrEngine {
 
   beginHeavyCompile() {
     this.heavyCompiles += 1;
-    if (this.gcTimer) {
-      clearTimeout(this.gcTimer);
-      this.gcTimer = null;
-    }
   }
 
   endHeavyCompile() {
     this.heavyCompiles = Math.max(0, this.heavyCompiles - 1);
-    if (this.heavyCompiles !== 0) return;
-    if (this.gcTimer) clearTimeout(this.gcTimer);
-    // Parse/compile peaks (tens of MB of raw JSON rule objects) inflate V8's
-    // committed heap even after the filters are compacted. Reclaim that space
-    // once all heavy rulesets have settled and the main thread is idle.
-    this.gcTimer = setTimeout(() => {
-      this.gcTimer = null;
-      if (this.heavyCompiles === 0) collectMainGarbage();
-    }, 900);
-    if (this.gcTimer.unref) this.gcTimer.unref();
+    // NOTE: no forced GC here anymore. Parse/compile peaks (tens of MB of raw
+    // JSON rule objects) inflate V8's committed heap, but a forced major GC
+    // on this heap stalls the main thread for 150-250ms — and it kept landing
+    // seconds after compiles finished, i.e. right in the middle of page
+    // loads (measured as main-process lag spikes during YouTube loads).
+    // V8 reclaims the space on its own schedule under memory pressure;
+    // responsiveness matters more than returning pages to the OS promptly.
   }
 
   rulesetStatePath() {
@@ -860,12 +840,29 @@ class DnrEngine {
   scheduleRefresh(ext, delayMs = 120) {
     if (!ext || !this.extensions.has(ext.runtimeId)) return;
     if (ext.refreshTimer) clearTimeout(ext.refreshTimer);
-    ext.refreshTimer = setTimeout(() => {
+    const run = () => {
       ext.refreshTimer = null;
+      // Extension service workers wake up precisely because a navigation is
+      // happening, so their refreshes land in the middle of page loads:
+      // full-state queries and (re)compiles then compete with the loading
+      // page for the main thread. While any tab is loading, defer the
+      // refresh in short steps (bounded, so rule updates are never lost);
+      // already-active static rulesets keep enforcing meanwhile.
+      if (this.refreshGate && !this.refreshGate()) {
+        const now = Date.now();
+        if (!ext.refreshDeferUntil || ext.refreshDeferUntil < now) ext.refreshDeferUntil = now + 6000;
+        if (now < ext.refreshDeferUntil) {
+          ext.refreshTimer = setTimeout(run, 250);
+          if (ext.refreshTimer.unref) ext.refreshTimer.unref();
+          return;
+        }
+        ext.refreshDeferUntil = 0;
+      }
       this.refreshExtension(ext).catch((error) => {
         console.warn('[adblock] refresh failed:', error && error.message ? error.message : error);
       });
-    }, Math.max(0, delayMs));
+    };
+    ext.refreshTimer = setTimeout(run, Math.max(0, delayMs));
     if (ext.refreshTimer.unref) ext.refreshTimer.unref();
   }
 
