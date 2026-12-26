@@ -190,13 +190,18 @@ Read this before anything else in this repository.
     A fourth speed pass (this build) targets runtime smoothness and new-window speed:
     every tab (including the active one) now uses Chromium's normal background throttling
     (hidden tabs drop from ~120 timer ticks/s to ~1.5 ticks/s and rAF stops, cutting CPU
-    dramatically while streams stay alive). Native Windows occlusion detection stays enabled:
-    covering or minimizing the window marks the active page hidden and stops its rAF/timers
-    so a heavy WebGL/video tab cannot peg the GPU process while the user is in another app.
-    The small browser shell WebContents keeps `backgroundThrottling: false` (pass 22) so
-    Electron keeps drawing/swapping frames for the whole window while covered — window screen
-    shares (Windows Graphics Capture in Discord/OBS) keep receiving the last composited tab
-    frame instead of black, and rendering resumes as soon as the window is visible again.
+    dramatically while streams stay alive).
+    Pass 23 changes how an **unfocused/covered** window behaves so Discord/OBS window shares
+    of the tab being watched stay live instead of going black: `CalculateNativeWinOcclusion`
+    is disabled and only the **active tab** is kept unthrottled/presenting while background
+    tabs stay hidden and throttled (probe: background rAF 0 fps, `visibilityState: hidden`).
+    While Rattle is unfocused, a document-start `requestAnimationFrame` cap holds the active
+    tab near 60 fps (instead of the display's 360 fps uncapped spin), and if the GPU process
+    still exceeds one full CPU core for two 1.5 s samples the cap drops to 150 ms (~6.7 fps)
+    until focus returns. Video playback is independent of rAF and keeps full frame rate. The
+    small browser shell WebContents also stays `backgroundThrottling: false`, so window
+    screen shares (Windows Graphics Capture in Discord/OBS) receive live fresh frames while
+    the window is covered/unfocused.
     `process-per-site`
     shares one renderer per site (including the browser shell), so new windows reuse the warm
     shell renderer — new-window ready dropped from ~280–330 ms to ~170–185 ms and new-window URL
@@ -672,6 +677,35 @@ relay overhead.
 - `probe-stuck2.mjs`: cancel/stop leave `loading:false` with 0 Google targets; new example.org tab loads `Example Domain`, `loading:false`.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
+
+### Screenshare focus-loss fix pass 23 — keep the watched tab live while unfocused, with blur-time rAF/GPU guards
+
+- Packaged build: **310.96 MB / 20 files**, `resources/app.asar` **1.24 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1300 days** left), app reopened (11 processes / ~667 MB private / ~1247 MB working set shortly after launch).
+
+**Scope:** after pass 22 the user reported the real Discord screenshare still went black when Rattle lost focus. Pass 22 kept every tab throttled under native occlusion and only unthrottled the tiny shell WebContents, so the watched tab's own `WebContentsView` still went `hidden`/paused; Electron's local capture probe held a frozen non-black frame, but an external Windows Graphics Capture consumer could still see a black/stale surface. Pass 23 returns to keeping the watched tab itself producing fresh frames while unfocused, without reintroducing the pass-18 heavy-WebGL GPU burn.
+
+| Item | Finding | Fix in pass 23 |
+|---|---|---|
+| Watched tab stopped presenting when covered | Pass 22's covered probe showed the video tab `visibilityState: hidden`, rAF frozen and video paused; only the shell was unthrottled, so the tab WebContentsView stopped producing fresh frames. | `CalculateNativeWinOcclusion` is back in `disable-features`, and `applyTabThrottling()` now keeps **background tabs** throttled but sets the **active tab** to `setBackgroundThrottling(false)` so a covered/unfocused window keeps producing fresh live frames for the watched tab. Background tabs stay hidden/throttled even with occlusion disabled (probe: background rAF **0 fps**, `visibilityState: hidden`). |
+| Unfocused active tab could spin at full display refresh (360 fps on the test display) | With occlusion disabled and the active tab unthrottled, a covered video page's rAF ran at ~360 fps and the GPU process could stay busy. | `tab-preload.js` installs a pass-through `requestAnimationFrame` wrapper in the main world at document start (so scripts that cache the native rAF are also covered). While focused the cap is 0 (direct native rAF). On window blur main sends `tab:raf-cap` 16 ms (~60 fps); on focus it sends 0. Main re-sends the active cap periodically so a tab that navigates while unfocused is capped too. |
+| Heavy WebGL/game tab left active behind Discord | Pass 18 measured ~14 cores of GPU-process CPU from an active local WebGL game tab while covered. | A 1.5 s guard timer in main reads the GPU process `cumulativeCPUUsage` delta. If the GPU process uses **≥ 1.0 CPU core** for two consecutive samples while Rattle is unfocused/minimized, the active tab's rAF cap is lowered to **150 ms (~6.7 fps)** until focus returns. Video playback is unaffected. |
+| Active-tab switching while unfocused | A new active tab would otherwise have no cap (or the old tab would keep one). | `activateTab()` migrates the cap: old active tab gets cap 0, new active tab receives the current blur cap (16 ms or 150 ms). On focus `endBlurRafCap()` resets the tab and state. |
+
+#### Pass 23 verified behaviour
+
+- `npm.cmd test`: **122/122**; `node test\smoke.mjs`: **58/58**.
+- Packaged `probe-capture-video.mjs rattle` (looping video page + external Electron WGC capture while covered): covered state `visibilityState: visible`, `paused: false`, video time advancing/looping; **40/40 covered samples non-black**, **25 distinct frame hashes**; `zeroNonBlack=0`, `paused=0`. (Pass 22 covered state was `hidden`/`paused:true`.)
+- Genuine focus-loss packaged `probe-gpu-guard.mjs rattle` (a second window takes focus; video page binds/caches rAF in its inline script before animation): focused rAF **360 fps** → covered rAF **~59 fps**, video time advancing/looping and `paused:false` through all covered samples, GPU process **0.05–0.26 cores** (cap active despite cached rAF; wrapper confirmed present at page script start) → refocused rAF **327–360 fps**.
+- Packaged heavy WebGL page (`probe-gpu-guard.mjs rattle`): focused **~1.35 GPU cores / 70–76 rAF fps** → unfocused **~0.16–0.22 GPU cores / ~60–61 rAF fps** (16 ms cap enough to cut GPU work in that probe; the 150 ms escalation remains as fallback if GPU load stays above 1.0 core) → refocused **~1.36 cores / ~70 fps**.
+- Packaged `probe-capture-share.mjs current` (animated canvas page, covered): **40/40 covered samples non-black**, **40 distinct hashes**; `visibilityState: visible`; `PHASE_CPU` covered 8.38 CPU-s / 10.82 s wall for the full capture+page setup when the probe window stayed focused (not a blurred measurement); in the genuinely blurred packaged probe GPU process stayed at 0.05–0.26 cores.
+- Packaged signed build: **310.96 MB / 20 files**, `app.asar` **1.24 MB**, `Rattle Chrome.exe` **239.47 MB**, VMP valid **1300 days**, app reopened; 11 processes / ~667 MB private / ~1247 MB working set shortly after launch.
+
+#### Honest remaining limits after pass 23
+
+- True Discord desktop WGC could not be automated in this environment; verification used Electron's own Windows Graphics Capture-based `desktopCapturer`/`getDisplayMedia` probe, including a genuinely blurred/focus-lost window and cached-rAF video page.
+- While unfocused the watched tab stays visible and keeps producing frames (by design, so the window share is live). Animations/canvas content in that tab run at the 16 ms (~60 fps) blur cap, or ~6.7 fps if the GPU guard escalates; video playback keeps full frame rate. Background tabs and minimized windows remain throttled by Chromium.
+- The rAF wrapper is installed at document start but only changes behaviour while a blur cap is active; while focused it calls native `requestAnimationFrame` directly. Iframes may still use their own rAF scheduling.
+- No literal 10×/185×/8× claims are made.
 
 ### Screenshare focus-loss fix pass 22 — keep covered Rattle window frames presenting without unthrottling tabs
 

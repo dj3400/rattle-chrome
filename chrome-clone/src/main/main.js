@@ -2919,6 +2919,14 @@ const HEAVY_EXTENSION_WAIT_TIMEOUT_MS = 4500;
 // packet loss or a network switch rather than a broken site.
 const TRANSIENT_NET_ERROR_CODES = new Set([-7, -21, -100, -101, -102, -105, -106, -109, -118, -324]);
 const TRANSIENT_RETRY_DELAYS_MS = [700, 1500, 3000];
+// Screen-share-safe blur throttling: while the window is unfocused the active
+// tab keeps painting (so Discord/OBS window captures stay live/non-black), but
+// requestAnimationFrame is capped to ~60 fps first (occlusion-disabled Chromium
+// otherwise spins it uncapped) and lowered to ~6.7 fps if the GPU process still
+// burns over one full CPU core while hidden.
+const BLUR_RAF_CAP_MS = 16;
+const HEAVY_BLUR_RAF_CAP_MS = 150;
+const BLUR_GPU_GUARD_CORES = 1.0;
 
 function heavyExtensionsReady() {
   return Boolean(heavyExtensionController && heavyExtensionController.ready);
@@ -3481,6 +3489,12 @@ class BrowserWindowController {
     this._omniboxReclaimTimer = null;
     this._omniboxReclaimGen = 0;
     this._memoryTimer = null;
+    this._gpuGuardTimer = null;
+    this._gpuGuardLastCpuSeconds = null;
+    this._gpuGuardLastSampleAt = 0;
+    this._gpuGuardHighSamples = 0;
+    this._blurRafCapTabId = null;
+    this._blurRafCapMs = 0;
     this.overlayOpen = false;
     this._overlayDesired = false;
     this._overlayToken = 0;
@@ -3519,11 +3533,9 @@ class BrowserWindowController {
         nodeIntegration: false,
         spellcheck: false,
         // Keep the window's compositor presenting frames while Rattle is
-        // unfocused/covered by another app (Discord/OBS window shares). Electron
-        // only swaps frames for a covered BrowserWindow when at least one of
-        // its webContents has backgroundThrottling disabled; doing it on the
-        // tiny shell (not the tabs) keeps the shared window non-black while
-        // tab pages still get Chromium's native occlusion throttling.
+        // unfocused/covered by another app (Discord/OBS window shares). The
+        // tiny shell stays unthrottled in addition to the active tab (see
+        // applyTabThrottling / the CalculateNativeWinOcclusion disable below).
         backgroundThrottling: false,
         // Cache compiled shell JS so later windows and launches skip V8
         // parsing/compilation of the 100 KB renderer on every open.
@@ -3557,10 +3569,15 @@ class BrowserWindowController {
     });
     this.win.on('focus', () => {
       this.notifyState();
+      try { this.endBlurRafCap(); } catch { /* ignore */ }
       broadcastExtensionEvent('windows.onFocusChanged', this.id);
     });
     this.win.on('blur', () => {
       this.notifyState();
+      this._gpuGuardLastCpuSeconds = null;
+      this._gpuGuardLastSampleAt = 0;
+      this._gpuGuardHighSamples = 0;
+      try { this.applyBlurRafCapToActiveTab(BLUR_RAF_CAP_MS); } catch { /* ignore */ }
       let anotherFocused = false;
       try {
         const focused = BrowserWindow.getFocusedWindow();
@@ -3581,10 +3598,14 @@ class BrowserWindowController {
         if (timer) clearTimeout(timer);
       }
       if (this._memoryTimer) clearInterval(this._memoryTimer);
+      if (this._gpuGuardTimer) clearInterval(this._gpuGuardTimer);
       this._sessionTimer = null;
       this._notifyTimer = null;
       this._omniboxReclaimTimer = null;
       this._memoryTimer = null;
+      this._gpuGuardTimer = null;
+      this._blurRafCapTabId = null;
+      this._blurRafCapMs = 0;
       for (const tab of this.tabs.values()) {
         try {
           const extId = getExtensionTabId(this, tab);
@@ -3654,6 +3675,10 @@ class BrowserWindowController {
       try { this.maybeDiscardBackgroundTabs(); } catch { /* best effort */ }
     }, TAB_MEMORY_SWEEP_MS);
     if (this._memoryTimer.unref) this._memoryTimer.unref();
+    this._gpuGuardTimer = setInterval(() => {
+      try { this.guardBackgroundGpu(); } catch { /* best effort */ }
+    }, 1500);
+    if (this._gpuGuardTimer.unref) this._gpuGuardTimer.unref();
   }
 
   // ----- lifecycle -----
@@ -4162,15 +4187,12 @@ class BrowserWindowController {
         // Chrome's audible-autoplay rules (muted autoplay, user gesture, and
         // media-engaged sites allowed) in page context.
         autoplayPolicy: 'no-user-gesture-required',
-        // Every tab, including the active one, uses Chromium's normal
-        // background throttling. Native window occlusion detection marks the
-        // page hidden when the window is covered or minimized, so a heavy
-        // WebGL/video tab cannot keep the GPU process saturated while the user
-        // is in another app. The shell webContents keeps backgroundThrottling
-        // disabled (see BrowserWindow below), which makes Electron keep
-        // drawing/swapping frames for the whole window while it is covered, so
-        // Discord/OBS Windows Graphics Capture shares stay non-black instead
-        // of freezing on a stale/cleared DWM surface.
+        // Background tabs stay throttled; applyTabThrottling() marks only the
+        // active tab unthrottled so a covered/unfocused Rattle window keeps
+        // rendering the tab the user is watching for Discord/OBS window shares
+        // (matching the pre-pass-18 screen-share behavior). Heavy active-tab
+        // GPU burn while unfocused is prevented separately by the blur-time
+        // requestAnimationFrame guard in guardBackgroundGpu().
         backgroundThrottling: true,
       },
     });
@@ -4384,17 +4406,90 @@ class BrowserWindowController {
   }
 
   applyTabThrottling() {
-    // Keep Chromium's normal background throttling on every tab WebContents,
-    // including the active tab. With process-per-site same-site tabs share a
-    // renderer; leaving any tab unthrottled would let a shared renderer keep
-    // running rAF/timers at full speed while the window is covered or
-    // minimized. Native occlusion marks the tab hidden and stops that work;
-    // the unthrottled shell webContents keeps the window's compositor
-    // presenting the last tab frame so external window shares stay non-black.
+    // Background tabs are throttled like Chrome. Only the active tab is kept
+    // unthrottled so a covered/unfocused window keeps presenting the tab the
+    // user is watching (Discord/OBS window captures stay alive, not black).
+    // With process-per-site, same-site tabs can share a renderer: apply the
+    // background state first and the active state last so a shared renderer
+    // ends up unthrottled while this tab is active.
+    const active = this.tabs.get(this.activeTabId);
     for (const tab of this.tabs.values()) {
-      if (!tab || !tab.wc || tab.wc.isDestroyed()) continue;
+      if (!tab || tab === active || !tab.wc || tab.wc.isDestroyed()) continue;
       try { tab.wc.setBackgroundThrottling(true); } catch { /* ignore */ }
     }
+    if (active && active.wc && !active.wc.isDestroyed()) {
+      try { active.wc.setBackgroundThrottling(false); } catch { /* ignore */ }
+    }
+  }
+
+  endBlurRafCap() {
+    this._gpuGuardHighSamples = 0;
+    this._gpuGuardLastCpuSeconds = null;
+    this._gpuGuardLastSampleAt = 0;
+    if (this._blurRafCapTabId == null) return;
+    const tab = this.tabs.get(this._blurRafCapTabId);
+    this._blurRafCapTabId = null;
+    this._blurRafCapMs = 0;
+    if (tab && tab.wc && !tab.wc.isDestroyed()) {
+      try { tab.wc.send('tab:raf-cap', 0); } catch { /* ignore */ }
+    }
+  }
+
+  applyBlurRafCapToActiveTab(capMs = BLUR_RAF_CAP_MS) {
+    const tab = this.activeTab();
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return;
+    const cap = Math.max(0, Math.min(1000, Math.round(Number(capMs) || BLUR_RAF_CAP_MS)));
+    try { tab.wc.send('tab:raf-cap', cap); } catch { return; }
+    this._blurRafCapTabId = tab.id;
+    this._blurRafCapMs = cap;
+  }
+
+  guardBackgroundGpu() {
+    if (!this.win || this.win.isDestroyed()) return;
+    const blurred = !this.win.isFocused() || this.win.isMinimized();
+    if (!blurred) {
+      if (this._blurRafCapTabId != null) this.endBlurRafCap();
+      this._gpuGuardLastCpuSeconds = null;
+      this._gpuGuardHighSamples = 0;
+      return;
+    }
+    const active = this.activeTab();
+    if (this._blurRafCapTabId == null) {
+      this.applyBlurRafCapToActiveTab(BLUR_RAF_CAP_MS);
+    } else if (!active || active.id !== this._blurRafCapTabId) {
+      this._blurRafCapTabId = null;
+      this._blurRafCapMs = 0;
+      this.applyBlurRafCapToActiveTab(BLUR_RAF_CAP_MS);
+    } else {
+      // Re-send idempotently so a document that navigated while unfocused gets
+      // the cap without waiting for another blur event.
+      try { active.wc.send('tab:raf-cap', this._blurRafCapMs || BLUR_RAF_CAP_MS); } catch { /* ignore */ }
+    }
+    if (this._blurRafCapMs >= HEAVY_BLUR_RAF_CAP_MS) return;
+    let gpuSeconds = 0;
+    let found = false;
+    try {
+      for (const metric of app.getAppMetrics()) {
+        if (!metric || metric.type !== 'GPU') continue;
+        const value = metric.cpu && metric.cpu.cumulativeCPUUsage;
+        if (Number.isFinite(value)) { gpuSeconds += value; found = true; }
+      }
+    } catch { return; }
+    if (!found) return;
+    const now = Date.now();
+    if (this._gpuGuardLastCpuSeconds != null) {
+      const elapsed = (now - this._gpuGuardLastSampleAt) / 1000;
+      const cores = elapsed > 0 ? (gpuSeconds - this._gpuGuardLastCpuSeconds) / elapsed : 0;
+      if (cores >= BLUR_GPU_GUARD_CORES) this._gpuGuardHighSamples += 1;
+      else this._gpuGuardHighSamples = 0;
+      if (this._gpuGuardHighSamples >= 2) {
+        this._gpuGuardHighSamples = 0;
+        this.applyBlurRafCapToActiveTab(HEAVY_BLUR_RAF_CAP_MS);
+        return;
+      }
+    }
+    this._gpuGuardLastCpuSeconds = gpuSeconds;
+    this._gpuGuardLastSampleAt = now;
   }
 
   activateTab(id, options = {}) {
@@ -4427,6 +4522,14 @@ class BrowserWindowController {
     tab.lastActiveAt = Date.now();
     tab.discarded = false;
     this.applyTabThrottling();
+    if (this._blurRafCapTabId != null && tab.wc && !tab.wc.isDestroyed()) {
+      const capped = this.tabs.get(this._blurRafCapTabId);
+      if (capped && capped !== tab && capped.wc && !capped.wc.isDestroyed()) {
+        try { capped.wc.send('tab:raf-cap', 0); } catch { /* ignore */ }
+      }
+      const cap = this._blurRafCapMs || BLUR_RAF_CAP_MS;
+      try { tab.wc.send('tab:raf-cap', cap); this._blurRafCapTabId = tab.id; this._blurRafCapMs = cap; } catch { /* ignore */ }
+    }
 
     if (changed || !previous) {
       try {
@@ -7620,6 +7723,11 @@ app.commandLine.appendSwitch('disable-features', [
   'GlobalMediaControls',
   'OptimizationHints',
   'InterestFeedContentSuggestions',
+  // Keep the active tab painting/presenting when another app covers or takes
+  // focus from Rattle; otherwise Discord/OBS window shares can turn black.
+  // Hidden background tabs still use backgroundThrottling; heavy unfocused
+  // active tabs are capped by the blur-time rAF guard instead.
+  'CalculateNativeWinOcclusion',
   // Keep Chromium's spare renderer enabled: disabling it saved ~60 MB idle
   // but made every new tab/new window wait for a cold renderer launch, which
   // made the app feel much slower. Speed wins over the idle-memory tradeoff.

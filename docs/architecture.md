@@ -1586,3 +1586,38 @@ Pass 18 set `backgroundThrottling: true` on every WebContents (including the bro
 - Hidden tab pages intentionally remain throttled (matching Chrome's covered-window behaviour: page hidden, video paused); the fix keeps the window surface presenting frames for external capture instead of blacking out.
 - Discord desktop app capture itself cannot be scripted here; the probe uses Electron's Windows Graphics Capture-based desktop capture path and compares against system Chrome.
 - Shell `backgroundThrottling: false` adds small compositor presentation work while covered; hidden tab rAF/GPU work stays paused.
+
+## Fix pass 23 - active tab stays presenting while unfocused, with blur-time rAF/GPU guards
+
+### Root cause after pass 22
+
+Pass 22 disabled throttling only on the browser shell and kept every tab throttled under native Windows occlusion. In the covered capture probe the watched video tab reported `visibilityState: hidden`, rAF frozen and video paused, and only the shell WebContents was unthrottled. The user reported the real Discord window share still went black when Rattle lost focus, so keeping the watched tab's own WebContentsView hidden was insufficient: the tab view itself must keep producing fresh frames while covered/unfocused.
+
+### Change
+
+- `src/main/main.js`
+  - `CalculateNativeWinOcclusion` is again in the `disable-features` list so native occlusion does not mark the covered/unfocused window hidden.
+  - `applyTabThrottling()` throttles background tabs (`setBackgroundThrottling(true)`) and unthrottles only the active tab (`setBackgroundThrottling(false)`), applying background state first and active last for shared `process-per-site` renderers. `activateTab()` calls it.
+  - Window `blur` resets the guard baseline and calls `applyBlurRafCapToActiveTab(16 ms)`. Window `focus` calls `endBlurRafCap()` (sends cap 0 and clears state).
+  - A 1.5 s unref'ed `_gpuGuardTimer` runs `guardBackgroundGpu()`. While unfocused/minimized it applies the 16 ms cap if missing, re-sends the current cap idempotently (so navigations while blurred get capped), and reads GPU process `cumulativeCPUUsage` delta across samples. At >= 1.0 CPU core for two consecutive samples it lowers the active tab cap to 150 ms; already-heavy tabs return early. `activateTab()` migrates the cap between tabs; window close clears the timer/state.
+  - Constants: `BLUR_RAF_CAP_MS = 16`, `HEAVY_BLUR_RAF_CAP_MS = 150`, `BLUR_GPU_GUARD_CORES = 1.0`.
+  - Shell `webPreferences.backgroundThrottling: false` remains; tab `WebContentsView` defaults remain `backgroundThrottling: true`.
+- `src/preload/tab-preload.js`
+  - At document start, a self-contained main-world shim (`contextBridge.executeInMainWorld`) wraps `requestAnimationFrame`/`cancelAnimationFrame`. With cap 0 (focused window) callbacks go straight to native rAF. With a positive cap, callbacks are queued and released via a timer + native rAF at the requested interval; cancel breaks out queued ids. `window.__rattleSetRafCap(ms)` updates the cap and flushes queued callbacks when returning to 0.
+  - `ipcRenderer.on('tab:raf-cap')` calls the setter with the main-provided cap. Installing the wrapper at document start covers page scripts that cache `window.requestAnimationFrame` before animation starts (verified).
+
+### Verification (pass 23)
+
+- Unit **122/122**, smoke **58/58**.
+- Background-tab probe (dev, two local WebGL tabs): active tab rAF ~360 fps while focused; background tab `visibilityState: hidden`, **0 fps** even with native occlusion disabled.
+- Cached-rAF video probe (packaged, second window takes focus): wrapper present at page script start; focused rAF 360 fps -> covered ~59 fps with video time advancing/looping (`t` 1.59 -> 0.79 -> 0.08 -> 0.96, `paused:false`) and GPU process 0.05-0.26 cores -> refocused 327-360 fps.
+- Heavy WebGL probe (packaged): focused ~1.35 GPU cores / 70-76 rAF fps -> unfocused 0.16-0.22 GPU cores / ~60-61 rAF fps -> refocused ~1.36 cores / ~70 fps. The 150 ms escalation remains as fallback if GPU load stays >= 1.0 core for two samples.
+- `probe-capture-video.mjs rattle` (packaged, covered by always-on-top capture window): covered state `visibilityState: visible`, `paused:false`, 40/40 covered samples non-black, 25 unique hashes (pass 22: `hidden`, `paused:true`).
+- `probe-capture-share.mjs current` (packaged, animated canvas covered): 40/40 covered samples non-black, 40 unique hashes, `visibilityState: visible`.
+- Packaged signed build: 310.96 MB / 20 files, app.asar 1.24 MB, exe 239.47 MB, VMP valid 1300 days, relaunched (11 processes, ~667 MB private, ~1247 MB working set shortly after launch).
+
+### Honest limits (pass 23)
+
+- Actual Discord desktop WGC was not automated; Electron WGC-based desktop capture probe plus real focus-loss/cached-rAF probes were used.
+- Unfocused active-tab animations/canvas run at ~60 fps (or ~6.7 fps if GPU guard escalates); video keeps full frame rate. Background tabs and minimized windows stay throttled.
+- rAF wrapper applies to the main frame's main world; iframe rAF scheduling may be independent.

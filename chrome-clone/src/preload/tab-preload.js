@@ -4,6 +4,97 @@
 // to the browser's own rattle:// pages, never to ordinary web content.
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Blur-time frame cap: install a pass-through requestAnimationFrame wrapper in
+// the page's main world at document start so even scripts that cache the native
+// function can be capped later. While the window is focused the cap is 0 and
+// callbacks go straight to native requestAnimationFrame. Main sends
+// `tab:raf-cap` with 16 ms when Rattle loses focus (keeps a covered tab
+// producing live frames for Discord/OBS window shares without spinning at the
+// display's full uncapped rate) and 150 ms if the GPU process stays over one
+// core busy while unfocused. Video playback is independent of rAF and keeps
+// full frame rate.
+try {
+  contextBridge.executeInMainWorld({
+    func: () => {
+      if (window.__rattleRafShimInstalled) return;
+      window.__rattleRafShimInstalled = true;
+      const nativeRaf = window.requestAnimationFrame.bind(window);
+      const nativeCancel = window.cancelAnimationFrame.bind(window);
+      let cap = 0;
+      let queue = new Map();
+      let nextId = 1;
+      let pending = false;
+      let timer = 0;
+      let lastFlush = 0;
+      const flush = (ts) => {
+        pending = false;
+        lastFlush = performance.now();
+        if (!queue.size) return;
+        const items = [...queue.values()];
+        queue.clear();
+        for (const cb of items) {
+          try { cb(ts); } catch (err) { setTimeout(() => { throw err; }, 0); }
+        }
+        if (queue.size) schedule();
+      };
+      const runFrame = () => {
+        timer = 0;
+        if (pending) return;
+        pending = true;
+        nativeRaf(flush);
+      };
+      const schedule = () => {
+        if (pending) return;
+        if (cap <= 0) { runFrame(); return; }
+        pending = true;
+        const wait = Math.max(0, cap - (performance.now() - lastFlush));
+        timer = setTimeout(() => { timer = 0; pending = false; runFrame(); }, wait);
+      };
+      window.requestAnimationFrame = (cb) => {
+        if (typeof cb !== 'function') return nativeRaf(cb);
+        if (cap <= 0) return nativeRaf(cb);
+        const id = nextId++;
+        queue.set(id, cb);
+        schedule();
+        return id;
+      };
+      window.cancelAnimationFrame = (id) => {
+        if (queue.has(id)) { queue.delete(id); return; }
+        return nativeCancel(id);
+      };
+      window.__rattleSetRafCap = (value) => {
+        const next = Math.max(0, Math.min(1000, Math.round(Number(value) || 0)));
+        const wasPositive = cap > 0;
+        cap = next;
+        if (cap <= 0) {
+          if (timer) { clearTimeout(timer); timer = 0; pending = false; }
+          if (queue.size) {
+            const queued = [...queue.values()];
+            queue.clear();
+            nativeRaf((ts) => { for (const cb of queued) { try { cb(ts); } catch {} } });
+          }
+        } else if (wasPositive || queue.size) {
+          schedule();
+        }
+      };
+    },
+    args: [],
+  });
+} catch { /* shim is optional */ }
+try {
+  ipcRenderer.on('tab:raf-cap', (_event, value) => {
+    const cap = Math.max(0, Math.min(1000, Math.round(Number(value) || 0)));
+    try {
+      contextBridge.executeInMainWorld({
+        func: (ms) => {
+          if (typeof window.__rattleSetRafCap === 'function') window.__rattleSetRafCap(ms);
+        },
+        args: [cap],
+      });
+    } catch { /* ignore */ }
+  });
+} catch { /* ignore */ }
+
 // Chrome's audible-autoplay policy: muted media may always autoplay; audible
 // media is allowed after the user interacts with the page, or on sites the
 // user has engaged with repeatedly (for example YouTube). Chromium's own gate

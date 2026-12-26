@@ -1067,3 +1067,17 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 - New probe: `test-output/probe-capture-video.mjs` (`rattle`/`dev`/`chrome` variants).
 - Packaged/signed: ~310.95 MB / 20 files, app.asar 1.23 MB, exe 239.47 MB, VMP valid 1300 days, app reopened.
 - Honest limits: hidden tabs stay paused/throttled like Chrome; actual Discord desktop WGC capture was not directly automated (Electron WGC desktopCapturer probe used); shell compositor swaps while covered have small overhead.
+
+## Fix pass 23 - screenshare black when unfocused (retry after pass 22)
+
+**Scope:** user reported pass 22 did not fix the real Discord screenshare going black when Rattle loses focus. Pass 22 kept the watched tab hidden/paused under native occlusion and only unthrottled the shell; pass 23 keeps the watched tab itself producing fresh frames while unfocused and adds guards so this does not reintroduce GPU/CPU burn.
+
+| Area | Fix | Verification |
+|---|---|---|
+| Watched tab presentation | Re-disabled `CalculateNativeWinOcclusion`; `applyTabThrottling()` now keeps background tabs throttled but sets only the active tab `setBackgroundThrottling(false)`. `activateTab()` reapplies. | Packaged covered video capture: covered `visibilityState: visible`, `paused:false`, 40/40 samples non-black, 25 unique hashes (pass 22 was hidden/paused). Dev two-tab probe: background tab hidden, 0 rAF fps even with occlusion disabled. |
+| Blur-time rAF cap | Document-start main-world rAF wrapper in `tab-preload.js` (covers pages that cache native rAF); main sends 16 ms cap on blur, 0 on focus, re-sends periodically for navigations while blurred, migrates cap on active-tab change. | Packaged video probe with genuinely blurred window: cached-rAF page drops 360 -> ~59 fps while video time keeps advancing and `paused:false`; refocus restores 327-360 fps. |
+| Heavy GPU guard | 1.5 s guard timer reads GPU process `cumulativeCPUUsage`; >= 1.0 core for 2 consecutive unfocused samples lowers active tab rAF cap to 150 ms (~6.7 fps) until focus. | Packaged WebGL probe: focused ~1.35 cores / 70-76 fps -> unfocused ~0.16-0.22 cores / ~60 fps -> refocused ~1.36 cores / ~70 fps. Escalation path is a fallback if GPU load stays high at the 16 ms cap. |
+| Regression checks | Unit/smoke and build pipeline. | Unit **122/122**, smoke **58/58**; packaged signed build 310.96 MB / 20 files, app.asar 1.24 MB, exe 239.47 MB, VMP valid 1300 days, app reopened (11 processes / ~667 MB private / ~1247 MB working set). |
+
+- Probes: `test-output/probe-capture-video.mjs`, `test-output/probe-capture-share.mjs`, `test-output/probe-gpu-guard.mjs`, `test-output/probe-bg-tab.mjs`; logs `test-output/capvid-pass23-rattle.log`, `capshare-pass23.log`, `sign-pass23.log`.
+- Honest limits: real Discord desktop WGC still not directly scripted here; verification uses Electron's WGC-based desktop capture probe plus genuine focus-loss probes. Unfocused active-tab animations run at ~60 fps (or ~6.7 fps under GPU escalation); video keeps full frame rate. Background/minimized tabs remain throttled. rAF wrapper covers main-frame main world; iframes may use independent scheduling.
