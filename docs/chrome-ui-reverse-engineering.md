@@ -510,9 +510,9 @@ Not covered by automated tests:
   142px, search box 746x48 at y=262 with a 16px input.)
 - Chrome's internal pages, menus and bubbles contain more items and more detailed layouts
   than the imitations here.
-- Dark-theme divider, incognito palette, error pages, tab-search panel, downloads bubble and
+- Dark-theme divider, incognito palette, tab-search panel, downloads bubble and
   the site-info popover were designed to look consistent with the captures but were not
-  measured value-for-value.
+  measured value-for-value. (Error pages now match measured geometry; see below.)
 
 **Behavioural fidelity**
 
@@ -558,7 +558,10 @@ Not covered by automated tests:
   Bookmarks manager rows likewise match: 56px toolbar with 22px/500 title
   at x=67 and centered 692px search pill, no heading row above the list,
   single-line 40px rows (16px favicon at +22, 13px title at +60, no URL
-  sub-line).
+  sub-line). Error pages likewise match Chrome's measured neterror layout:
+  white background, centered 600px column anchored at the top (72px icon at
+  y=107), 24px heading, 15px host/tips text, 12px error code, text-only
+  Reload button at left and a Details button flush right.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

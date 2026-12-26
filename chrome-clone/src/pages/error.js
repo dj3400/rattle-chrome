@@ -14,7 +14,6 @@
   const tipsEl = document.getElementById('errorTips');
   const tipList = document.getElementById('errorTipList');
   const reloadBtn = document.getElementById('errorReload');
-  const newTabBtn = document.getElementById('errorNewTab');
   const officialBtn = document.getElementById('errorOfficialSite');
   const advancedEl = document.getElementById('errorAdvanced');
   const advancedToggle = document.getElementById('errorAdvancedToggle');
@@ -39,8 +38,8 @@
       return {
         title: 'This site can’t be reached',
         html: `<strong>${escapeHtml(host)}</strong>’s server IP address could not be found.`,
-        tips: ['Checking the connection', 'Checking the proxy, firewall, and DNS configuration'],
-        code: `DNS_PROBE_FINISHED_NXDOMAIN · ${d}`,
+        tips: ['Checking the connection', 'Checking the proxy, firewall, and DNS configuration', 'Running Windows Network Diagnostics'],
+        code: d,
       };
     }
     if (d.includes('ERR_CONNECTION_REFUSED')) {
@@ -135,13 +134,30 @@
     if (failedUrl) bridge.openUrl(failedUrl);
     else bridge.openUrl('rattle://newtab/');
   });
-  newTabBtn.addEventListener('click', () => bridge.openUrl('rattle://newtab/'));
+  const detailsTextEl = document.getElementById('errorDetailsText');
 
   const isCertificateError = /ERR_CERT|ERR_SSL/i.test(String(description));
+  // Chrome neterror shows a right-aligned "Details" button; the certificate
+  // interstitial shows "Advanced" instead. Both toggle a panel below the
+  // button row (proceed control only exists for certificate errors).
+  advancedEl.hidden = false;
+  advancedToggle.hidden = false;
+  const toggleLabel = isCertificateError ? 'Advanced' : 'Details';
+  advancedToggle.textContent = toggleLabel;
+  advancedToggle.addEventListener('click', () => {
+    const opening = advancedDetails.hidden;
+    advancedDetails.hidden = !opening;
+    advancedToggle.setAttribute('aria-expanded', String(opening));
+    advancedToggle.textContent = opening ? `Hide ${toggleLabel.toLowerCase()}` : toggleLabel;
+  });
+  if (!isCertificateError) {
+    detailsTextEl.hidden = false;
+    detailsTextEl.textContent = `${String(description)}${code ? ` (${code})` : ''}`;
+  }
   if (isCertificateError) {
     // Chrome-style certificate interstitial: hide the bypass behind "Advanced"
     // and let the user proceed explicitly for this host.
-    advancedEl.hidden = false;
+    proceedBtn.hidden = false;
     proceedBtn.textContent = `Proceed to ${host} (unsafe)`;
     const lowerHost = String(host).toLowerCase();
     const isMeltyTypo = lowerHost === 'melty.gg.chat' || lowerHost === 'www.melty.gg.chat';
@@ -151,12 +167,6 @@
       advancedNote.hidden = false;
       advancedNote.textContent = 'melty.gg.chat is a different, parked domain. The official Melty site is melty.gg.';
     }
-    advancedToggle.addEventListener('click', () => {
-      const opening = advancedDetails.hidden;
-      advancedDetails.hidden = !opening;
-      advancedToggle.setAttribute('aria-expanded', String(opening));
-      advancedToggle.textContent = opening ? 'Hide advanced' : 'Advanced';
-    });
     proceedBtn.addEventListener('click', async () => {
       if (!failedUrl) return;
       proceedBtn.disabled = true;

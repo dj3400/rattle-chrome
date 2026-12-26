@@ -1,10 +1,7 @@
 body.error-body {
   min-height: 100vh;
-  background: #f1f3f4;
+  background: #ffffff;
   color: #202124;
-  display: flex;
-  align-items: center;
-  justify-content: center;
 }
 
 html[data-theme="dark"] body.error-body {
@@ -13,14 +10,15 @@ html[data-theme="dark"] body.error-body {
 }
 
 .error-page {
-  width: min(640px, calc(100vw - 48px));
-  padding: 32px 0 80px;
+  width: min(600px, calc(100vw - 48px));
+  margin: 0 auto;
+  padding: 107px 0 80px;
   text-align: left;
 }
 
 .error-icon {
   color: #5f6368;
-  margin-bottom: 18px;
+  margin-bottom: 41px;
 }
 
 html[data-theme="dark"] .error-icon {
@@ -28,22 +26,23 @@ html[data-theme="dark"] .error-icon {
 }
 
 .error-icon svg {
+  width: 72px;
+  height: 72px;
   overflow: visible;
 }
 
 .error-page h1 {
-  margin: 0 0 12px;
-  font-size: 26px;
-  line-height: 34px;
+  margin: 0 0 18px;
+  font-size: 24px;
+  line-height: 30px;
   font-weight: 500;
 }
 
 .error-message {
-  margin: 0 0 16px;
-  font-size: 14px;
-  line-height: 22px;
+  margin: 0 0 17px;
+  font-size: 15px;
+  line-height: 20px;
   color: #5f6368;
-  max-width: 540px;
 }
 
 html[data-theme="dark"] .error-message {
@@ -52,12 +51,12 @@ html[data-theme="dark"] .error-message {
 
 .error-message strong {
   color: inherit;
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .error-tips {
-  margin: 0 0 16px;
-  font-size: 13px;
+  margin: 0 0 17px;
+  font-size: 15px;
   color: #5f6368;
 }
 
@@ -66,21 +65,24 @@ html[data-theme="dark"] .error-tips {
 }
 
 .error-tips p {
-  margin: 0 0 6px;
+  margin: 0;
+  line-height: 24px;
 }
 
 .error-tips ul {
   margin: 0;
-  padding-left: 20px;
+  padding-left: 40px;
 }
 
 .error-tips li {
-  margin: 3px 0;
+  margin: 0;
+  line-height: 24px;
 }
 
 .error-code {
-  margin: 0 0 24px;
+  margin: 0 0 51px;
   font-size: 12px;
+  line-height: 24px;
   color: #80868b;
   letter-spacing: 0.2px;
 }
@@ -93,6 +95,15 @@ html[data-theme="dark"] .error-code {
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
+  align-items: center;
+}
+
+.error-page .btn {
+  height: 32px;
+}
+
+.error-details-btn {
+  margin-left: auto;
 }
 
 .error-page .btn {
@@ -177,4 +188,18 @@ html[data-theme="dark"] .error-advanced-note {
 .error-proceed {
   display: inline-block;
   font-weight: 500;
+}
+
+/* Chrome neterror "Details" is a tertiary gray text button at the right
+   of the button row (later rule wins over .error-page .btn). */
+.error-page .error-details-btn {
+  background: transparent;
+  border-color: transparent;
+  color: #5f6368;
+}
+
+html[data-theme="dark"] .error-page .error-details-btn {
+  background: transparent;
+  border-color: transparent;
+  color: #9aa0a6;
 }
