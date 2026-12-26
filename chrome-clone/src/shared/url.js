@@ -192,7 +192,26 @@ function keywordSearchResult(text, templates) {
   };
 }
 
+// Chrome "what you typed" host heuristic: a single token that is exactly
+// the first label of a visited host (typing `youtube` after visiting
+// youtube.com) navigates to that host instead of searching. `entries` are
+// history rows ({ url }); returns the bare-host URL or null.
+function exactHistoryHostUrl(text, entries) {
+  const token = String(text == null ? '' : text).trim().toLowerCase();
+  if (!token || /\s/.test(token) || token.includes('.') || token.includes('/') || token.includes(':')) return null;
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(token)) return null;
+  for (const entry of entries || []) {
+    let host;
+    try { host = new URL(entry && entry.url).hostname.toLowerCase(); } catch { continue; }
+    const bare = host.replace(/^www\./, '');
+    const labels = bare.split('.');
+    if (labels.length >= 2 && labels[0] === token) return `https://${bare}/`;
+  }
+  return null;
+}
+
 module.exports = {
+  exactHistoryHostUrl,
   INTERNAL_HOSTS,
   INTERNAL_TITLES,
   internalPage,

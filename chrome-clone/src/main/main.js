@@ -1631,6 +1631,15 @@ function resolveInput(input) {
   const text = String(input == null ? '' : input);
   const keywordResult = urlTools.keywordSearchResult(text, SEARCH_ENGINE_TEMPLATES);
   if (keywordResult) return keywordResult;
+  // Chrome "what you typed" heuristic: a lone token matching the first label
+  // of a visited host (`youtube`) navigates straight to that host.
+  try {
+    const trimmed = text.trim();
+    if (trimmed && !/\s/.test(trimmed) && !trimmed.includes('.')) {
+      const hostUrl = urlTools.exactHistoryHostUrl(trimmed, store.searchHistory(trimmed, 5));
+      if (hostUrl) return { kind: 'url', page: '', url: hostUrl, displayUrl: trimmed, query: '' };
+    }
+  } catch { /* fall through to the shared resolver */ }
   let result = urlTools.resolveInput(text);
   if (coreResolveCache.has(text)) {
     const fromCore = coreResolveCache.get(text);

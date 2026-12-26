@@ -528,9 +528,11 @@ Not covered by automated tests:
 - The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: history
   suggestions now use simple frecency scoring (match tier plus visit frequency/recency
   decay, with an exact-host boost) and Chrome-style search-engine keywords
-  (`youtube.com cats` searches YouTube) and Chrome-style inline autocomplete
-  (selected completion suffix from history/bookmarks), but no "what you typed"
-  URL heuristics beyond `looksLikeHost` and no rich entities.
+  (`youtube.com cats` searches YouTube), Chrome-style inline autocomplete
+  (selected completion suffix from history/bookmarks), and the "what you typed"
+  host heuristic (a lone token matching a visited host's first label, e.g.
+  `youtube`, navigates to that host). No rich entities (weather, sports,
+  finance cards) in the dropdown.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

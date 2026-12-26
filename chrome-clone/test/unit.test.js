@@ -14,6 +14,7 @@ const {
   isInternalUrl,
   isWebUrl,
   keywordSearchResult,
+  exactHistoryHostUrl,
   normalizeTypedUrl,
 } = require('../src/shared/url');
 const { Store } = require('../src/main/store');
@@ -33,6 +34,23 @@ test('keywordSearchResult routes <engine-domain> queries to that search engine',
   assert.equal(keywordSearchResult('google.com', templates), null, 'bare keyword without query is not a search');
   assert.equal(keywordSearchResult('notanengine.com cats', templates), null);
   assert.equal(keywordSearchResult('youtube.com cats', {}), null, 'missing template falls through');
+});
+
+test('exactHistoryHostUrl maps a lone token to a visited host (what-you-typed heuristic)', () => {
+  const entries = [
+    { url: 'https://www.youtube.com/watch?v=abc' },
+    { url: 'https://mail.google.com/mail/u/0/' },
+    { url: 'https://example.net/path' },
+  ];
+  assert.equal(exactHistoryHostUrl('youtube', entries), 'https://youtube.com/');
+  assert.equal(exactHistoryHostUrl('YouTube', entries), 'https://youtube.com/', 'case-insensitive');
+  assert.equal(exactHistoryHostUrl('mail', entries), 'https://mail.google.com/');
+  assert.equal(exactHistoryHostUrl('example', entries), 'https://example.net/');
+  assert.equal(exactHistoryHostUrl('notvisited', entries), null);
+  assert.equal(exactHistoryHostUrl('youtube.com', entries), null, 'dotted input is resolved elsewhere');
+  assert.equal(exactHistoryHostUrl('youtube cats', entries), null, 'multi-word input searches');
+  assert.equal(exactHistoryHostUrl('youtube', []), null);
+  assert.equal(exactHistoryHostUrl('youtube', [{ url: 'not a url' }]), null, 'bad rows are skipped');
 });
 
 test('resolveInput sends empty input to the New Tab page', () => {
