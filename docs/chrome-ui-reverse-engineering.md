@@ -214,7 +214,7 @@ the product.
 | Incognito windows | Implemented | `Ctrl+Shift+N`, separate in-memory partition, dark Incognito chrome, no history/session persistence; downloads are still written to disk. |
 | Omnibox resolution | Implemented | Rattle-dialect core binary verified asynchronously against a parity-tested JS twin (which answers synchronously so navigation is never blocked by a helper process); URL / search / internal-page classification, scheme defaulting, UTF-8 percent encoding. Covered by unit + parity tests. |
 | Omnibox suggestions | Approximation | Local history (5), bookmarks (3), typed search row shown immediately, then Google Suggest (online, 1.4 s timeout, only for search-like input) merged into the open dropdown, URL row; 10-row cap, arrow/Tab/Enter/Escape navigation. Simpler ranking than Chrome; no rich suggestions, no site chips, no history thumbnails. |
-| Omnibox security chip | Approximation | Icon varies by scheme (https/http/chrome/file) and opens a small popover with connection text and a "Site settings" link. No certificate viewer, cookies dialog or per-site permission controls. |
+| Omnibox security chip | Approximation | Icon varies by scheme (https/http/chrome/file) and opens a measured site-info card with secure/insecure connection details, Cookies and site data, and Site settings actions. Those actions open Settings → Privacy; there is still no certificate viewer, cookies dialog or per-site permission controls. |
 | AI Mode | Implemented (bring-your-own-key AI) | Chrome 159 places the AI Mode chip inside the focused New Tab omnibox beside the "Press Tab then enter to ask AI Mode" placeholder; the chip and the More tools → AI Mode menu entry open the AI Mode page. There is no separate Ask Gemini title-bar pill. |
 | Media controls | Implemented | The toolbar media button matches Chrome by appearing only while a tab is playing audio/video; clicking it opens a media controls bubble listing the playing tabs with mute and pause actions and click-to-switch. Audible autoplay follows Chrome's policy: muted media always autoplays, media-engaged origins (repeated history visits, e.g. YouTube) autoplay on same-tab navigation and in new windows opened with that URL. An engaged site opened in a background new tab defers audible playback until the tab is activated, then starts automatically without a paused play-button overlay. Unfamiliar origins and Incognito windows (no engagement history) stay blocked with NotAllowedError until a real user gesture. |
 | Autoplay / new tabs | Implemented | Opening a video or media link in a background new tab (context menu, middle-click, bookmark, window.open, etc.) does not play audio/video while hidden; engaged origins resume/start playback automatically when the user switches to the tab, while unengaged origins and Incognito stay paused until a click/keypress. Same-tab omnibox/search navigation and new-window URL opens keep the Chrome media-engagement rule; Duplicate and Reopen closed tab use the same deferred/blocked policy. |
@@ -510,9 +510,9 @@ Not covered by automated tests:
   142px, search box 746x48 at y=262 with a 16px input.)
 - Chrome's internal pages, menus and bubbles contain more items and more detailed layouts
   than the imitations here.
-- Dark-theme divider, incognito palette and the site-info popover were designed to look
-  consistent with the captures but were not measured value-for-value. (Error pages,
-  the tab-search panel and the downloads bubble now match measured geometry; see below.)
+- Dark-theme divider and incognito palette were designed to look consistent with the
+  captures but were not measured value-for-value. Error pages, the tab-search panel,
+  downloads bubble, and site-info popover now match measured geometry; see below.
 
 **Behavioural fidelity**
 
@@ -567,7 +567,11 @@ Not covered by automated tests:
   48px rows with 40px favicon tiles, host/relative-time subtitles, close buttons,
   and 16px bottom padding. The downloads bubble likewise uses Chrome's captured
   structure: 324px card, Recent download history header with close button, compact
-  file rows with size/status subtitles, and a Full download history footer.
+  file rows with size/status subtitles, and a Full download history footer. The
+  site-info card uses the same measured 322px width: secure connection is 186px high,
+  insecure connection is 262px high, with a 56px header, 40px action rows, and the
+  captured insecure warning/Learn more positions. Font glyph metrics and redrawn SVG
+  icons can still differ by a pixel or two.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

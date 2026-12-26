@@ -523,6 +523,27 @@ async function main() {
     assertEqual(afterNtp.title, 'Smoke Home - Rattle Chrome', 'window title tracks page');
     ok('NTP search navigates WebContentsView to local site', afterNtp.omni);
 
+    await shell.evaluate(`document.querySelector('#siteControlsBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#siteInfoPanel').hidden`)) === false, { label: 'site info card open' });
+    const siteInfo = await shell.evaluate(`(() => {
+      const panel = document.querySelector('#siteInfoPanel');
+      const rect = panel.getBoundingClientRect();
+      return {
+        origin: panel.querySelector('.site-info-origin')?.textContent,
+        rows: [...panel.querySelectorAll('.site-info-row-label')].map((node) => node.textContent),
+        warning: panel.querySelector('.site-info-warning-title')?.textContent,
+        width: Math.round(rect.width), height: Math.round(rect.height),
+      };
+    })()`);
+    assertEqual(siteInfo.origin, `127.0.0.1:${sitePort}`, 'site info origin');
+    assertEqual(siteInfo.warning, 'Your connection to this site is not secure', 'insecure warning');
+    assertEqual(siteInfo.width, 322, 'site info card width');
+    assertEqual(siteInfo.height, 262, 'insecure site info card height');
+    assert(siteInfo.rows.includes('Cookies and site data') && siteInfo.rows.includes('Site settings'), 'site info actions present');
+    await shell.evaluate(`document.querySelector('#siteInfoPanel .site-info-close').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#siteInfoPanel').hidden`)) === true, { label: 'site info card closed' });
+    ok('site-info card matches measured insecure geometry and closes');
+
     console.log('3. In-page link navigation + history recording');
     await tab.evaluate(`document.querySelector('#nextLink').click()`);
     target = await tabTarget(cdpPort, (item) => item.url === `${siteUrl}second`, 'second page loaded');

@@ -55,6 +55,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const extensionsMenu = $('extensionsMenu');
   const menu = $('menu');
   const downloadsBubble = $('downloadsBubble');
+  const siteInfoPanel = $('siteInfoPanel');
   const bookmarksBar = $('bookmarksBar');
   const bookmarksAppsBtn = $('bookmarksAppsBtn');
   const bookmarksItems = $('bookmarksItems');
@@ -100,6 +101,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   let tabSearchSelected = 0;
   let contextMenuOpen = false;
   let contextMenuMode = '';
+  let siteInfoOpen = false;
   let bookmarkOverflowOpen = false;
   let overflowBookmarks = [];
   let draggedTabId = null;
@@ -298,7 +300,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
-      || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !permissionPrompt.hidden
+      || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !siteInfoPanel.hidden || !permissionPrompt.hidden
       || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
       || Boolean(restorePrompt && !restorePrompt.hidden);
   }
@@ -1486,10 +1488,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   siteControlsBtn.addEventListener('mousedown', (event) => event.preventDefault());
   siteControlsBtn.addEventListener('click', () => {
-    if (contextMenuOpen && contextMenuMode === 'site') {
-      hideContextMenu();
+    if (siteInfoOpen) {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
       return;
     }
+    closePopups('site-info');
     showSiteInfo();
   });
 
@@ -1898,6 +1902,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (except !== 'context' && contextMenuOpen) {
       hideContextMenu();
     }
+    if (except !== 'site-info' && siteInfoOpen) {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
+    }
     if (except !== 'overflow' && bookmarkOverflowOpen) hideBookmarkOverflow();
     if (except !== 'translate' && translateOpen) {
       translateOpen = false;
@@ -1910,6 +1918,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     contextMenuMode = '';
     tabContextMenu.hidden = true;
     tabContextMenu.textContent = '';
+    tabContextMenu.classList.remove('site-info-context');
   }
 
   // ---------------------------------------------------------------------
@@ -2537,38 +2546,96 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     ], 'bookmark');
   }
 
+  function siteInfoOrigin(tab) {
+    const url = tab.actualUrl || tab.url || '';
+    try {
+      const parsed = new URL(url);
+      return parsed.host;
+    } catch {
+      return url || 'This site';
+    }
+  }
+
+  function openSiteSettings(section = 'privacy') {
+    closePopups();
+    api.command({ type: 'nav:go', input: `chrome://settings/#${section}` });
+  }
+
+  function siteInfoRow(label, icon, trailing, action) {
+    const row = el('button', 'site-info-row');
+    row.type = 'button';
+    row.appendChild(svgIcon(icon, 'icon icon-18'));
+    row.appendChild(el('span', 'site-info-row-label', label));
+    row.appendChild(svgIcon(trailing, 'icon icon-16 site-info-row-trailing'));
+    row.addEventListener('click', () => {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
+      action();
+    });
+    return row;
+  }
+
   function showSiteInfo() {
     const tab = activeTab();
     if (!tab) return;
-    const rect = siteControlsBtn.getBoundingClientRect();
-    const x = rect.left;
-    const y = rect.bottom + 8;
-    let specs;
-    if (/^https:/i.test(tab.url)) {
-      specs = [
-        { header: 'Connection is secure' },
-        { text: 'Your connection to this site is encrypted and verified.' },
-        { label: 'Cookies and site data', icon: 'i-info', action: () => api.command({ type: 'nav:go', input: 'chrome://settings/' }) },
-        { label: 'Site settings', icon: 'i-settings', action: () => api.command({ type: 'nav:go', input: 'chrome://settings/' }) },
-      ];
-    } else if (/^http:/i.test(tab.url)) {
-      specs = [
-        { header: 'Connection is not secure' },
-        { text: 'Information you enter on this site could be seen by others.' },
-        { label: 'Site settings', icon: 'i-settings', action: () => api.command({ type: 'nav:go', input: 'chrome://settings/' }) },
-      ];
-    } else if (/^chrome:\/\//i.test(tab.url)) {
-      specs = [
-        { header: 'Rattle Chrome page' },
-        { text: 'This page is built into Rattle Chrome and does not load from the web.' },
-      ];
+    const url = tab.actualUrl || tab.url || '';
+    const secure = /^https:/i.test(url);
+    const insecure = /^http:/i.test(url);
+    const origin = siteInfoOrigin(tab);
+    siteInfoPanel.textContent = '';
+
+    const head = el('div', 'site-info-head');
+    head.appendChild(el('span', 'site-info-origin', origin));
+    const close = el('button', 'site-info-close');
+    close.type = 'button';
+    close.title = 'Close';
+    close.setAttribute('aria-label', 'Close site information');
+    close.appendChild(svgIcon('i-close', 'icon icon-18'));
+    close.addEventListener('click', () => {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
+    });
+    head.appendChild(close);
+    siteInfoPanel.appendChild(head);
+
+    if (secure || insecure) {
+      if (insecure) {
+        const warning = el('div', 'site-info-warning');
+        warning.appendChild(svgIcon('i-warning-filled', 'icon icon-18 site-info-warning-icon'));
+        const copy = el('div', 'site-info-warning-copy');
+        copy.appendChild(el('div', 'site-info-warning-title', 'Your connection to this site is not secure'));
+        copy.appendChild(el('div', 'site-info-warning-body', 'You should not enter any sensitive information on this site (for example, passwords or credit cards), because it could be stolen by attackers.'));
+        const learn = el('a', 'site-info-learn-more', 'Learn more');
+        learn.href = 'https://support.google.com/chrome/answer/95617';
+        learn.target = '_blank';
+        learn.rel = 'noreferrer';
+        learn.addEventListener('click', (event) => event.stopPropagation());
+        copy.appendChild(learn);
+        warning.appendChild(copy);
+        siteInfoPanel.appendChild(warning);
+      } else {
+        siteInfoPanel.appendChild(siteInfoRow('Connection is secure', 'i-lock', 'i-chevron-right', () => openSiteSettings('privacy')));
+      }
+    } else if (/^chrome:\/\//i.test(url) || /^rattle:\/\//i.test(url)) {
+      siteInfoPanel.appendChild(el('div', 'site-info-note', 'This page is built into Rattle Chrome and does not load from the web.'));
     } else {
-      specs = [
-        { header: 'Local file' },
-        { text: 'This file is stored on your computer.' },
-      ];
+      siteInfoPanel.appendChild(el('div', 'site-info-note', 'This file is stored on your computer.'));
     }
-    showContextMenuAt(x, y, specs, 'site');
+
+    siteInfoPanel.appendChild(siteInfoRow('Cookies and site data', 'i-cookie', 'i-chevron-right', () => openSiteSettings('privacy')));
+    siteInfoPanel.appendChild(siteInfoRow('Site settings', 'i-settings', 'i-open-in-new', () => openSiteSettings('privacy')));
+
+    const rect = siteControlsBtn.getBoundingClientRect();
+    siteInfoPanel.classList.toggle('site-info-insecure', insecure);
+    siteInfoPanel.style.left = `${Math.max(4, rect.left - 4)}px`;
+    siteInfoPanel.style.top = `${Math.max(4, rect.bottom + 2)}px`;
+    siteInfoPanel.hidden = false;
+    siteInfoOpen = true;
+    const panelRect = siteInfoPanel.getBoundingClientRect();
+    const left = Math.max(4, Math.min(Number.parseFloat(siteInfoPanel.style.left) || rect.left, window.innerWidth - panelRect.width - 6));
+    const top = Math.max(4, Math.min(Number.parseFloat(siteInfoPanel.style.top) || rect.bottom + 2, window.innerHeight - panelRect.height - 6));
+    siteInfoPanel.style.left = `${left}px`;
+    siteInfoPanel.style.top = `${top}px`;
   }
 
   // ---------------------------------------------------------------------
@@ -2598,6 +2665,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       tabSearchPanel.hidden = true;
     }
     if (contextMenuOpen && !tabContextMenu.contains(target)) hideContextMenu();
+    if (siteInfoOpen && !siteInfoPanel.contains(target) && !siteControlsBtn.contains(target)) {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
+    }
     if (bookmarkOverflowOpen && !bookmarkOverflowMenu.contains(target) && !bookmarksOverflowBtn.contains(target)) {
       hideBookmarkOverflow();
     }
@@ -2614,6 +2685,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   let resizeBookmarksTimer = null;
   window.addEventListener('resize', () => {
     if (contextMenuOpen) hideContextMenu();
+    if (siteInfoOpen) {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
+    }
     if (bookmarkOverflowOpen) hideBookmarkOverflow();
     if (!state) return;
     // Coalesce the tab-width pass to one animation frame so live window
@@ -2638,7 +2713,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (event.target === omniboxInput || event.target === tabSearchInput) return;
-    const anyPopup = menuOpen || downloadsOpen || mediaOpen || tabSearchOpen || contextMenuOpen || translateOpen || bookmarkOverflowOpen;
+    const anyPopup = menuOpen || downloadsOpen || mediaOpen || tabSearchOpen || contextMenuOpen || siteInfoOpen || translateOpen || bookmarkOverflowOpen;
     if (anyPopup) {
       closePopups();
       event.preventDefault();
@@ -2655,6 +2730,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     // Dropdowns from native menus behave like Chrome's: they close when the
     // window loses focus.
     if (contextMenuOpen) hideContextMenu();
+    if (siteInfoOpen) {
+      siteInfoOpen = false;
+      siteInfoPanel.hidden = true;
+    }
     if (bookmarkOverflowOpen) hideBookmarkOverflow();
   });
 
@@ -2753,7 +2832,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
     if (node) popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
