@@ -517,17 +517,18 @@ Not covered by automated tests:
 
 - Tab compression is implemented down to 46 px before scrolling, but tab tear-off, dragging
   links to the tab strip, and pinned-tab drag behaviour are missing or simplified.
-- The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: no
-  bookmarks/history scoring by recency and frequency beyond simple substring matching and
-  recency sort, no search-engine keywords, no "what you typed" URL heuristics beyond
-  `looksLikeHost`, no rich entities.
-- Session restore stores URLs, titles, cached favicons and pinned state only, not per-tab
-  navigation stacks. The Restore pages card approximates Chrome's own (verified Chrome 159
+- The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: history
+  suggestions now use simple frecency scoring (match tier plus visit frequency/recency
+  decay, with an exact-host boost), but there are still no search-engine keywords, no
+  "what you typed" URL heuristics beyond `looksLikeHost`, and no rich entities.
+- Session restore persists per-tab navigation stacks (URL/title entries capped at 40
+  per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
   exposes `SessionRestoreInfobarController` internally rather than a standalone "Restore tabs"
   title-bar button, so the prompt is placed at the top-right of the page below the chrome.
-- Print, save page, find-next (`Ctrl+G`), and clear-browsing-data behaviour differ from
-  Chrome as listed in §4 and §5.
+- Print, save page, and clear-browsing-data behaviour differ from Chrome as listed in
+  §4 and §5. (`Ctrl+G`/`Ctrl+Shift+G` find-next/previous matches Chrome, opening the
+  find bar prefilled with the selection when it is closed.)
 - Settings are a small subset and are stored in one JSON file instead of Chrome's
   Preferences/WebUI stack; bookmark and extension sync is direct live two-way mirroring with
   the local Google Chrome profile (no OneDrive/shared folder and not Google's sync service),

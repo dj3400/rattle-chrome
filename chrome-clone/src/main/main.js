@@ -7092,10 +7092,31 @@ class BrowserWindowController {
       return;
     }
     if (key === 'g') {
-      // Ctrl+G / Ctrl+Shift+G: next/previous find-in-page match.
+      // Ctrl+G / Ctrl+Shift+G: next/previous find-in-page match. Like Chrome,
+      // when the find bar is closed it opens (prefilled with the current
+      // selection) and jumps to the next/previous match.
       consume();
-      if (!this.findOpen || !this.findQuery || !active || !active.wc) return;
-      active.wc.findInPage(this.findQuery, { findNext: true, forward: !shift });
+      if (!active || !active.wc) return;
+      if (!this.findOpen) {
+        this.openFind();
+        const jump = () => {
+          if (this.findQuery) active.wc.findInPage(this.findQuery, { findNext: true, forward: !shift });
+        };
+        try {
+          active.wc.executeJavaScript('window.getSelection ? String(window.getSelection()) : ""', true)
+            .then((sel) => {
+              const text = String(sel || '').trim();
+              if (text) {
+                this.findQuery = text.slice(0, 200);
+                this.sendToFindView({ type: 'ui:find-open', query: this.findQuery, theme: currentTheme(this) });
+              }
+              jump();
+            })
+            .catch(jump);
+        } catch { jump(); }
+        return;
+      }
+      if (this.findQuery) active.wc.findInPage(this.findQuery, { findNext: true, forward: !shift });
       return;
     }
     if (key === 't') {

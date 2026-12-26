@@ -180,6 +180,13 @@ test('store: history deduplicates, orders by recency, searches and removes', () 
     assert.equal(store.data.history.find((entry) => entry.url === 'https://example.org/b').title, 'Beta renamed');
     assert.equal(store.searchHistory('renamed')[0].url, 'https://example.org/b');
     assert.equal(store.searchHistory('beta page').length, 0, 'cached history search invalidates on title update');
+    // Frecency: within the same match tier, a frequently-visited page ranks
+    // above a newer single-visit page (Chrome-style omnibox scoring).
+    store.addHistory('https://frequent.example.net/wiki', 'Wiki frequent');
+    store.addHistory('https://rare.example.net/wiki', 'Wiki rare');
+    for (let i = 0; i < 40; i += 1) store.addHistory('https://frequent.example.net/wiki', 'Wiki frequent');
+    assert.equal(store.searchHistory('wiki')[0].url, 'https://frequent.example.net/wiki', 'frecency ranks frequent visits first');
+    store.removeHistory(store.data.history.filter((e) => e.url.includes('example.net')).map((e) => e.id));
     store.removeHistory([alpha.id]);
     assert.equal(store.data.history.length, 1);
     store.clearHistory();

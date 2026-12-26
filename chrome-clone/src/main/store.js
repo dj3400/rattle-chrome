@@ -583,19 +583,20 @@ class Store {
     const tokens = q.indexOf(' ') >= 0 ? q.split(/\s+/).filter(Boolean) : null;
     const urls = index.urls;
     const titles = index.titles;
-    const s3 = [];
-    const s2 = [];
-    const s1 = [];
+    // Chrome ranks omnibox history by frecency (visit frequency + recency),
+    // not pure recency. Score = match tier (prefix > substring > all-tokens)
+    // plus a bounded frecency term so a heavily-visited page wins inside its
+    // tier, and tiers still dominate weaker matches.
+    const nowMs = Date.now();
+    const scored = [];
     for (let i = 0; i < sorted.length; i += 1) {
       const url = urls[i];
       const title = titles[i];
+      let tier = 0;
       if (url.startsWith(q) || title.startsWith(q)) {
-        s3.push(sorted[i]);
-        // Entries are ordered newest-first and score 3 is the maximum, so a
-        // full score-3 bucket already is the final top `limit`.
-        if (s3.length >= limit) break;
+        tier = 3;
       } else if (url.includes(q) || title.includes(q)) {
-        s2.push(sorted[i]);
+        tier = 2;
       } else if (tokens && tokens.length > 1) {
         let all = true;
         for (let t = 0; t < tokens.length; t += 1) {
@@ -605,13 +606,28 @@ class Store {
             break;
           }
         }
-        if (all) s1.push(sorted[i]);
+        if (all) tier = 1;
       }
+      if (!tier) continue;
+      const entry = sorted[i];
+      const visits = Number(entry.visitCount) || 1;
+      const ageMs = Math.max(0, nowMs - (Number(entry.lastVisitTime) || 0));
+      const ageDays = ageMs / 86400000;
+      let frecency = Math.log2(1 + visits) * 8;
+      if (ageDays < 1) frecency += 24;
+      else if (ageDays < 7) frecency += 16;
+      else if (ageDays < 30) frecency += 8;
+      else if (ageDays < 90) frecency += 3;
+      // Exact host matches ("youtube" -> youtube.com) get a typed-URL-like boost.
+      const hostMatch = /^https?:\/\/([^/?#]+)/i.exec(url);
+      if (hostMatch) {
+        const host = hostMatch[1].toLowerCase();
+        if (host === q || host.startsWith(q + '.')) frecency += 18;
+      }
+      scored.push({ entry, score: tier * 100 + frecency, index: i });
     }
-    const out = [];
-    for (let i = 0; i < s3.length && out.length < limit; i += 1) out.push(s3[i]);
-    for (let i = 0; i < s2.length && out.length < limit; i += 1) out.push(s2[i]);
-    for (let i = 0; i < s1.length && out.length < limit; i += 1) out.push(s1[i]);
+    scored.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+    const out = scored.slice(0, limit).map((item) => item.entry);
     this._historyQueryCache.set(cacheKey, out);
     if (this._historyQueryCache.size > 64) {
       this._historyQueryCache.delete(this._historyQueryCache.keys().next().value);
