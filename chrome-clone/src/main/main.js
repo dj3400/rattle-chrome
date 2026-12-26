@@ -3564,7 +3564,7 @@ function googleSuggest(query) {
 // Omnibox weather entity (Chrome shows a weather card for `weather <city>`).
 // Data comes from Open-Meteo (no key); results are cached for 10 minutes and
 // every failure path resolves to null so the dropdown simply omits the row.
-function httpsGetJson(url, timeoutMs = 1800) {
+function httpsGetJson(url, timeoutMs = 1800, userAgent = null) {
   return new Promise((resolve) => {
     let settled = false;
     let guard = null;
@@ -3574,7 +3574,7 @@ function httpsGetJson(url, timeoutMs = 1800) {
       if (guard) clearTimeout(guard);
       resolve(value);
     };
-    const req = https.get(url, { timeout: timeoutMs, headers: { 'User-Agent': userAgentForSession() } }, (res) => {
+    const req = https.get(url, { timeout: timeoutMs, headers: { 'User-Agent': userAgent || userAgentForSession() } }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
@@ -3723,6 +3723,37 @@ async function fetchSportsEntities(sportsQuery) {
   if (sportsEntityCache.size >= 20) sportsEntityCache.clear();
   sportsEntityCache.set(key, { at: Date.now(), entities });
   return entities;
+}
+
+// Knowledge entity (Chrome's entity card, here backed by Wikipedia): shown
+// only when the top Wikipedia result title exactly matches the query.
+const knowledgeEntityCache = new Map();
+async function fetchKnowledgeEntity(query) {
+  const key = query.toLowerCase();
+  const cached = knowledgeEntityCache.get(key);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.entity;
+  // Wikimedia throttles generic browser UAs (429); identify the client per
+  // their robot policy instead.
+  const wikiUa = 'RattleChrome/1.0 (omnibox entity fetches; https://github.com/dj3400/rattle-chrome)';
+  const search = await httpsGetJson(`https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=1&format=json`, 1800, wikiUa);
+  const top = search && search.query && Array.isArray(search.query.search) ? search.query.search[0] : null;
+  if (!top || !urlTools.knowledgeTitleMatches(query, top.title)) return null;
+  const summary = await httpsGetJson(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(top.title)}`, 1800, wikiUa);
+  if (!summary || summary.type === 'disambiguation' || !summary.extract) return null;
+  let snippet = String(summary.extract).replace(/\s+/g, ' ').trim();
+  const sentenceEnd = snippet.search(/\.\s/);
+  if (sentenceEnd > 40) snippet = snippet.slice(0, sentenceEnd + 1);
+  if (snippet.length > 140) snippet = `${snippet.slice(0, 137)}...`;
+  const entity = {
+    entity: 'knowledge',
+    primary: summary.title || top.title,
+    secondary: summary.description || snippet,
+    value: summary.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(top.title)}`,
+    action: 'open',
+  };
+  if (knowledgeEntityCache.size >= 20) knowledgeEntityCache.clear();
+  knowledgeEntityCache.set(key, { at: Date.now(), entity });
+  return entity;
 }
 
 // Warm DNS/TCP/TLS before a navigation is committed. The first connection to
@@ -6641,6 +6672,11 @@ class BrowserWindowController {
       try {
         out.push(...await fetchSportsEntities(sportsQuery));
       } catch { /* sports is optional */ }
+    } else if (urlTools.knowledgeQueryCandidate(q)) {
+      try {
+        const entity = await fetchKnowledgeEntity(q);
+        if (entity) out.unshift(entity);
+      } catch { /* knowledge is optional */ }
     }
     const engine = store.settings.searchEngine || 'google';
     if (engine === 'google') {

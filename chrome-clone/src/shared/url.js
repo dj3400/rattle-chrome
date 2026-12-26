@@ -249,7 +249,36 @@ function sportsQueryFromText(text) {
   return null;
 }
 
+// Knowledge-graph entity gate: Chrome shows a Wikipedia-style card when the
+// query names a known entity. Candidate queries are short noun phrases —
+// question/how-to/generic searches are excluded, and the top Wikipedia
+// result title must match the query exactly (or as a title prefix).
+const KNOWLEDGE_BLOCKED_FIRST_WORDS = new Set([
+  'how', 'what', 'why', 'when', 'where', 'who', 'which', 'best', 'cheap',
+  'near', 'weather', 'price', 'buy', 'sell', 'jobs', 'news', 'today',
+  'can', 'do', 'does', 'is', 'are',
+]);
+function knowledgeQueryCandidate(text) {
+  const q = String(text == null ? '' : text).trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!q || q.length > 60) return false;
+  if (q.includes('?')) return false;
+  const words = q.split(' ');
+  if (words.length > 6) return false;
+  if (KNOWLEDGE_BLOCKED_FIRST_WORDS.has(words[0])) return false;
+  return true;
+}
+function knowledgeTitleMatches(query, title) {
+  const q = String(query || '').trim().toLowerCase();
+  const t = String(title || '').trim().toLowerCase();
+  if (!q || !t) return false;
+  // Exact title, or the disambiguated form (e.g. query `mercury` matching
+  // `Mercury (planet)` only when it is the top result).
+  return t === q || t.startsWith(`${q} (`);
+}
+
 module.exports = {
+  knowledgeQueryCandidate,
+  knowledgeTitleMatches,
   sportsQueryFromText,
   financeTickerFromQuery,
   exactHistoryHostUrl,

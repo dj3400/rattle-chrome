@@ -17,6 +17,8 @@ const {
   exactHistoryHostUrl,
   financeTickerFromQuery,
   sportsQueryFromText,
+  knowledgeQueryCandidate,
+  knowledgeTitleMatches,
   normalizeTypedUrl,
 } = require('../src/shared/url');
 const { Store } = require('../src/main/store');
@@ -99,6 +101,22 @@ test('sportsQueryFromText recognizes sports entity triggers only', () => {
   assert.equal(sportsQueryFromText('what is the score'), null);
   assert.equal(sportsQueryFromText('nba'), null, 'bare league name is not a score query');
   assert.equal(sportsQueryFromText('best pizza near me'), null);
+});
+
+test('knowledge entity gates: candidate queries and exact-title matching', () => {
+  assert.equal(knowledgeQueryCandidate('eiffel tower'), true);
+  assert.equal(knowledgeQueryCandidate('Marie Curie'), true);
+  assert.equal(knowledgeQueryCandidate('dallas'), true);
+  assert.equal(knowledgeQueryCandidate('how to boil eggs'), false);
+  assert.equal(knowledgeQueryCandidate('best pizza near me'), false);
+  assert.equal(knowledgeQueryCandidate('what is the capital of france'), false);
+  assert.equal(knowledgeQueryCandidate('weather dallas'), false);
+  assert.equal(knowledgeQueryCandidate('a very long query with far too many words in it yes'), false);
+  assert.equal(knowledgeTitleMatches('eiffel tower', 'Eiffel Tower'), true);
+  assert.equal(knowledgeTitleMatches('mercury', 'Mercury (planet)'), true);
+  assert.equal(knowledgeTitleMatches('dallas', 'Dallas'), true);
+  assert.equal(knowledgeTitleMatches('dallas', 'Dallas Cowboys'), false, 'prefix-only titles do not match');
+  assert.equal(knowledgeTitleMatches('', 'Eiffel Tower'), false);
 });
 
 test('resolveInput sends empty input to the New Tab page', () => {
