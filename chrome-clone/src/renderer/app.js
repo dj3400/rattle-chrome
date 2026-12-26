@@ -846,8 +846,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       // 'none' — no drop target accepted it) ends the cross-window drag in
       // main, which moves it to the window under the cursor or a new window.
       // Pinned tabs cannot be torn off.
-      if (wasDragging === tabId && event && event.dropEffect === 'none' && !tab.isPinned) {
-        api.command({ type: 'tab:drag-end', id: tabId });
+      if (wasDragging === tabId) {
+        if (event && event.dropEffect === 'none' && !tab.isPinned) {
+          api.command({ type: 'tab:drag-end', id: tabId });
+        } else {
+          api.command({ type: 'tab:drag-cancel', id: tabId });
+        }
       }
     });
 
@@ -910,6 +914,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (from < to) to -= 1;
     to = Math.max(0, Math.min(to, state.tabs.length - 1));
     const id = draggedTabId;
+    api.command({ type: 'tab:drag-cancel', id });
     draggedTabId = null;
     if (to !== from) api.command({ type: 'tab:move', id, index: to });
   }
@@ -2524,10 +2529,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       { label: 'Duplicate', icon: 'i-copy', action: command({ type: 'tab:duplicate', id: tabId }) },
       { label: tab.isPinned ? 'Unpin' : 'Pin', icon: 'i-bookmark', action: command({ type: 'tab:pin', id: tabId, pinned: !tab.isPinned }) },
       { label: tab.muted ? 'Unmute site' : 'Mute site', icon: 'i-volume', action: command({ type: 'tab:mute', id: tabId }) },
-      { label: 'Move tab to new window', icon: 'i-window', action: () => {
-        api.command({ type: 'window:new-url', url: tab.actualUrl || tab.url });
-        api.command({ type: 'tab:close', id: tabId });
-      } },
+      { label: 'Move tab to new window', icon: 'i-window', action: command({ type: 'tab:detach', id: tabId, allowPinned: true }) },
       { label: 'Add tab to new group', icon: 'i-plus', disabled: true },
       { label: 'Send to your devices', icon: 'i-share', disabled: true },
       { sep: true },

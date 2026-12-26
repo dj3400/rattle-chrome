@@ -818,6 +818,46 @@ async function main() {
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#tabSearchPanel').hidden`)) === true, { label: 'tab search closes after selection' });
     ok('tab search filters and switches tabs');
 
+    // Moving a tab through the context menu must preserve its navigation stack.
+    const tearoffHome = `${siteUrl}?tearoff=1`;
+    const tearoffSecond = `${siteUrl}second?tearoff=1`;
+    const shellIdsBeforeTearoff = new Set((await getTargets(cdpPort)).filter(isShell).map((item) => item.id));
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(tearoffHome)} }); true`);
+    const tearoffHomeTarget = await tabTarget(cdpPort, (item) => item.url === tearoffHome, 'tear-off home page');
+    const tearoffHomeCdp = track(await connectTarget(tearoffHomeTarget, 'tear-off home'));
+    await waitFor(async () => (await tearoffHomeCdp.evaluate(`document.querySelector('#home-title')?.textContent || ''`)).includes('local smoke site'), { label: 'tear-off home page ready' });
+    await shell.evaluate(`window.browserAPI.command({ type: 'nav:go', input: ${JSON.stringify(tearoffSecond)} }); true`);
+    const tearoffSecondTarget = await tabTarget(cdpPort, (item) => item.url === tearoffSecond, 'tear-off second page');
+    const tearoffSecondCdp = track(await connectTarget(tearoffSecondTarget, 'tear-off second'));
+    await waitFor(async () => (await tearoffSecondCdp.evaluate(`document.querySelector('#second-title')?.textContent || ''`)).includes('second local page'), { label: 'tear-off second page ready' });
+    const tearoffTabId = await shell.evaluate(`[...document.querySelectorAll('.tab')].find((node) => node.dataset.url === ${JSON.stringify(tearoffSecond)})?.dataset.id || null`);
+    assert(tearoffTabId, 'tear-off tab is present in the source shell');
+    await shell.evaluate(`(() => {
+      const node = [...document.querySelectorAll('.tab')].find((item) => item.dataset.id === ${JSON.stringify(tearoffTabId)});
+      const rect = node.getBoundingClientRect();
+      node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: rect.left + 60, clientY: rect.top + 16, button: 2 }));
+      return true;
+    })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#tabContextMenu').hidden`)) === false, { label: 'tear-off context menu open' });
+    assertEqual(await shell.evaluate(`(() => {
+      const item = [...document.querySelectorAll('#tabContextMenu .context-item')].find((node) => node.textContent.trim().startsWith('Move tab to new window'));
+      if (!item) return false;
+      item.click();
+      return true;
+    })()`), true, 'Move tab to new window context item clicked');
+    const tearoffShellTarget = await findTarget(cdpPort, (item) => isShell(item) && !shellIdsBeforeTearoff.has(item.id), { label: 'torn-off window shell', timeout: 10000 });
+    const tearoffShell = track(await connectTarget(tearoffShellTarget, 'torn-off shell'));
+    const tearoffPageTarget = await findTarget(cdpPort, (item) => item.type === 'page' && !isShell(item) && !isFind(item)
+      && item.url === tearoffSecond && item.id !== tearoffSecondTarget.id, { label: 'torn-off page target', timeout: 10000 });
+    const tearoffPage = track(await connectTarget(tearoffPageTarget, 'torn-off page'));
+    await waitFor(async () => (await tearoffShell.evaluate(`document.querySelectorAll('.tab').length === 1 && document.querySelector('#backBtn').disabled === false`)) === true, { label: 'torn-off tab restored Back history', timeout: 10000 });
+    await tearoffShell.evaluate(`document.querySelector('#backBtn').click(); true`);
+    await waitFor(async () => (await tearoffPage.evaluate(`location.href`)) === tearoffHome, { label: 'torn-off tab navigates Back to home', timeout: 10000 });
+    await waitFor(async () => (await tearoffShell.evaluate(`document.querySelector('#forwardBtn').disabled`)) === false, { label: 'Forward remains available after tear-off Back', timeout: 5000 });
+    await tearoffShell.evaluate(`window.browserAPI.command({ type: 'window:close' }); true`).catch(() => {});
+    await waitFor(async () => (await getTargets(cdpPort)).filter(isShell).length === shellIdsBeforeTearoff.size, { label: 'torn-off window closed', timeout: 8000 });
+    ok('Move tab to new window preserves navigation history');
+
     // ------------------------------------------------------------------
     console.log('10. Omnibox search query through the Rattle-dialect resolver');
     await shell.evaluate(`document.querySelector('#newTabBtn').click()`);

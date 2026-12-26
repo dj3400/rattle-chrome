@@ -517,8 +517,8 @@ Not covered by automated tests:
 **Behavioural fidelity**
 
 - Tab compression is implemented down to 46 px before scrolling. In-strip reorder,
-  pinned-region clamping, tear-off (drag the tab off the strip to move it into a new
-  window, preserving its history stack; the page reloads in the new window because
+  pinned-region clamping, tear-off (drag the tab off the strip or choose **Move tab to
+  new window**, preserving its history stack; the page reloads in the new window because
   Electron views cannot be reparented between windows reliably) and dragging links
   onto the tab strip (opens in a background tab) are implemented. Dragging a tab
   between two existing windows works via main-process cursor polling during the

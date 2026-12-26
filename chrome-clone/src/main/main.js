@@ -5009,9 +5009,9 @@ class BrowserWindowController {
   // its back/forward history. The live view is not carried across windows
   // (Electron views cannot be reparented between BrowserWindows reliably),
   // so the page reloads in the new window with its history stack intact.
-  detachTabToNewWindow(id) {
+  detachTabToNewWindow(id, { allowPinned = false } = {}) {
     const tab = this.tabs.get(id);
-    if (!tab || tab.isPinned) return;
+    if (!tab || (tab.isPinned && !allowPinned)) return;
     const url = tab.actualUrl || tab.targetUrl || tab.url;
     if (!url) return;
     const history = tab.wc ? snapshotNavigationHistory(tab.wc)
@@ -7622,11 +7622,16 @@ class BrowserWindowController {
         this.moveTab(payload.id, payload.index);
         break;
       case 'tab:detach':
-        this.detachTabToNewWindow(payload.id || this.activeTabId);
+        this.detachTabToNewWindow(payload.id || this.activeTabId, { allowPinned: Boolean(payload.allowPinned) });
         break;
       case 'tab:drag-start':
         beginTabDragTransfer(this, payload.id || this.activeTabId);
         break;
+      case 'tab:drag-cancel': {
+        const drag = tabDragTransfer;
+        if (drag && drag.controller === this && drag.tabId === payload.id) endTabDragTransfer();
+        break;
+      }
       case 'tab:drag-end': {
         const drag = endTabDragTransfer();
         const dragTabId = payload.id || this.activeTabId;
