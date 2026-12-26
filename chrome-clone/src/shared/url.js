@@ -159,6 +159,39 @@ function normalizeTypedUrl(url) {
   return /^(https?:|file:|rattle:|view-source:)/i.test(value) ? value : 'rattle://newtab/';
 }
 
+// Chrome-style omnibox search-engine keywords: `<domain><space>query`
+// searches that engine. This is main-process wrapper behaviour (like the
+// engine templates), not part of the parity-tested resolver twin.
+const SEARCH_ENGINE_KEYWORDS = new Map([
+  ['google.com', 'google'],
+  ['bing.com', 'bing'],
+  ['duckduckgo.com', 'duckduckgo'],
+  ['yahoo.com', 'yahoo'],
+  ['ecosia.org', 'ecosia'],
+  ['brave.com', 'brave'],
+  ['youtube.com', 'youtube'],
+  ['wikipedia.org', 'wikipedia'],
+  ['amazon.com', 'amazon'],
+]);
+
+function keywordSearchResult(text, templates) {
+  const trimmed = String(text || '').trim();
+  const spaceAt = trimmed.indexOf(' ');
+  if (spaceAt <= 0) return null;
+  const engine = SEARCH_ENGINE_KEYWORDS.get(trimmed.slice(0, spaceAt).toLowerCase());
+  if (!engine || !templates || !templates[engine]) return null;
+  const query = trimmed.slice(spaceAt + 1).trim();
+  if (!query) return null;
+  return {
+    kind: 'search',
+    page: '',
+    url: `${templates[engine]}${encodeURIComponent(query)}`,
+    displayUrl: query,
+    query,
+    engine,
+  };
+}
+
 module.exports = {
   INTERNAL_HOSTS,
   INTERNAL_TITLES,
@@ -166,6 +199,7 @@ module.exports = {
   internalTitle,
   isInternalUrl,
   isWebUrl,
+  keywordSearchResult,
   normalizeTypedUrl,
   resolveInput,
   toDisplayUrl,

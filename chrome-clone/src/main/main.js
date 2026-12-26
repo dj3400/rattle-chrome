@@ -1574,7 +1574,13 @@ const SEARCH_ENGINE_TEMPLATES = {
   yahoo: 'https://search.yahoo.com/search?p=',
   ecosia: 'https://www.ecosia.org/search?q=',
   brave: 'https://search.brave.com/search?q=',
+  youtube: 'https://www.youtube.com/results?search_query=',
+  wikipedia: 'https://en.wikipedia.org/wiki/Special:Search?search=',
+  amazon: 'https://www.amazon.com/s?k=',
 };
+
+// Chrome-style search-engine keywords (`youtube.com cats` searches YouTube)
+// live in shared/url.js: keywordSearchResult(text, SEARCH_ENGINE_TEMPLATES).
 
 function searchUrlFor(engine, query) {
   const template = SEARCH_ENGINE_TEMPLATES[engine] || SEARCH_ENGINE_TEMPLATES.google;
@@ -1583,6 +1589,8 @@ function searchUrlFor(engine, query) {
 
 function resolveInput(input) {
   const text = String(input == null ? '' : input);
+  const keywordResult = urlTools.keywordSearchResult(text, SEARCH_ENGINE_TEMPLATES);
+  if (keywordResult) return keywordResult;
   let result = urlTools.resolveInput(text);
   if (coreResolveCache.has(text)) {
     const fromCore = coreResolveCache.get(text);

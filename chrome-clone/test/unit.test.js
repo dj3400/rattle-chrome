@@ -13,12 +13,27 @@ const {
   internalTitle,
   isInternalUrl,
   isWebUrl,
+  keywordSearchResult,
   normalizeTypedUrl,
 } = require('../src/shared/url');
 const { Store } = require('../src/main/store');
 const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-protocol');
 const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
+
+test('keywordSearchResult routes <engine-domain> queries to that search engine', () => {
+  const templates = {
+    google: 'https://www.google.com/search?q=',
+    youtube: 'https://www.youtube.com/results?search_query=',
+  };
+  const yt = keywordSearchResult('youtube.com lofi beats', templates);
+  assert.equal(yt.kind, 'search');
+  assert.equal(yt.engine, 'youtube');
+  assert.equal(yt.url, 'https://www.youtube.com/results?search_query=lofi%20beats');
+  assert.equal(keywordSearchResult('google.com', templates), null, 'bare keyword without query is not a search');
+  assert.equal(keywordSearchResult('notanengine.com cats', templates), null);
+  assert.equal(keywordSearchResult('youtube.com cats', {}), null, 'missing template falls through');
+});
 
 test('resolveInput sends empty input to the New Tab page', () => {
   const result = resolveInput('   ');

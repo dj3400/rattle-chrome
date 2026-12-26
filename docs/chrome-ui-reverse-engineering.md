@@ -519,8 +519,9 @@ Not covered by automated tests:
   links to the tab strip, and pinned-tab drag behaviour are missing or simplified.
 - The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: history
   suggestions now use simple frecency scoring (match tier plus visit frequency/recency
-  decay, with an exact-host boost), but there are still no search-engine keywords, no
-  "what you typed" URL heuristics beyond `looksLikeHost`, and no rich entities.
+  decay, with an exact-host boost) and Chrome-style search-engine keywords
+  (`youtube.com cats` searches YouTube), but no "what you typed" URL heuristics
+  beyond `looksLikeHost` and no rich entities.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
