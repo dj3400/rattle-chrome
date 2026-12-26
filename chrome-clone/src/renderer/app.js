@@ -751,10 +751,17 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       const after = node.classList.contains('drop-after');
       completeTabDrop(tabId, after);
     });
-    node.addEventListener('dragend', () => {
+    node.addEventListener('dragend', (event) => {
       node.classList.remove('dragging');
       clearDropIndicators();
+      const wasDragging = draggedTabId;
       draggedTabId = null;
+      // Chrome tear-off: releasing the tab outside the strip (dropEffect
+      // 'none' — no drop target accepted it) moves it to a new window.
+      // Pinned tabs cannot be torn off.
+      if (wasDragging === tabId && event && event.dropEffect === 'none' && !tab.isPinned) {
+        api.command({ type: 'tab:detach', id: tabId });
+      }
     });
 
     syncTabNode(node, tab);
@@ -821,6 +828,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   }
 
   tabstrip.addEventListener('dragover', (event) => {
+    // Links dragged from<web>page content onto the strip open in a new tab.
+    if (!draggedTabId && event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('text/uri-list')) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'link';
+      return;
+    }
     if (!draggedTabId || event.target !== tabstrip) return;
     event.preventDefault();
     clearDropIndicators();
@@ -829,7 +842,16 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   });
 
   tabstrip.addEventListener('drop', (event) => {
-    if (!draggedTabId || event.target !== tabstrip) return;
+    if (!draggedTabId) {
+      const uriList = event.dataTransfer ? event.dataTransfer.getData('text/uri-list') : '';
+      const url = (uriList || (event.dataTransfer ? event.dataTransfer.getData('text/plain') : '')).split(/\r?\n/).filter((line) => line && !line.startsWith('#'))[0];
+      if (url && /^https?:\/\//i.test(url.trim())) {
+        event.preventDefault();
+        api.command({ type: 'tab:open-url', url: url.trim(), background: true });
+      }
+      return;
+    }
+    if (event.target !== tabstrip) return;
     event.preventDefault();
     const last = state.tabs[state.tabs.length - 1];
     if (last && last.id !== draggedTabId) completeTabDrop(last.id, true);
@@ -1079,6 +1101,28 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     omniboxInput.removeAttribute('aria-activedescendant');
   }
 
+  // Chrome-style inline autocomplete: when the top history/bookmark match's
+  // URL starts with what was typed, append the remainder as a selected
+  // suffix (typing "gith" shows "github.com" with "ub.com" selected).
+  let omniboxComposing = false;
+  function applyInlineCompletion(text) {
+    const typed = String(text || '').trim();
+    if (!typed || /\s/.test(typed) || omniboxComposing) return;
+    if (!omniboxFocused || document.activeElement !== omniboxInput) return;
+    if (omniboxInput.value !== typed) return;
+    if (omniboxInput.selectionStart !== typed.length || omniboxInput.selectionEnd !== typed.length) return;
+    for (const item of suggestionItems) {
+      if (item.type !== 'history' && item.type !== 'bookmark') continue;
+      const candidate = String(item.url || '').replace(/^https?:\/\//i, '').replace(/\/$/, '');
+      if (candidate.length > typed.length && candidate.toLowerCase().startsWith(typed.toLowerCase())) {
+        const completed = typed + candidate.slice(typed.length);
+        omniboxInput.value = completed;
+        try { omniboxInput.setSelectionRange(typed.length, completed.length); } catch { /* ignore */ }
+        return;
+      }
+    }
+  }
+
   async function requestSuggestions(text) {
     const seq = ++suggestionSeq;
     suggestionText = text;
@@ -1096,6 +1140,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     suggestionsStale = false;
     dropdownOpen = suggestionItems.length > 0;
     renderDropdown();
+    applyInlineCompletion(text);
     // Fetch Google's live suggestions after the local rows are already on
     // screen; debounce so fast typing issues one request instead of one per
     // keystroke. When they arrive, merge them without resetting the user's
@@ -1246,6 +1291,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     selectedSuggestion = 0;
     scheduleSuggestions(omniboxInput.value);
   });
+  omniboxInput.addEventListener('compositionstart', () => { omniboxComposing = true; });
+  omniboxInput.addEventListener('compositionend', () => { omniboxComposing = false; });
 
   omniboxInput.addEventListener('keydown', (event) => {
     const key = event.key;
@@ -1259,6 +1306,11 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         return;
       }
       event.preventDefault();
+      // Revert any inline completion suffix before moving the selection,
+      // matching Chrome (the input shows the typed text while browsing rows).
+      if (omniboxInput.selectionStart < omniboxInput.selectionEnd) {
+        omniboxInput.value = omniboxInput.value.slice(0, omniboxInput.selectionStart);
+      }
       const delta = key === 'ArrowDown' ? 1 : -1;
       selectedSuggestion = (selectedSuggestion + delta + suggestionItems.length) % suggestionItems.length;
       updateSelectedRow();

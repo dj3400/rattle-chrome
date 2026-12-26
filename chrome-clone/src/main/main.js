@@ -4686,7 +4686,7 @@ class BrowserWindowController {
     this.scheduleSessionSave();
   }
 
-  closeTab(id) {
+  closeTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
     const closedHistory = tab.wc ? snapshotNavigationHistory(tab.wc)
@@ -4713,7 +4713,7 @@ class BrowserWindowController {
       try { tab.wc.close(); } catch { /* ignore */ }
     }
 
-    if (tab.url && !this.incognito && !urlTools.isInternalUrl(tab.actualUrl)) {
+    if (options.recordClosed !== false && tab.url && !this.incognito && !urlTools.isInternalUrl(tab.actualUrl)) {
       const entry = { url: tab.url, title: tab.title };
       if (closedHistory) entry.history = closedHistory;
       this.closedTabs.unshift(entry);
@@ -4757,6 +4757,22 @@ class BrowserWindowController {
         });
       } catch { /* ignore */ }
     }
+  }
+
+  // Chrome tab tear-off: move the tab into a brand-new window, preserving
+  // its back/forward history. The live view is not carried across windows
+  // (Electron views cannot be reparented between BrowserWindows reliably),
+  // so the page reloads in the new window with its history stack intact.
+  detachTabToNewWindow(id) {
+    const tab = this.tabs.get(id);
+    if (!tab || tab.isPinned) return;
+    const url = tab.actualUrl || tab.targetUrl || tab.url;
+    if (!url) return;
+    const history = tab.wc ? snapshotNavigationHistory(tab.wc)
+      : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
+    const title = tab.title || '';
+    createBrowserWindowWithTab({ url, title, history, incognito: this.incognito });
+    this.closeTab(id, { recordClosed: false });
   }
 
   setPinned(id, pinned) {
@@ -7277,6 +7293,12 @@ class BrowserWindowController {
       case 'tab:move':
         this.moveTab(payload.id, payload.index);
         break;
+      case 'tab:detach':
+        this.detachTabToNewWindow(payload.id || this.activeTabId);
+        break;
+      case 'tab:open-url':
+        if (payload.url) this.createTab({ url: String(payload.url), activate: payload.background !== true, focusOmnibox: false });
+        break;
       case 'tab:reload':
         this.reloadTab(payload.id ? this.tabs.get(payload.id) : active);
         break;
@@ -7523,6 +7545,22 @@ function createBrowserWindowWithUrls(urls, options = {}) {
     };
     controller._originalBootstrap = originalBootstrap;
   }
+  return controller;
+}
+
+function createBrowserWindowWithTab({ url, title = '', history = null, incognito = false }) {
+  const controller = createBrowserWindow({ incognito, restore: false });
+  const cleanHistory = sanitizeSessionHistory(history, url);
+  controller.bootstrapTabs = () => {
+    if (controller.tabs.size > 0) return;
+    controller.createTab({
+      url,
+      title,
+      history: cleanHistory,
+      activate: true,
+      focusOmnibox: false,
+    });
+  };
   return controller;
 }
 

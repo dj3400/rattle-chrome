@@ -515,13 +515,18 @@ Not covered by automated tests:
 
 **Behavioural fidelity**
 
-- Tab compression is implemented down to 46 px before scrolling, but tab tear-off, dragging
-  links to the tab strip, and pinned-tab drag behaviour are missing or simplified.
+- Tab compression is implemented down to 46 px before scrolling. In-strip reorder,
+  pinned-region clamping, tear-off (drag the tab off the strip to move it into a new
+  window, preserving its history stack; the page reloads in the new window because
+  Electron views cannot be reparented between windows reliably) and dragging links
+  onto the tab strip (opens in a background tab) are implemented. Dragging a tab
+  between two existing windows is not (HTML5 drag does not cross BrowserWindows).
 - The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: history
   suggestions now use simple frecency scoring (match tier plus visit frequency/recency
   decay, with an exact-host boost) and Chrome-style search-engine keywords
-  (`youtube.com cats` searches YouTube), but no "what you typed" URL heuristics
-  beyond `looksLikeHost` and no rich entities.
+  (`youtube.com cats` searches YouTube) and Chrome-style inline autocomplete
+  (selected completion suffix from history/bookmarks), but no "what you typed"
+  URL heuristics beyond `looksLikeHost` and no rich entities.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build
