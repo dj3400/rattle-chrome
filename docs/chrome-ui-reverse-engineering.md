@@ -554,6 +554,10 @@ Not covered by automated tests:
   header inside the card, 36px rows (time, favicon, 12px/500 title, URL).
   Downloads rows likewise match: centered 680px column, 14px date headers,
   flat borderless 96px rows with 32px file icon and 13px title/sub.
+  Bookmarks manager rows likewise match: 56px toolbar with 22px/500 title
+  at x=67 and centered 692px search pill, no heading row above the list,
+  single-line 40px rows (16px favicon at +22, 13px title at +60, no URL
+  sub-line).
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

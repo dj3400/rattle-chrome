@@ -40,7 +40,7 @@
 .bm-layout {
   display: flex;
   align-items: flex-start;
-  min-height: calc(100vh - 64px);
+  min-height: calc(100vh - 56px);
 }
 
 .bm-sidebar {
@@ -186,4 +186,74 @@
   .bm-brand span:last-child {
     display: none;
   }
+}
+
+/* Chrome geometry measured on chrome://bookmarks (1264px viewport):
+   56px toolbar, 22px/500 title at x=67, centered 692x36 search pill with
+   12px/500 input; no heading row above the list (first card at y=80);
+   single-line 40px rows: 16px favicon at +22, title text at +60 (13px),
+   no URL sub-line. */
+.bm-top {
+  height: 56px;
+  padding: 0 24px 0 67px;
+}
+
+.bm-brand {
+  font-size: 22px;
+}
+
+.bm-brand-icon {
+  display: none;
+}
+
+.bm-search {
+  position: absolute;
+  left: calc(50% + 165px);
+  transform: translateX(-50%);
+  width: min(692px, 55%);
+  max-width: 692px;
+  height: 36px;
+  margin: 0;
+}
+
+.bm-search input {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bm-main {
+  padding: 24px 32px 64px 40px;
+  max-width: none;
+}
+
+.bm-main-head {
+  display: none;
+}
+
+.bm-main .card .row {
+  min-height: 40px;
+  padding: 0 12px 0 22px;
+  gap: 0;
+}
+
+.bm-main .card .row .favicon-icon {
+  width: 16px;
+  height: 16px;
+  margin: 0 22px 0 0;
+  flex: none;
+}
+
+.bm-main .card .row .favicon-icon img {
+  width: 16px;
+  height: 16px;
+}
+
+.bm-main .card .row-title {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.bm-main .card .row-sub {
+  display: none;
 }
