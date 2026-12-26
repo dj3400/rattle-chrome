@@ -503,10 +503,11 @@ Not covered by automated tests:
 
 **Visual fidelity**
 
-- Measured dimensions and colors match (§3.1), but the clone is not pixel-identical: the
-  New Tab logo/search sit 3–4 px higher than in the reference captures, many secondary
-  spacings and font metrics are approximations, icons are redrawn SVGs rather than Chrome's
-  icon assets, and hover/active/focus states are recreations.
+- Measured dimensions and colors match (§3.1), but the clone is not pixel-identical: many
+  secondary spacings and font metrics are approximations, icons are redrawn SVGs rather
+  than Chrome's icon assets, and hover/active/focus states are recreations. (The New Tab
+  logo/search geometry now matches measurement: logo graphic 270px wide at margin-top
+  142px, search box 746x48 at y=262 with a 16px input.)
 - Chrome's internal pages, menus and bubbles contain more items and more detailed layouts
   than the imitations here.
 - Dark-theme divider, incognito palette, error pages, tab-search panel, downloads bubble and

@@ -476,8 +476,8 @@ async function main() {
     assert(ntpInfo.logoSrc.includes('googlelogo_light'), 'dark theme uses white Google logo');
     assertEqual(ntpInfo.logoW, 270, 'logo width');
     assertEqual(ntpInfo.logoH, 92, 'logo height');
-    assertEqual(ntpInfo.searchW, 758, 'search field width');
-    assertEqual(ntpInfo.searchH, 46, 'search field height');
+    assertEqual(ntpInfo.searchW, 746, 'search field width');
+    assertEqual(ntpInfo.searchH, 48, 'search field height');
     assertEqual(ntpInfo.placeholder, 'Search Google or type a URL', 'search placeholder');
     assertEqual(ntpInfo.bg, 'rgb(60, 60, 60)', 'dark NTP background');
     assertEqual(ntpInfo.shortcuts.length, 2, 'two initial shortcut tiles (Web Store + Add shortcut)');
