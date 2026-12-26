@@ -682,6 +682,42 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     syncTabFavicon(node, tab);
   }
 
+  // --- Tab hover card (Chrome shows favicon + title + domain on hover) ---
+  let tabHoverTimer = null;
+  let tabHoverCard = null;
+  function hideTabHoverCard() {
+    if (tabHoverTimer) { clearTimeout(tabHoverTimer); tabHoverTimer = null; }
+    if (tabHoverCard) tabHoverCard.hidden = true;
+  }
+  function showTabHoverCard(tabId, anchorNode) {
+    tabHoverTimer = null;
+    if (!state || !anchorNode.isConnected) return;
+    const tab = (state.tabs || []).find((t) => t.id === tabId);
+    if (!tab || tab.id === state.activeTabId) return;
+    if (!tabHoverCard) {
+      tabHoverCard = el('div', 'tab-hover-card');
+      tabHoverCard.setAttribute('role', 'tooltip');
+      tabHoverCard.hidden = true;
+      document.body.appendChild(tabHoverCard);
+    }
+    const card = tabHoverCard;
+    card.textContent = '';
+    const icon = faviconFor(tab, 'tab-hover-favicon');
+    if (icon) card.appendChild(icon);
+    const texts = el('span', 'tab-hover-texts');
+    const titleText = tab.title || tab.url || '';
+    texts.appendChild(el('span', 'tab-hover-title', titleText));
+    const domain = hostOf(tab.actualUrl || tab.url || '');
+    if (domain && domain !== titleText) texts.appendChild(el('span', 'tab-hover-domain', domain));
+    card.appendChild(texts);
+    const rect = anchorNode.getBoundingClientRect();
+    card.hidden = false;
+    const cardWidth = card.offsetWidth || 300;
+    const left = Math.max(4, Math.min(rect.left, window.innerWidth - cardWidth - 4));
+    card.style.left = `${left}px`;
+    card.style.top = `${rect.bottom + 4}px`;
+  }
+
   function buildTabNode(tab) {
     const tabId = tab.id;
     const node = el('div', 'tab');
@@ -716,11 +752,19 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     }
 
     node.addEventListener('click', () => {
+      hideTabHoverCard();
       if (tabId !== state.activeTabId) {
         closePopups();
         api.command({ type: 'tab:activate', id: tabId });
       }
     });
+    // Chrome tab hover card: after a short hover on an inactive tab, show
+    // its favicon, title and domain below the tab.
+    node.addEventListener('mouseenter', () => {
+      hideTabHoverCard();
+      tabHoverTimer = setTimeout(() => showTabHoverCard(tabId, node), 600);
+    });
+    node.addEventListener('mouseleave', hideTabHoverCard);
     node.addEventListener('auxclick', (event) => {
       if (event.button === 1) {
         event.preventDefault();
@@ -732,6 +776,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       openTabContextMenu(tabId, event.clientX, event.clientY);
     });
     node.addEventListener('dragstart', (event) => {
+      hideTabHoverCard();
       draggedTabId = tabId;
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', tabId);

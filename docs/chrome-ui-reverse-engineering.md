@@ -524,7 +524,9 @@ Not covered by automated tests:
   drag (HTML5 drag never reaches another BrowserWindow); the drop position maps
   approximately to a tab index from the cursor's x fraction across the target
   window, and the target window shows no live drop indicator. Cross-incognito
-  drops fall back to tear-off into a new window of the source profile.
+  drops fall back to tear-off into a new window of the source profile. Tab hover
+  cards (favicon + title + domain after a 600 ms hover on an inactive tab) are
+  implemented without Chrome's live page thumbnail.
 - The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: history
   suggestions now use simple frecency scoring (match tier plus visit frequency/recency
   decay, with an exact-host boost) and Chrome-style search-engine keywords

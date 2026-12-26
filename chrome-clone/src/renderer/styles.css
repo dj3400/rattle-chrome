@@ -383,6 +383,61 @@ html[data-theme="dark"] .restore-prompt-btn:active {
   filter: brightness(0.95);
 }
 
+/* Chrome tab hover card (favicon + title + domain), shown after a short
+   hover on an inactive tab. */
+.tab-hover-card {
+  position: fixed;
+  z-index: 650;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 320px;
+  min-width: 180px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  color: var(--text, #202124);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28), 0 1px 4px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+
+.tab-hover-card .tab-hover-favicon {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+}
+
+.tab-hover-card .tab-hover-favicon img {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.tab-hover-texts {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tab-hover-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab-hover-domain {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-secondary, #5f6368);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tabstrip {
   height: 40px;
   display: flex;
