@@ -2254,10 +2254,13 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     downloadsBubble.textContent = '';
 
     const head = el('div', 'downloads-head');
-    head.appendChild(el('span', '', 'Downloads'));
-    const clear = el('button', 'download-link', 'Clear all');
+    head.appendChild(el('span', '', 'Recent download history'));
+    const clear = el('button', 'downloads-close', '');
     clear.type = 'button';
-    clear.addEventListener('click', () => api.command({ type: 'downloads:clear' }));
+    clear.title = 'Close';
+    clear.setAttribute('aria-label', 'Close downloads bubble');
+    clear.appendChild(svgIcon('i-close', 'icon icon-18'));
+    clear.addEventListener('click', () => closePopups());
     head.appendChild(clear);
     downloadsBubble.appendChild(head);
 
@@ -2269,7 +2272,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     for (const item of downloads.slice(0, 5)) {
       const row = el('div', 'download-row');
       const icon = el('span', 'download-icon');
-      icon.appendChild(svgIcon('i-download', 'icon icon-18'));
+      icon.appendChild(svgIcon('i-file', 'icon icon-18'));
       row.appendChild(icon);
 
       const meta = el('div', 'download-meta');
@@ -2280,7 +2283,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         name.addEventListener('click', () => api.command({ type: 'downloads:open', id: item.id }));
       }
       meta.appendChild(name);
-      meta.appendChild(el('div', 'download-status', downloadStatusText(item)));
+      const received = formatBytes(item.receivedBytes || 0);
+      meta.appendChild(el('div', 'download-status', `${received} • ${downloadStatusText(item)}`));
       if (item.state === 'progressing') {
         const progress = el('div', 'download-progress');
         const bar = el('i');
@@ -2291,31 +2295,13 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       }
       row.appendChild(meta);
 
-      const actions = el('div', 'download-actions');
-      if (item.state === 'completed') {
-        const openBtn = el('button', 'icon-btn');
-        openBtn.type = 'button';
-        openBtn.title = 'Show in folder';
-        openBtn.appendChild(svgIcon('i-folder', 'icon icon-18'));
-        openBtn.addEventListener('click', () => api.command({ type: 'downloads:show', id: item.id }));
-        actions.appendChild(openBtn);
-      }
-      const removeBtn = el('button', 'icon-btn');
-      removeBtn.type = 'button';
-      removeBtn.title = 'Remove from Chrome';
-      removeBtn.appendChild(svgIcon('i-close', 'icon icon-18'));
-      removeBtn.addEventListener('click', () => api.command({ type: 'downloads:remove', id: item.id }));
-      actions.appendChild(removeBtn);
-      row.appendChild(actions);
-
       downloadsBubble.appendChild(row);
     }
 
-    const footer = el('div', 'menu-separator');
-    downloadsBubble.appendChild(footer);
-    const more = el('div', 'menu-item');
-    more.appendChild(svgIcon('i-download', 'icon'));
-    more.appendChild(el('span', 'menu-label', 'More downloads'));
+    const more = el('button', 'downloads-more');
+    more.type = 'button';
+    more.appendChild(el('span', '', 'Full download history'));
+    more.appendChild(svgIcon('i-open-in-new', 'icon icon-18'));
     more.addEventListener('click', () => {
       closePopups();
       api.command({ type: 'nav:go', input: 'chrome://downloads/' });

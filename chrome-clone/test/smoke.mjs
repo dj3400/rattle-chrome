@@ -624,12 +624,12 @@ async function main() {
     assertEqual(fs.statSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt')).size, 24576, 'download file size matches Content-Length');
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#downloadsBtn').hidden`)) === false, { label: 'downloads button visible' });
     await shell.evaluate(`document.querySelector('#downloadsBtn').click()`);
-    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('#downloadsBubble .download-status')].some((node) => node.textContent === 'Done')`)) === true, { label: 'downloads bubble shows Done' });
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('#downloadsBubble .download-status')].some((node) => node.textContent.endsWith(' • Done'))`)) === true, { label: 'downloads bubble shows Done' });
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#downloadsBubble').hidden`)) === false, { label: 'downloads bubble open' });
     const bubble = await shell.evaluate(`(() => ({ names: [...document.querySelectorAll('#downloadsBubble .download-name')].map((n) => n.textContent), status: [...document.querySelectorAll('#downloadsBubble .download-status')].map((n) => n.textContent) }))()`);
     assertEqual(bubble.names[0], 'rattle-smoke.txt', 'downloads bubble lists file');
-    assertEqual(bubble.status[0], 'Done', 'download completed');
-    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#downloadsBubble .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'More downloads'); item.click(); return true; })()`);
+    assertEqual(bubble.status[0], '24.0 KB • Done', 'download completed with size and status');
+    await shell.evaluate(`(() => { const item = document.querySelector('#downloadsBubble .downloads-more'); if (!item || item.textContent.trim() !== 'Full download history') return false; item.click(); return true; })()`);
     const downloadsTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://downloads'), 'downloads target');
     const downloads = track(await connectTarget(downloadsTarget, 'downloads'));
     await waitFor(async () => (await downloads.evaluate(`document.body.innerText.includes('rattle-smoke.txt')`)) === true, { label: 'downloads page lists file' });
