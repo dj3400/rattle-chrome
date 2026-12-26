@@ -726,7 +726,16 @@ const SHIM_FILES = {
   // its compiled snapshot (the actual rules live in Electron's extension store).
   if (chromeApi.declarativeNetRequest) {
     const dnrBridge = globalThis.__rattleDnrBridge || null;
+    // Cache the last state provider result for this worker. Heavily bundled
+    // blockers expose 10k+ dynamic rules (10+ MB); re-reading and serializing
+    // them on every refresh request blocked the main process and extension
+    // worker during page loads. The cache is invalidated by the wrapped rule
+    // update methods below.
+    let dnrStateCache = null;
+    let dnrMetaCache = null;
     const notifyDnr = (kind, detail) => {
+      dnrStateCache = null;
+      dnrMetaCache = null;
       try {
         if (dnrBridge && typeof dnrBridge.notifyChanged === 'function') {
           dnrBridge.notifyChanged(kind, detail || null);
@@ -747,33 +756,84 @@ const SHIM_FILES = {
     };
     if (dnrBridge && typeof dnrBridge.registerStateProvider === 'function') {
       try {
-        dnrBridge.registerStateProvider(async () => {
-          const dnrApi = chromeApi.declarativeNetRequest;
-          const safe = async (fn, fallback) => { try { return await fn(); } catch { return fallback; } };
-          const enabled = await safe(() => dnrApi.getEnabledRulesets(), []);
-          const dynamicRules = await safe(() => dnrApi.getDynamicRules(), []);
-          const sessionRules = await safe(() => dnrApi.getSessionRules(), []);
-          let touched = false;
-          try {
-            if (chromeApi.storage && chromeApi.storage.local) {
-              const stored = await chromeApi.storage.local.get('__rattle_dnr_enabled_touched__');
-              touched = Boolean(stored && stored.__rattle_dnr_enabled_touched__);
-            }
-          } catch {}
-          const disabledByRuleset = {};
-          if (typeof dnrApi.getDisabledRuleIds === 'function') {
-            for (const id of (Array.isArray(enabled) ? enabled : [])) {
-              const ids = await safe(() => dnrApi.getDisabledRuleIds({ rulesetId: id }), []);
-              if (Array.isArray(ids) && ids.length) disabledByRuleset[id] = ids;
-            }
+        const base64UrlBytes = (bytes) => {
+          const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+          let out = '';
+          for (let i = 0; i < bytes.length; i += 3) {
+            const b0 = bytes[i];
+            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+            const n = (b0 << 16) | (b1 << 8) | b2;
+            out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63];
+            if (i + 1 < bytes.length) out += chars[(n >> 6) & 63];
+            if (i + 2 < bytes.length) out += chars[n & 63];
           }
-          return {
-            enabled: Array.isArray(enabled) ? enabled : [],
-            dynamicRules: Array.isArray(dynamicRules) ? dynamicRules : [],
-            sessionRules: Array.isArray(sessionRules) ? sessionRules : [],
-            touched,
-            disabledByRuleset,
-          };
+          return out;
+        };
+        // SHA-1 over the serialized rules with the same framing as the main
+        // process's runtimeRulesFingerprint(). The worker computes it off the
+        // browser main thread, so waking a 10k-rule blocker no longer ships
+        // 10+ MB of rules to the main process or blocks it while hashing when
+        // nothing changed.
+        const fingerprintRules = async (kind, rules) => {
+          if (!Array.isArray(rules) || rules.length === 0) return '';
+          try {
+            const subtle = globalThis.crypto && globalThis.crypto.subtle;
+            if (!subtle || typeof subtle.digest !== 'function' || typeof TextEncoder !== 'function') return '';
+            const payload = JSON.stringify(rules);
+            const data = new TextEncoder().encode(kind + ':' + rules.length + ':' + payload);
+            const digest = await subtle.digest('SHA-1', data);
+            return kind + ':' + rules.length + ':' + base64UrlBytes(new Uint8Array(digest));
+          } catch {
+            return '';
+          }
+        };
+        dnrBridge.registerStateProvider(async (options) => {
+          if (!dnrStateCache) {
+            const dnrApi = chromeApi.declarativeNetRequest;
+            const safe = async (fn, fallback) => { try { return await fn(); } catch { return fallback; } };
+            const enabled = await safe(() => dnrApi.getEnabledRulesets(), []);
+            const dynamicRules = await safe(() => dnrApi.getDynamicRules(), []);
+            const sessionRules = await safe(() => dnrApi.getSessionRules(), []);
+            let touched = false;
+            try {
+              if (chromeApi.storage && chromeApi.storage.local) {
+                const stored = await chromeApi.storage.local.get('__rattle_dnr_enabled_touched__');
+                touched = Boolean(stored && stored.__rattle_dnr_enabled_touched__);
+              }
+            } catch {}
+            const disabledByRuleset = {};
+            if (typeof dnrApi.getDisabledRuleIds === 'function') {
+              for (const id of (Array.isArray(enabled) ? enabled : [])) {
+                const ids = await safe(() => dnrApi.getDisabledRuleIds({ rulesetId: id }), []);
+                if (Array.isArray(ids) && ids.length) disabledByRuleset[id] = ids;
+              }
+            }
+            dnrStateCache = {
+              enabled: Array.isArray(enabled) ? enabled : [],
+              dynamicRules: Array.isArray(dynamicRules) ? dynamicRules : [],
+              sessionRules: Array.isArray(sessionRules) ? sessionRules : [],
+              touched,
+              disabledByRuleset,
+            };
+            dnrMetaCache = null;
+          }
+          if (options && options.full === true) return dnrStateCache;
+          if (!dnrMetaCache) {
+            const dynamicFingerprint = await fingerprintRules('dynamic', dnrStateCache.dynamicRules);
+            const sessionFingerprint = await fingerprintRules('session', dnrStateCache.sessionRules);
+            dnrMetaCache = {
+              meta: true,
+              enabled: dnrStateCache.enabled,
+              disabledByRuleset: dnrStateCache.disabledByRuleset,
+              touched: dnrStateCache.touched,
+              dynamicCount: dnrStateCache.dynamicRules.length,
+              sessionCount: dnrStateCache.sessionRules.length,
+              dynamicFingerprint,
+              sessionFingerprint,
+            };
+          }
+          return dnrMetaCache;
         });
       } catch {}
     }

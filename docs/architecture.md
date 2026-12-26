@@ -65,9 +65,12 @@ data) is implemented in the files listed below.
   entry therefore survives without a renderer process.
 - **Memory Saver.** `maybeDiscardBackgroundTabs()` runs on a timer (20 s default). It discards
   background tabs that have been idle for at least 2 minutes, and when the sum of
-  `app.getAppMetrics()` private bytes exceeds the 560 MB soft budget it discards older idle
-  background tabs (at most two per sweep, never the active, audible, error-page or Safe Browsing
-  tab, and never while find is open). Before `wc.close()`, up to 40 navigation-history entries
+  `app.getAppMetrics()` private bytes exceeds the soft budget it discards older idle background
+  tabs (at most two per sweep, never the active, audible, error-page or Safe Browsing tab, and
+  never while find is open). Since pass 20 the soft budget is adaptive: `8%` of `os.totalmem()`,
+  floored at 640 MB and capped at 1.5 GB (1.5 GB on a 32 GB machine; the old fixed 560 MB cap
+  caused constant background-tab discard/reload churn). Pressure eviction also requires 30 s of
+  inactivity instead of 10 s. Before `wc.close()`, up to 40 navigation-history entries
   (URL + title only; `pageState` blobs are dropped) are saved on `tab.discardedHistory`;
   activating the tab calls `navigationHistory.restore()` (falling back to `loadURL()`), so
   back/forward state survives sleeping. The constants and env overrides are
@@ -1450,3 +1453,80 @@ trusted key event.
 - Remaining limits are listed in `README.md` (save JSON stringify ~1 ms/save on main thread,
   frame-only response `modifyHeaders`, blocking autoplay IPC, full arrays per internal page
   version change).
+
+## Optimization pass 19 — loading-hitch diagnostics and fixes
+
+### DNR worker metadata protocol (`src/main/dnr-engine.js`, `src/main/extension-compat.js`)
+
+- `runtimeRulesFingerprint(kind, rules)` uses native `crypto.createHash('sha1')` over the
+  serialized rule array (`kind:count:sha1-base64url`). On the real Ad Block Ghost ruleset
+  (10,873 rules / 11.79 MB JSON) this takes ~36 ms warm instead of ~179 ms with the old JS
+  character loop.
+- The service-worker shim's state provider computes the same framed SHA-1 for dynamic and
+  session rules with WebCrypto `crypto.subtle.digest('SHA-1', ...)` in the extension worker,
+  caching the full state and metadata until a wrapped DNR update invalidates them. Empty rule
+  arrays produce `''` so they compare equal to an extension with no runtime rules.
+- `queryWorkerState(ext)` asks for metadata first (`{ options: { full: false } }`). If the
+  dynamic and session fingerprints equal `ext.dynamicFingerprint` / `ext.sessionFingerprint`,
+  `refreshExtension()` only updates enabled/disabled ruleset metadata and static rulesets — it
+  never transfers the 10+ MB rule arrays or hashes on the main thread. On a fingerprint change
+  it requests `{ full: true }`, compiles the runtime ruleset, and records the fingerprint.
+  Older/bridge state providers that ignore options still return full arrays and continue to work.
+
+### Deferred heavy extension runtime (`src/main/main.js`)
+
+- Heavy blockers (`extensionStartupWeight(ext) >= 100`, currently AdGuard AdBlocker and Ad Block
+  Ghost) are pre-registered with the DNR engine from disk at startup, keeping network filtering
+  active without `loadExtension`.
+- First navigation no longer calls `ensureHeavyExtensionsLoaded('navigation')`; only explicit
+  `chrome-extension://` heavy-target navigations and extension action/options UI calls wait for
+  the heavy runtime. Pass 19 scheduled a 4 s idle auto-load from `did-stop-loading`; pass 20
+  removed that because booting both workers still produced 150–200 ms main-thread stalls while
+  the user was browsing (and the startup New Tab often finished before the controller existed).
+  Now the heavy runtime loads only when a window fires `blur` or `minimize` (timer 1.5 s,
+  cancelled by navigation, skipped/retried while a tab is loading) or when its extension UI is
+  opened; idle-triggered loads load the two blockers 1.2 s apart instead of concurrently. DNR
+  static and persisted dynamic rules remain active from launch regardless.
+- Light extensions still restore at startup; the controller exposes `loading`/`ready` states so
+  idle loading only happens once.
+
+### Cache cleanup and taskbar tasks (`src/main/main.js`)
+
+- `directorySizeBytes()` / `cleanupProfileCaches()` are async (`fs.promises.readdir/stat/rm`) and
+  scheduled at 6.5 s. Cache budget is 192 MB (Chromium's `disk-cache-size` is 128 MB plus index
+  overhead; the old 128 MB cap wiped the normal 143.6 MB warm cache every launch), Code Cache
+  192 MB, GPUCache 32 MB.
+- `registerUserTasks()` is called once via `scheduleUserTasks(15000)` and rescheduled every 4 s
+  while any tab is loading, avoiding the ~70–94 ms Windows shell call during early browsing.
+- Optional diagnostics: `RATTLE_HITCH_DEBUG=1` appends guarded timing records to
+  `<userData>/hitch-debug.log`; `test-output/probe-hitch.mjs` supports `PROFILE_MAIN`,
+  `PROFILE_DELTAS`, `MAIN_SLOW` and `TRACE_EMIT`.
+
+### Verified outcomes (pass 19)
+
+- Unit **122/122**, smoke **58/58**; packaged real-profile probe: Google wall 756 ms / load
+  396 ms / mainLag max 13 ms; YouTube wall 2,829 ms / nav 1,033 ms / mainLag max 14 ms; Netflix
+  mainLag max 15 ms; shell rAF gaps ≥ 34 ms = 0; worker meta fingerprint matched persisted
+  `dynamic:10873:qCHAgsea4c-yQrHfo3qOLgoyh6Q` with no full-rule transfer.
+- Packaged/signed build: 310.9 MB / 21 files, `app.asar` 1.22 MB, exe 239.47 MB, VMP valid
+  1300 days, app reopened.
+
+### Verified outcomes (pass 20)
+
+- Unit **122/122**, smoke **58/58**.
+- Packaged full live-profile copy probe (Chrome sync, threat feed, cache cleanup, Widevine
+  enabled; 11-tab restored-session active click test: `did-navigate` ~0.1 s, `did-finish-load`
+  ~1.6 s after click): Google wall 768 ms / load 403 ms / mainLag max 13 ms; YouTube wall
+  1,477 ms / load 1,067 ms / max 13 ms; Netflix wall 2,014 ms / load 1,656 ms / max 14 ms;
+  warm Google wall 668 ms / load 311 ms / max 15 ms; shell rAF gaps >= 34 ms = 0. A 10 s page
+  load was not reproduced in the copy probe.
+- 9.5 s idle tail mainLag max 74 ms (one sync/GC event); previous heavy-worker idle boot spikes
+  of 156/208 ms are gone because heavy blockers no longer auto-load during active browsing.
+- Memory Saver soft budget is now adaptive (8% of RAM, 640 MB floor, 1.5 GB cap; 30 s minimum
+  age for pressure eviction) instead of a fixed 560 MB; prevents discard/reload churn on a
+  32 GB machine while idle tabs still sleep after 2 minutes.
+- Packaged/signed build: 310.9 MB / 21 files, `app.asar` 1.23 MB, exe 239.47 MB, VMP valid
+  1300 days, app reopened (11 processes / ~650 MB private / ~1,202 MB working set).
+- Honest limits: YouTube/Netflix still need ~1.5–2.3 s wall / ~1.1–1.9 s load in the probe;
+  heavy blocker cosmetic filters only boot on blur/minimize or extension UI; no 10 s load
+  reproduced; no literal 10x/185x/8x claims.

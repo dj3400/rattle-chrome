@@ -11,6 +11,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { BrowserWindow, ipcMain, app } = require('electron');
 const dnr = require('./dnr-filter');
 
@@ -37,9 +38,16 @@ const DNR_PERMISSIONS = new Set([
 ]);
 
 const DEBUG = process.env.RATTLE_DNR_DEBUG === '1';
+const HITCH_DEBUG = process.env.RATTLE_HITCH_DEBUG === '1';
 function debugLog(...args) {
   if (!DEBUG) return;
   try { console.log('[adblock:debug]', ...args); } catch { /* ignore */ }
+}
+function hitchLogDnr(event, data) {
+  if (process.env.RATTLE_HITCH_DEBUG !== '1') return;
+  try {
+    fs.appendFileSync(path.join(app.getPath('userData'), 'hitch-debug.log'), `${(performance.now() / 1000).toFixed(3)} ${event} ${JSON.stringify(data)}\n`);
+  } catch { /* debug only */ }
 }
 
 function delay(ms) {
@@ -83,24 +91,32 @@ function pageUrlFor(runtimeId, relPath) {
 
 function runtimeRulesFingerprint(kind, rules) {
   if (!Array.isArray(rules)) return '';
-  let hash = 2166136261;
-  const feed = (text) => {
-    for (let i = 0; i < text.length; i += 1) {
-      hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
-    }
-  };
-  feed(kind);
-  feed(`:${rules.length}:`);
   // Hash the actual rule contents (filters, domains, headers, redirect targets),
   // not only field lengths, so an edited rule with the same shape always
-  // invalidates the compiled snapshot.
-  for (let i = 0; i < rules.length; i += 1) {
-    const rule = rules[i];
-    if (!rule || typeof rule !== 'object') { feed('null;'); continue; }
-    try { feed(JSON.stringify(rule)); } catch { feed(`${rule.id || ''};`); }
-    feed(';');
+  // invalidates the compiled snapshot. Use native crypto over the serialized
+  // rule array: blocking the main process with a JS character loop over a
+  // heavy blocker's 10k+ rules (10+ MB) used to freeze the UI for ~200-300 ms
+  // whenever the extension service worker woke up.
+  let payload;
+  try {
+    payload = JSON.stringify(rules);
+  } catch {
+    const parts = new Array(rules.length);
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || typeof rule !== 'object') { parts[i] = 'null'; continue; }
+      try { parts[i] = JSON.stringify(rule); } catch { parts[i] = String(rule.id || ''); }
+    }
+    payload = parts.join(';');
   }
-  return `${kind}:${rules.length}:${hash}`;
+  const digest = crypto.createHash('sha1')
+    .update(String(kind))
+    .update(':')
+    .update(String(rules.length))
+    .update(':')
+    .update(payload)
+    .digest('base64url');
+  return `${kind}:${rules.length}:${digest}`;
 }
 
 class DnrEngine {
@@ -480,7 +496,7 @@ class DnrEngine {
     });
   }
 
-  async sendWorkerQuery(ext, timeoutMs) {
+  async sendWorkerQuery(ext, timeoutMs, options) {
     const state = ext.workerState || this.workerStateByRuntime.get(ext.runtimeId);
     if (!state || !state.worker) return undefined;
     const id = state.nextId;
@@ -498,14 +514,14 @@ class DnrEngine {
       if (timer.unref) timer.unref();
       state.pending.set(id, finish);
       try {
-        state.worker.send('rattle-dnr-query', { id });
+        state.worker.send('rattle-dnr-query', { id, options: options || {} });
       } catch {
         finish(undefined);
       }
     });
   }
 
-  async queryWorkerState(ext) {
+  async queryWorkerState(ext, options) {
     if (!ext.manifest || !ext.manifest.background || typeof ext.manifest.background.service_worker !== 'string') return null;
     if (ext.workerBroken) return null;
     const booting = Date.now() - (ext.loadedAt || 0) < DNR_WORKER_PENDING_WINDOW_MS;
@@ -518,9 +534,9 @@ class DnrEngine {
     const maxAttempts = booting ? 2 : 5;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (!this.workerStateByRuntime.has(ext.runtimeId)) return booting ? DNR_WORKER_PENDING : null;
-      const result = await this.sendWorkerQuery(ext, 1200);
+      const result = await this.sendWorkerQuery(ext, 1200, options);
       this.stats.workerQueries += 1;
-      debugLog('worker query', ext.id, 'attempt', attempt, result === undefined ? 'timeout' : result === null ? 'null' : result && result.error ? `error ${result.error}` : `enabled=${(result.enabled || []).length} dynamic=${(result.dynamicRules || []).length} session=${(result.sessionRules || []).length}`);
+      debugLog('worker query', ext.id, 'attempt', attempt, result === undefined ? 'timeout' : result === null ? 'null' : result && result.error ? `error ${result.error}` : `enabled=${(result.enabled || []).length} dynamic=${Array.isArray(result.dynamicRules) ? result.dynamicRules.length : (result.dynamicCount || 0)} session=${Array.isArray(result.sessionRules) ? result.sessionRules.length : (result.sessionCount || 0)} meta=${Boolean(result.meta)}`);
       if (result && !result.error) return result;
       if (result !== undefined && result !== null && result.error) return null;
       if (!this.workerStateByRuntime.has(ext.runtimeId)) return booting ? DNR_WORKER_PENDING : null;
@@ -1001,20 +1017,26 @@ class DnrEngine {
     try {
       const full = path.join(ext.dir, resource.path);
       if (!fs.existsSync(full)) return null;
+      const tRead = HITCH_DEBUG ? performance.now() : 0;
       const source = await fs.promises.readFile(full, 'utf8');
+      if (HITCH_DEBUG) hitchLogDnr('staticRead', { id: ext.id, resource: resource.id, bytes: source.length, ms: Math.round(performance.now() - tRead) });
       if (!this.extensions.has(ext.runtimeId)) return null;
       if (source.length > 1024 * 1024) {
         heavy = true;
         this.beginHeavyCompile();
       }
+      const tParse = HITCH_DEBUG ? performance.now() : 0;
       const raw = JSON.parse(source);
+      if (HITCH_DEBUG) hitchLogDnr('staticParse', { id: ext.id, resource: resource.id, count: Array.isArray(raw) ? raw.length : 0, ms: Math.round(performance.now() - tParse) });
       let rules = raw;
       if (disabledIds && disabledIds.size) rules = raw.filter((rule) => !rule || !disabledIds.has(rule.id));
+      const tCompile = HITCH_DEBUG ? performance.now() : 0;
       const compiled = await dnr.compileRuleSetAsync(rules, {
         extensionId: ext.id,
         runtimeId: ext.runtimeId,
         source: `static:${resource.id}`,
       }, { sliceMs: 10 });
+      if (HITCH_DEBUG) hitchLogDnr('staticCompile', { id: ext.id, resource: resource.id, ms: Math.round(performance.now() - tCompile), total: Math.round(performance.now() - startedAt) });
       compiled.fingerprint = fingerprint || '';
       compiled.sourceKind = 'static';
       compiled.rulesetId = resource.id;
@@ -1032,6 +1054,7 @@ class DnrEngine {
   async compileRuntimeRuleset(ext, kind, rawRules, fingerprint) {
     if (!Array.isArray(rawRules) || rawRules.length === 0) return null;
     const startedAt = Date.now();
+    hitchLogDnr('runtimeCompileStart', { id: ext.id, kind, count: rawRules.length });
     const heavy = rawRules.length > 2000;
     if (heavy) this.beginHeavyCompile();
     try {
@@ -1143,6 +1166,8 @@ class DnrEngine {
       return;
     }
     ext.refreshRunning = true;
+    const tRefresh = HITCH_DEBUG ? performance.now() : 0;
+    hitchLogDnr('refreshStart', { id: ext.id });
     try {
       if (ext.dormant && ext.workerBroken && !ext.enabledRulesetsTouched) return;
       // Activate manifest-default static rulesets immediately; ads should not
@@ -1204,25 +1229,64 @@ class DnrEngine {
       }
       await this.syncStaticRuleSets(ext);
       if (!this.extensions.has(ext.runtimeId)) return;
-      const dynamicFingerprint = runtimeRulesFingerprint('dynamic', state.dynamicRules);
-      if (state.dynamicRules && state.dynamicRules.length) {
-        if (!ext.dynamicRuleSet || ext.dynamicFingerprint !== dynamicFingerprint) {
-          ext.dynamicRuleSet = await this.compileRuntimeRuleset(ext, 'dynamic', state.dynamicRules, dynamicFingerprint);
-          ext.dynamicFingerprint = dynamicFingerprint;
+      const hasInlineRules = Array.isArray(state.dynamicRules) || Array.isArray(state.sessionRules);
+      const metaDynamic = typeof state.dynamicFingerprint === 'string' ? state.dynamicFingerprint : null;
+      const metaSession = typeof state.sessionFingerprint === 'string' ? state.sessionFingerprint : null;
+      if (!hasInlineRules) {
+        // New worker shims answer with a tiny metadata payload (fingerprints
+        // computed off the main thread). Only pull the full 10+ MB rule arrays
+        // when something actually changed; an unchanged wake-up costs almost
+        // nothing and cannot hitch the page load.
+        const dynamicSame = metaDynamic !== null && metaDynamic === (ext.dynamicFingerprint || '');
+        const sessionSame = metaSession !== null && metaSession === (ext.sessionFingerprint || '');
+        hitchLogDnr('dnrMeta', { id: ext.id, meta: Boolean(state.meta), dynamicSame, sessionSame, metaDynamic, metaSession, existingDynamic: ext.dynamicFingerprint || '', existingSession: ext.sessionFingerprint || '', dynamicCount: state.dynamicCount, sessionCount: state.sessionCount });
+        if (!dynamicSame || !sessionSame) {
+          const tFull = performance.now();
+          const fullState = await this.queryWorkerState(ext, { full: true });
+          hitchLogDnr('dnrFullQuery', { id: ext.id, ms: Math.round(performance.now() - tFull), hasDynamic: Boolean(fullState && Array.isArray(fullState.dynamicRules)), hasSession: Boolean(fullState && Array.isArray(fullState.sessionRules)) });
+          if (fullState === DNR_WORKER_PENDING) {
+            this.scheduleRefresh(ext, 1600);
+            return;
+          }
+          if (!fullState || fullState.error) return;
+          state = fullState;
         }
-      } else {
-        ext.dynamicRuleSet = null;
-        ext.dynamicFingerprint = '';
       }
-      const sessionFingerprint = runtimeRulesFingerprint('session', state.sessionRules);
-      if (state.sessionRules && state.sessionRules.length) {
-        if (!ext.sessionRuleSet || ext.sessionFingerprint !== sessionFingerprint) {
-          ext.sessionRuleSet = await this.compileRuntimeRuleset(ext, 'session', state.sessionRules, sessionFingerprint);
-          ext.sessionFingerprint = sessionFingerprint;
+      if (Array.isArray(state.dynamicRules) || Array.isArray(state.sessionRules)) {
+        const dynamicRules = Array.isArray(state.dynamicRules) ? state.dynamicRules : [];
+        const tFp = performance.now();
+        const dynamicFingerprint = dynamicRules.length
+          ? (typeof state.dynamicFingerprint === 'string' && state.dynamicFingerprint
+            ? state.dynamicFingerprint
+            : runtimeRulesFingerprint('dynamic', dynamicRules))
+          : '';
+        hitchLogDnr('dnrFingerprint', { id: ext.id, kind: 'dynamic', count: dynamicRules.length, ms: Math.round(performance.now() - tFp) });
+        if (dynamicRules.length) {
+          if (!ext.dynamicRuleSet || ext.dynamicFingerprint !== dynamicFingerprint) {
+            ext.dynamicRuleSet = await this.compileRuntimeRuleset(ext, 'dynamic', dynamicRules, dynamicFingerprint);
+            ext.dynamicFingerprint = dynamicFingerprint;
+          }
+        } else {
+          ext.dynamicRuleSet = null;
+          ext.dynamicFingerprint = '';
         }
-      } else {
-        ext.sessionRuleSet = null;
-        ext.sessionFingerprint = '';
+        const sessionRules = Array.isArray(state.sessionRules) ? state.sessionRules : [];
+        const tFpS = performance.now();
+        const sessionFingerprint = sessionRules.length
+          ? (typeof state.sessionFingerprint === 'string' && state.sessionFingerprint
+            ? state.sessionFingerprint
+            : runtimeRulesFingerprint('session', sessionRules))
+          : '';
+        hitchLogDnr('dnrFingerprint', { id: ext.id, kind: 'session', count: sessionRules.length, ms: Math.round(performance.now() - tFpS) });
+        if (sessionRules.length) {
+          if (!ext.sessionRuleSet || ext.sessionFingerprint !== sessionFingerprint) {
+            ext.sessionRuleSet = await this.compileRuntimeRuleset(ext, 'session', sessionRules, sessionFingerprint);
+            ext.sessionFingerprint = sessionFingerprint;
+          }
+        } else {
+          ext.sessionRuleSet = null;
+          ext.sessionFingerprint = '';
+        }
       }
       this.rebuildActive(ext);
       ext.compiledReady = true;
@@ -1238,6 +1302,7 @@ class DnrEngine {
       }
     } finally {
       ext.refreshRunning = false;
+      if (HITCH_DEBUG) hitchLogDnr('refreshDone', { id: ext.id, ms: Math.round(performance.now() - tRefresh), again: Boolean(ext.refreshAgain) });
       if (ext.refreshAgain) {
         ext.refreshAgain = false;
         this.scheduleRefresh(ext, 80);

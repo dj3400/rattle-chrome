@@ -51,6 +51,13 @@ const getExtensionCompat = () => _extensionCompat || (_extensionCompat = require
 // ---------------------------------------------------------------------------
 
 const APP_ROOT = path.join(__dirname, '..', '..');
+const HITCH_DEBUG = process.env.RATTLE_HITCH_DEBUG === '1';
+function hitchLog(event, data) {
+  if (!HITCH_DEBUG) return;
+  try {
+    fs.appendFileSync(path.join(app.getPath('userData'), 'hitch-debug.log'), `${(performance.now() / 1000).toFixed(3)} ${event} ${JSON.stringify(data)}\n`);
+  } catch { /* debug only */ }
+}
 const ASSETS_DIR = path.join(APP_ROOT, 'assets');
 const PAGES_DIR = path.join(APP_ROOT, 'src', 'pages');
 const RENDERER_DIR = path.join(APP_ROOT, 'src', 'renderer');
@@ -183,7 +190,21 @@ const BOOKMARKS_BAR_HEIGHT = 34;
 // sooner when total private memory exceeds the soft budget.
 const TAB_DISCARD_IDLE_MS = Math.max(15000, Number(process.env.RATTLE_TAB_DISCARD_MS) || 120000);
 const TAB_MEMORY_SWEEP_MS = Math.max(1000, Number(process.env.RATTLE_MEMORY_SWEEP_MS) || 20000);
-const TAB_MEMORY_PRESSURE_BYTES = Math.max(128 * 1024 * 1024, Number(process.env.RATTLE_TAB_MEMORY_LIMIT_MB) * 1024 * 1024 || 560 * 1024 * 1024);
+// Scale the soft memory budget with installed RAM instead of discarding tabs
+// at a fixed 560 MB forever. On a 32 GB machine a 560 MB cap made Memory Saver
+// reload every background tab during normal browsing (the tab-switch reload
+// looked like a slow page load); 8% of RAM capped at 1.5 GB still keeps Rattle
+// lighter than Chrome while leaving enough headroom to keep recent tabs warm.
+const TAB_MEMORY_PRESSURE_BYTES = (() => {
+  const overrideMb = Number(process.env.RATTLE_TAB_MEMORY_LIMIT_MB);
+  if (Number.isFinite(overrideMb) && overrideMb > 0) {
+    return Math.max(128 * 1024 * 1024, overrideMb * 1024 * 1024);
+  }
+  let totalBytes = 0;
+  try { totalBytes = os.totalmem(); } catch { totalBytes = 0; }
+  const adaptive = totalBytes > 0 ? Math.round(totalBytes * 0.08) : 560 * 1024 * 1024;
+  return Math.max(640 * 1024 * 1024, Math.min(1536 * 1024 * 1024, adaptive));
+})();
 
 const INTERNAL_PAGE_FILES = {
   newtab: 'newtab.html',
@@ -771,19 +792,38 @@ async function injectRegisteredContentScripts(controller, tab, url, trigger = 'i
       try {
         const target = { tabId: tabKey, allFrames: script.allFrames };
         if (script.css.length) {
+          const tCss = HITCH_DEBUG ? performance.now() : 0;
           const css = readExtensionInjectionFiles(runtimeId, script.css).join('\n');
           if (css) {
-            if (wc.mainFrame) await promiseWithTimeout(wc.insertCSS(css, { cssOrigin: 'user' }), 2000, null);
+            if (wc.mainFrame) {
+              const callStart = HITCH_DEBUG ? performance.now() : 0;
+              const call = wc.insertCSS(css, { cssOrigin: 'user' });
+              if (HITCH_DEBUG) {
+                const callMs = performance.now() - callStart;
+                if (callMs >= 8) hitchLog('injectCssCall', { runtimeId, bytes: css.length, callMs: Math.round(callMs), readMs: Math.round(callStart - tCss) });
+              }
+              await promiseWithTimeout(call, 2000, null);
+            }
           }
         }
         if (script.js.length) {
+          const tRead = HITCH_DEBUG ? performance.now() : 0;
           const code = readExtensionInjectionFiles(runtimeId, script.js).join('\n;\n');
           if (code) {
+            const readMs = HITCH_DEBUG ? performance.now() - tRead : 0;
             const frames = framesForExtensionInjection(wc, target);
             for (const frame of frames) {
               // Content-script injection is not a page user gesture: never pass
               // userGesture=true here, or pages get a false userActivation flag.
-              try { await promiseWithTimeout(frame.executeJavaScript(code), 2500, undefined); } catch { /* frame gone */ }
+              try {
+                const callStart = HITCH_DEBUG ? performance.now() : 0;
+                const pending = frame.executeJavaScript(code);
+                const callMs = HITCH_DEBUG ? performance.now() - callStart : 0;
+                if (HITCH_DEBUG && (callMs >= 8 || readMs >= 8)) {
+                  hitchLog('injectJsCall', { runtimeId, trigger, bytes: code.length, callMs: Math.round(callMs), readMs: Math.round(readMs) });
+                }
+                await promiseWithTimeout(pending, 2500, undefined);
+              } catch { /* frame gone */ }
             }
           }
         }
@@ -1358,10 +1398,15 @@ function isDefaultBrowser() {
   const now = Date.now();
   if (now - defaultBrowserCheckedAt < 2000) return defaultBrowserCached;
   let value = false;
+  const t0 = HITCH_DEBUG ? performance.now() : 0;
   try {
     value = app.isDefaultProtocolClient('http') && app.isDefaultProtocolClient('https');
   } catch {
     value = false;
+  }
+  if (HITCH_DEBUG) {
+    const ms = performance.now() - t0;
+    if (ms >= 5) hitchLog('isDefaultBrowser', { ms: Math.round(ms), value });
   }
   defaultBrowserCheckedAt = now;
   defaultBrowserCached = value;
@@ -2234,11 +2279,13 @@ function storeFaviconData(host, dataUrl) {
 }
 
 async function fetchFaviconAsDataUrl(url) {
+  const tFetch = HITCH_DEBUG ? performance.now() : 0;
   try {
     const response = await net.fetch(url, {
       signal: AbortSignal.timeout(4000),
       headers: { 'User-Agent': userAgentForSession() },
     });
+    if (HITCH_DEBUG) hitchLog('faviconFetchHeaders', { url: String(url).slice(0, 70), ms: Math.round(performance.now() - tFetch), ok: response.ok });
     if (!response.ok) return null;
     const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (!/^image\/(png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml)$/.test(type)) return null;
@@ -2281,6 +2328,7 @@ function cacheFaviconFromPage(pageUrl, faviconUrl) {
   // The site already has a cached real icon: skip re-downloading it on every
   // visit (keeps page loads lighter and avoids needless profile writes).
   if (store.data.favicons && store.data.favicons[host]) return;
+  if (HITCH_DEBUG) hitchLog('cacheFaviconFromPage', { host, favicon: String(faviconUrl).slice(0, 70) });
   if (/^data:image\//i.test(faviconUrl)) {
     storeFaviconData(host, faviconUrl);
     return;
@@ -2316,8 +2364,18 @@ function ensureSiteFavicon(pageUrl) {
     return Promise.resolve(null);
   }
   if (!/^https?:/i.test(origin)) return Promise.resolve(null);
+  const tFav = HITCH_DEBUG ? performance.now() : 0;
   const task = fetchFaviconAsDataUrl(`${origin}/favicon.ico`)
-    .then((data) => { if (data && storeFaviconData(host, data)) return data; return data || null; })
+    .then((data) => {
+      const t0 = HITCH_DEBUG ? performance.now() : 0;
+      const stored = data && storeFaviconData(host, data);
+      if (HITCH_DEBUG) {
+        const ms = performance.now() - t0;
+        if (ms >= 5 || performance.now() - tFav >= 200) hitchLog('faviconFetchDone', { host, ms: Math.round(ms), total: Math.round(performance.now() - tFav), stored, bytes: data ? data.length : 0 });
+      }
+      if (stored) return data;
+      return data || null;
+    })
     .catch(() => null)
     .finally(() => faviconInFlight.delete(host));
   faviconInFlight.set(host, task);
@@ -2385,6 +2443,7 @@ async function refreshGoogleAccount() {
   if (!store) return null;
   if (accountRefreshInFlight) return accountRefreshInFlight;
   accountRefreshInFlight = (async () => {
+    const tAcc = HITCH_DEBUG ? performance.now() : 0;
     const ses = session.fromPartition(PERSIST_PARTITION);
     try {
       const response = await ses.fetch(GOOGLE_LIST_ACCOUNTS_URL, {
@@ -2397,8 +2456,10 @@ async function refreshGoogleAccount() {
           'Referer': 'https://accounts.google.com/',
         },
       });
+      if (HITCH_DEBUG) hitchLog('accountFetchHeaders', { ms: Math.round(performance.now() - tAcc), ok: response.ok });
       if (!response.ok) return store.data.account || null;
       const body = await response.text();
+      if (HITCH_DEBUG) hitchLog('accountFetchDone', { ms: Math.round(performance.now() - tAcc), bytes: body.length });
       const detected = googleAccountTools.firstAccount(body);
       const previous = store.data.account || null;
 
@@ -2849,10 +2910,53 @@ function heavyExtensionsReady() {
   return Boolean(heavyExtensionController && heavyExtensionController.ready);
 }
 
+let heavyIdleTimer = null;
+function cancelHeavyExtensionsIdleLoad() {
+  if (heavyIdleTimer) {
+    clearTimeout(heavyIdleTimer);
+    heavyIdleTimer = null;
+  }
+}
+
+// Loading a multi-megabyte blocker extension (AdGuard / Ad Block Ghost) makes
+// Electron's native loadExtension + Chromium content-script registration block
+// the main process for ~150-200 ms (and briefly boots both worker runtimes)
+// and adds their content scripts to the page. Their network filtering rules
+// are already active from the pre-registered DNR snapshot, so only boot the
+// extension runtime when the browser is not focused/minimized (blur/minimize)
+// or when the user explicitly opens the extension UI.
+function scheduleHeavyExtensionsIdleLoad(delayMs = 1500) {
+  const controller = heavyExtensionController;
+  if (!controller || controller.ready) return;
+  cancelHeavyExtensionsIdleLoad();
+  heavyIdleTimer = setTimeout(() => {
+    heavyIdleTimer = null;
+    const current = heavyExtensionController;
+    if (!current || current.ready) return;
+    let loading = false;
+    try {
+      for (const ctl of controllers) {
+        for (const tab of ctl.tabs.values()) {
+          if (tab && tab.isLoading) { loading = true; break; }
+        }
+        if (loading) break;
+      }
+    } catch { /* ignore */ }
+    if (loading || current.loading) { scheduleHeavyExtensionsIdleLoad(1500); return; }
+    current.ensure('idle');
+  }, Math.max(0, delayMs));
+  if (heavyIdleTimer.unref) heavyIdleTimer.unref();
+}
+
 function ensureHeavyExtensionsLoaded(reason) {
+  cancelHeavyExtensionsIdleLoad();
   if (heavyExtensionController) return heavyExtensionController.ensure(reason);
   heavyExtensionsRequestedEarly = true;
   return null;
+}
+
+function isHeavyExtensionTarget(targetUrl) {
+  return /^chrome-extension:\/\//i.test(String(targetUrl || '')) && targetNeedsHeavyExtensions(targetUrl);
 }
 
 async function awaitHeavyExtensionsLoaded(reason, timeoutMs = HEAVY_EXTENSION_WAIT_TIMEOUT_MS) {
@@ -2988,13 +3092,20 @@ async function restorePersistedExtensions() {
   for (const ext of enabled) {
     (extensionStartupWeight(ext) >= 100 ? heavy : light).push(ext);
   }
+  if (HITCH_DEBUG) hitchLog('restoreStart', { total: enabled.length, heavy: heavy.map((e) => e.id), light: light.map((e) => e.id) });
   let changed = false;
   const loadOne = async (ext) => {
     let loadTimer = null;
+    const tLoad = HITCH_DEBUG ? performance.now() : 0;
+    let tStage = tLoad;
     try {
       if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) throw new Error('manifest.json is missing');
       if (ensureExtensionFilesHealthy(ext)) changed = true;
+      if (HITCH_DEBUG) hitchLog('loadOneStage', { id: ext.id, stage: 'healthy', ms: Math.round(performance.now() - tStage) });
+      tStage = performance.now();
       prepareExtensionForLoad(ext.path);
+      if (HITCH_DEBUG) hitchLog('loadOneStage', { id: ext.id, stage: 'prepare', ms: Math.round(performance.now() - tStage) });
+      tStage = performance.now();
       // Chrome-profile sync may have loaded this extension while startup was
       // still restoring. Reuse the loaded instance instead of failing with a
       // duplicate load or starting its worker twice.
@@ -3039,6 +3150,7 @@ async function restorePersistedExtensions() {
         ext.runtimeId = loaded.id;
         changed = true;
       }
+      if (HITCH_DEBUG) hitchLog('loadOneStage', { id: ext.id, stage: 'loadExtension', ms: Math.round(performance.now() - tStage), total: Math.round(performance.now() - tLoad) });
       dnrRegisterExtension(ext.path, loaded, ext);
     } catch (error) {
       console.warn(`[extensions] could not restore ${ext.name || ext.id}:`, error.message);
@@ -3073,30 +3185,47 @@ async function restorePersistedExtensions() {
       const start = (reason) => {
         if (started) return startPromise;
         started = true;
+        if (HITCH_DEBUG) hitchLog('heavyStart', { reason });
+        if (heavyExtensionController) heavyExtensionController.loading = true;
         startPromise = (async () => {
           try {
             const toLoad = usableHeavy
               .map((ext) => (store.data.extensions || []).find((item) => item && item.id === ext.id) || ext)
               .filter((ext) => ext.enabled);
             for (const ext of toLoad) heavyExtensionIds.add(ext.runtimeId || ext.id);
-            // Light workers and both blockers load together so the first page
-            // waits for one parallel extension setup round-trip, not four
-            // sequential ones.
+            // Explicit UI/early requests still load in parallel so opening an
+            // extension popup/options page is fast. An idle background load
+            // staggers the two blockers: booting both large workers at once
+            // produced back-to-back 170-200 ms main-thread stalls.
+            const loadHeavy = async () => {
+              if (reason === 'idle' && toLoad.length > 1) {
+                for (let i = 0; i < toLoad.length; i += 1) {
+                  if (i > 0) await new Promise((resolve) => setTimeout(resolve, 1200));
+                  await loadOne(toLoad[i]);
+                }
+              } else {
+                await Promise.all(toLoad.map((ext) => loadOne(ext)));
+              }
+            };
             await Promise.all([
               lightLoadPromise.catch(() => {}),
-              ...toLoad.map((ext) => loadOne(ext)),
+              loadHeavy(),
             ]);
             if (changed) store.save();
           } catch (error) {
             console.warn('[extensions] deferred extension load failed:', error && error.message ? error.message : error);
           } finally {
-            if (heavyExtensionController) heavyExtensionController.ready = true;
+            if (heavyExtensionController) {
+              heavyExtensionController.ready = true;
+              heavyExtensionController.loading = false;
+            }
           }
         })();
         return startPromise;
       };
       heavyExtensionController = {
         ready: false,
+        loading: false,
         ensure: (reason) => start(reason),
         deferredIds: new Set(usableHeavy.flatMap((ext) => [ext.id, ext.runtimeId].filter(Boolean))),
       };
@@ -3109,6 +3238,12 @@ async function restorePersistedExtensions() {
       }
       await lightLoadPromise;
       if (changed) store.save();
+      // Heavy blockers are loaded when the browser loses focus/minimizes or
+      // when their extension UI is opened, never during active browsing. Their
+      // DNR static and persisted dynamic rules are already enforced from
+      // startup, so auto-booting their large service workers after a fixed
+      // idle delay only created 150-200 ms main-thread stalls while the user
+      // was still using the app.
     } else {
       lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
       await lightLoadPromise;
@@ -3125,6 +3260,7 @@ async function restorePersistedExtensions() {
 
 function prewarmFavicons() {
   if (!store) return;
+  const tPrewarm = HITCH_DEBUG ? performance.now() : 0;
   const position = (entry) => {
     const value = Number(entry && entry.chromePosition);
     return Number.isFinite(value) && value >= 0 ? value : Number.MAX_SAFE_INTEGER;
@@ -3164,6 +3300,7 @@ function prewarmFavicons() {
     }
   };
   pump();
+  if (HITCH_DEBUG) hitchLog('prewarmFavicons', { ms: Math.round(performance.now() - tPrewarm), queued: queue.length });
 }
 
 function normalizeForLoad(targetUrl) {
@@ -3483,6 +3620,15 @@ class BrowserWindowController {
     });
 
     applyTitleBarColors(this);
+    // Loading the heavy blocker runtimes is invisible to the user when the
+    // browser is not focused, and doing it on blur avoids competing with an
+    // active page load or tab click.
+    this.win.on('blur', () => {
+      if (!this.incognito) scheduleHeavyExtensionsIdleLoad(1500);
+    });
+    this.win.on('minimize', () => {
+      if (!this.incognito) scheduleHeavyExtensionsIdleLoad(1500);
+    });
     this._memoryTimer = setInterval(() => {
       try { this.maybeDiscardBackgroundTabs(); } catch { /* best effort */ }
     }, TAB_MEMORY_SWEEP_MS);
@@ -3957,9 +4103,7 @@ class BrowserWindowController {
       } catch { /* popup closed */ }
     });
     wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
-      if (isMainFrame && !isInPlace && /^https?:\/\//i.test(String(url || ''))) {
-        ensureHeavyExtensionsLoaded('navigation');
-      }
+      if (isMainFrame && !isInPlace) cancelHeavyExtensionsIdleLoad();
     });
     const blockPrivileged = (event, url) => {
       if (!/^(https?:|about:blank)/i.test(String(url || ''))) event.preventDefault();
@@ -3980,6 +4124,7 @@ class BrowserWindowController {
   ensureTabView(tab, options = {}) {
     if (!tab || !this.tabs.has(tab.id)) return null;
     if (tab.view && tab.wc && !tab.wc.isDestroyed()) return tab;
+    const tView = HITCH_DEBUG ? performance.now() : 0;
     const partition = this.incognito ? `incognito:${this.id}` : PERSIST_PARTITION;
     ensureSession(partition);
     const view = new WebContentsView({
@@ -4012,6 +4157,7 @@ class BrowserWindowController {
     tab.lastActiveAt = Date.now();
     tabRegistry.set(wc.id, { controller: this, tab });
     this.wireTab(tab);
+    if (HITCH_DEBUG) hitchLog('ensureTabView', { ms: Math.round(performance.now() - tView), initialLoad: options.initialLoad, target: String(tab.targetUrl || tab.actualUrl || '').slice(0, 70) });
     if (tab.muted) {
       try { wc.setAudioMuted(true); } catch { /* ignore */ }
     }
@@ -4063,7 +4209,7 @@ class BrowserWindowController {
         }
       }
     };
-    if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
+    if (isHeavyExtensionTarget(target) && !heavyExtensionsReady()) {
       runAfterHeavyExtensions('navigation', () => {
         if (tab.wc === wc && tab.navToken === token) startLoad();
       });
@@ -4149,7 +4295,10 @@ class BrowserWindowController {
     if (privateKb * 1024 > pressureLimit) {
       for (const tab of candidates) {
         if (!tab.wc) continue;
-        if (now - (tab.lastActiveAt || now) < Math.min(10000, idleLimit)) continue;
+        // Never evict a tab the user touched in the last 30 s just because the
+        // process total is briefly over the soft budget; that caused rapid
+        // discard/reload churn when several heavy tabs were opened together.
+        if (now - (tab.lastActiveAt || now) < Math.min(30000, idleLimit)) continue;
         // Yield once memory is back under the soft budget.
         let currentKb = 0;
         try {
@@ -4448,7 +4597,7 @@ class BrowserWindowController {
         this.notifyState();
       }
     };
-    if (targetNeedsHeavyExtensions(target) && !heavyExtensionsReady()) {
+    if (isHeavyExtensionTarget(target) && !heavyExtensionsReady()) {
       runAfterHeavyExtensions('navigation', loadTarget);
       return;
     }
@@ -4846,9 +4995,11 @@ class BrowserWindowController {
     // tab-preload.js already injects the Chrome identity into the main world
     // before any page script runs; only re-run it here when that bridge was
     // unavailable (or for http(s) iframes, which have no preload).
+    const tDom = HITCH_DEBUG ? performance.now() : 0;
     const needsMainFrame = Boolean(tab.needsCompatInject);
     tab.needsCompatInject = false;
     injectChromeCompatIdentity(wc, { skipMainFrame: !needsMainFrame });
+    if (HITCH_DEBUG) hitchLog('dom-ready', { ms: Math.round(performance.now() - tDom), url: String(wc.getURL() || '').slice(0, 70) });
   });
 
     wc.on('enter-html-full-screen', () => { this.enterHtmlFullscreen(tab); });
@@ -4881,17 +5032,35 @@ class BrowserWindowController {
       }
     });
 
+    wc.on('did-finish-load', () => {
+      if (HITCH_DEBUG) hitchLog('did-finish-load', { url: String(wc.getURL() || '').slice(0, 70) });
+    });
+
     wc.on('did-start-loading', () => {
+      const tStart = HITCH_DEBUG ? performance.now() : 0;
       tab.isLoading = true;
       this.notifyState();
       emitExtensionTabUpdated(this, tab, { status: 'loading' });
+      if (HITCH_DEBUG) {
+        const ms = performance.now() - tStart;
+        if (ms >= 4) hitchLog('did-start-loading', { ms: Math.round(ms), url: String(wc.getURL() || '').slice(0, 70) });
+      }
     });
 
     wc.on('did-stop-loading', () => {
+      const tStop = HITCH_DEBUG ? performance.now() : 0;
+      if (HITCH_DEBUG) hitchLog('did-stop-start', { url: String(wc.getURL() || '').slice(0, 70) });
       tab.isLoading = false;
       this.syncNav(tab);
       this.notifyState();
+      const tEmit0 = HITCH_DEBUG ? performance.now() : 0;
       emitExtensionTabUpdated(this, tab, { status: 'complete' });
+      if (HITCH_DEBUG) {
+        const tEmit1 = performance.now();
+        const base = tEmit1 - tStop;
+        const emit = tEmit1 - tEmit0;
+        if (base >= 4 || emit >= 4) hitchLog('did-stop-loading', { base: Math.round(base), emit: Math.round(emit), url: String(tab.actualUrl || tab.targetUrl || '').slice(0, 80) });
+      }
       if (/^https?:\/\//i.test(String(tab.actualUrl || tab.targetUrl || '')) && extensionRegisteredScripts.size) {
         try {
           const url = wc.getURL();
@@ -4915,14 +5084,16 @@ class BrowserWindowController {
           }
         } catch { /* page went away */ }
       }
+      if (HITCH_DEBUG && performance.now() - tStop >= 8) hitchLog('did-stop-total', { ms: Math.round(performance.now() - tStop) });
     });
 
     wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+      if (HITCH_DEBUG && isMainFrame && !isInPlace) hitchLog('did-start-navigation', { url: String(url || '').slice(0, 70) });
       if (isMainFrame && !isInPlace) {
         // A new document replaces the old one; drop per-URL injection keys and
         // pending idle timers from the page that is going away.
         clearTabRegisteredScriptState(getExtensionTabId(this, tab));
-        if (/^https?:\/\//i.test(String(url || ''))) ensureHeavyExtensionsLoaded('navigation');
+        cancelHeavyExtensionsIdleLoad();
         tab.isLoading = true;
         this.syncNav(tab);
         this.notifyState();
@@ -4931,6 +5102,8 @@ class BrowserWindowController {
     });
 
     wc.on('did-navigate', (_event, url) => {
+      const tNav = HITCH_DEBUG ? performance.now() : 0;
+      if (HITCH_DEBUG) hitchLog('did-navigate', { url: String(url || '').slice(0, 70) });
       // A navigation invalidates any permission chip raised by this tab's old page.
       cancelPermissionRequests((req) => req.wcId === wc.id);
       if (/^rattle:\/\/safe-browsing\//i.test(url)) {
@@ -5132,7 +5305,7 @@ class BrowserWindowController {
           return;
         }
       }
-      if (targetNeedsHeavyExtensions(url) && !heavyExtensionsReady()) {
+      if (isHeavyExtensionTarget(url) && !heavyExtensionsReady()) {
         event.preventDefault();
         const token = bumpTabNavToken(tab);
         const target = normalizeForLoad(url);
@@ -5791,15 +5964,29 @@ class BrowserWindowController {
     if (!this.win || this.win.isDestroyed() || !this.shellReady) return;
     let state = null;
     let serialized = '';
+    const t0 = HITCH_DEBUG ? performance.now() : 0;
+    let t1 = 0;
+    let t2 = 0;
     try {
       state = this.shellState();
+      if (HITCH_DEBUG) t1 = performance.now();
       serialized = JSON.stringify(state);
+      if (HITCH_DEBUG) t2 = performance.now();
       if (serialized === this._lastShellStateJson) {
         if (this.findOpen) this.sendToFindView({ type: 'ui:find-theme', theme: currentTheme(this) });
+        if (HITCH_DEBUG) {
+          const total = performance.now() - t0;
+          if (total >= 8) hitchLog('flushNotifyState(same)', { total: Math.round(total), build: Math.round(t1 - t0), stringify: Math.round(t2 - t1), bytes: serialized.length });
+        }
         return;
       }
       this._lastShellStateJson = serialized;
       this.win.webContents.send(IPC.SHELL_STATE, state);
+      if (HITCH_DEBUG) {
+        const total = performance.now() - t0;
+        const send = total - (t2 - t0);
+        if (total >= 8) hitchLog('flushNotifyState', { total: Math.round(total), build: Math.round(t1 - t0), stringify: Math.round(t2 - t1), send: Math.round(send), bytes: serialized.length });
+      }
     } catch { /* window is going away */ }
     if (this.findOpen) {
       this.sendToFindView({ type: 'ui:find-theme', theme: currentTheme(this) });
@@ -5811,10 +5998,6 @@ class BrowserWindowController {
   async getSuggestions(text) {
     const q = String(text || '').trim();
     if (!q) return { history: [], bookmarks: [], searches: [] };
-    // Typing in the omnibox is the strongest signal that a web navigation is
-    // about to happen. Start the deferred heavy blockers in parallel with
-    // typing/suggestions so the first page usually opens with no wait at all.
-    if (!heavyExtensionsReady()) ensureHeavyExtensionsLoaded('omnibox');
     const history = store.searchHistory(q, 5).map((item) => ({
       title: item.title,
       url: item.url,
@@ -7275,20 +7458,25 @@ function registerIpc() {
 // command-line flags, but V8's Code Cache and GPU shader caches have no simple
 // size cap exposed to Electron. Clear only those disposable cache directories
 // when they grow past their budget (never cookies, storage, extensions or
-// history). Runs before the persistent session/network service is opened.
-function directorySizeBytes(dir) {
+// history). Walks and deletes run asynchronously so scanning thousands of
+// cache files cannot block the main process during startup/first navigation.
+// The HTTP cache budget is 192 MB rather than 128 MB: Chromium's own 128 MB
+// cache plus its index/allocator files can exceed 128 MB in normal use, and a
+// 128 MB cap made the cleanup wipe a healthy warm cache on every launch.
+async function directorySizeBytes(dir) {
   try {
     const stack = [dir];
     let total = 0;
     while (stack.length) {
       const current = stack.pop();
       let entries;
-      try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
+      try { entries = await fs.promises.readdir(current, { withFileTypes: true }); } catch { continue; }
       for (const entry of entries) {
         const full = path.join(current, entry.name);
-        if (entry.isDirectory() && !entry.isSymbolicLink()) stack.push(full);
-        else if (entry.isFile()) {
-          try { total += fs.statSync(full).size; } catch { /* ignore */ }
+        if (entry.isDirectory() && !entry.isSymbolicLink()) {
+          stack.push(full);
+        } else if (entry.isFile()) {
+          try { total += (await fs.promises.stat(full)).size; } catch { /* ignore */ }
         }
       }
     }
@@ -7298,19 +7486,19 @@ function directorySizeBytes(dir) {
   }
 }
 
-function cleanupProfileCaches() {
+async function cleanupProfileCaches() {
   if (process.env.RATTLE_DISABLE_CACHE_CLEANUP === '1') return;
   try {
     const partitionDir = path.join(app.getPath('userData'), 'Partitions', 'rattle-chrome');
     const targets = [
-      { name: 'Cache', maxBytes: 128 * 1024 * 1024 },
+      { name: 'Cache', maxBytes: 192 * 1024 * 1024 },
       { name: 'Code Cache', maxBytes: 192 * 1024 * 1024 },
       { name: 'GPUCache', maxBytes: 32 * 1024 * 1024 },
     ];
     for (const target of targets) {
       const dir = path.join(partitionDir, target.name);
-      if (directorySizeBytes(dir) <= target.maxBytes) continue;
-      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }); } catch { /* ignore locked files */ }
+      if (await directorySizeBytes(dir) <= target.maxBytes) continue;
+      try { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }); } catch { /* ignore locked files */ }
     }
   } catch { /* cache cleanup is best effort */ }
 }
@@ -7507,8 +7695,12 @@ if (!gotLock) {
     registerIpc();
     // Windows taskbar right-click tasks, matching Chrome's New window /
     // New Incognito window entries. Registering them talks to the Windows
-    // shell, so do it after the first window has been created.
+    // shell, which blocks the main thread for ~70-200 ms; schedule it after
+    // the first window has been created and only while no tab is loading, so
+    // it cannot hitch the first page load.
+    let userTasksRegistered = false;
     const registerUserTasks = () => {
+      if (userTasksRegistered) return;
       try {
         app.setUserTasks([
         {
@@ -7536,7 +7728,25 @@ if (!gotLock) {
           description: 'Open a new tab in the current window',
         },
         ]);
+        userTasksRegistered = true;
       } catch { /* taskbar tasks unavailable */ }
+    };
+    const scheduleUserTasks = (delayMs) => {
+      const timer = setTimeout(() => {
+        if (userTasksRegistered) return;
+        let loading = false;
+        try {
+          for (const controller of controllers) {
+            for (const tab of controller.tabs.values()) {
+              if (tab && tab.isLoading) { loading = true; break; }
+            }
+            if (loading) break;
+          }
+        } catch { /* ignore */ }
+        if (loading) { scheduleUserTasks(4000); return; }
+        registerUserTasks();
+      }, delayMs);
+      if (timer.unref) timer.unref();
     };
     ensureSession(PERSIST_PARTITION);
     const launchArgs = process.argv.map((arg) => String(arg).toLowerCase());
@@ -7570,10 +7780,10 @@ if (!gotLock) {
     // recent history rows that have no cached favicon yet.
     // Defer background network/disk work until after the first window and its
     // first page have had a chance to load without competing for CPU/network.
-    setTimeout(registerUserTasks, 5500);
-    // Cache cleanup walks Chromium cache directories synchronously; defer it
-    // past startup so it cannot stall the first window/first page.
-    setTimeout(() => { try { cleanupProfileCaches(); } catch { /* best effort */ } }, 5200);
+    scheduleUserTasks(15000);
+    // Cache cleanup walks/deletes Chromium cache directories asynchronously;
+    // defer it past startup so disk I/O cannot compete with the first pages.
+    setTimeout(() => { cleanupProfileCaches().catch(() => {}); }, 6500);
     setTimeout(() => { try { prewarmFavicons(); } catch { /* best effort */ } }, 3400);
     setTimeout(() => { refreshThreatListIfStale().catch(() => {}); }, 3900);
     setTimeout(async () => {

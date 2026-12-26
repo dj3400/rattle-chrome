@@ -10,6 +10,7 @@ in the Rust dialect accepted by [anthropics/rattle](https://github.com/anthropic
 | [`chrome-clone/`](chrome-clone/) | The browser itself — Castlabs Electron for Content Security 45.5.0+wvcus (Electron 45 fork with Widevine support), plain JavaScript. |
 | [`rattle-core/`](rattle-core/) | The omnibox resolver — canonical Rust source, generated Rattle-dialect sources, a CLI binary the app calls. |
 | [`docs/`](docs/) | Reverse-engineering notes, architecture, screenshots. |
+| [`tools/ethernet-fix/`](tools/ethernet-fix/) | Consolidated Ethernet drop fix and diagnostics for this PC (Intel I211 + Marvell AQC111C + Wi-Fi fallback), with the original repair scripts/logs archived in `reference/`. |
 
 ## Scope and honesty statement
 
@@ -123,8 +124,10 @@ Read this before anything else in this repository.
   - **Performance and memory pass** — restored sessions create only the active tab's
     renderer up front (other restored tabs mount lazily when first activated); a Chrome-style
     Memory Saver discards idle background tabs after 2 minutes, or sooner when total private
-    memory exceeds a 560 MB soft budget (skipping the active, audible, error and safety-warning
-    tabs), and keeps up to 40 back/forward history entries per sleeping tab; state updates are
+    memory exceeds an adaptive soft budget (8% of installed RAM, floored at 640 MB and capped at
+    1.5 GB; e.g. 1.5 GB on a 32 GB machine; skipping the active, audible, error and safety-warning
+    tabs and tabs touched in the last 30 s), and keeps up to 40 back/forward history entries per
+    sleeping tab; state updates are
     coalesced (16 ms), bookmark/favicon collections are only re-sent when they change, the tab
     strip reconciles DOM nodes in place instead of rebuilding on title/favicon/audio changes,
     and toolbar avatar/extension/media popup rendering is signature-guarded to avoid flicker
@@ -668,6 +671,66 @@ relay overhead.
 - New `test-output/probe-pages-pass14.mjs` (real profile data, internal pages): Bookmarks renders 146 folder rows and filters to 227 rows for `a`; History renders 387 entries; Downloads renders 3 files; 25-input rapid search loop completes without errors (~486–490 ms wall including 300 ms of test sleeps).
 - Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.20 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature verified (**1301 days** left), app reopened (11 processes / ~639 MB private / ~1210 MB working set shortly after launch); packaged `probe-bridge-packaged.mjs` verified `tabs`/`windows`/`storage.session`/`scripting` and tab events in the signed build.
 
+### Loading-hitch fix pass 20 — stop Memory Saver tab thrash and heavy-worker idle stalls; full live-profile load audit
+
+**Scope:** user reported that a page load in the running app still took about 10 seconds after pass 19. I rebuilt a fresh copy of the live profile (9 extensions / 8 enabled, 241 bookmarks, 422 history entries, 11 saved session tabs) and ran the packaged build with every startup feature enabled (Chrome profile sync, threat-list refresh, cache cleanup, Widevine) plus the RATTLE_HITCH_DEBUG/probe harness.
+
+| Issue / hotspot | Evidence | Fix in pass 20 |
+|---|---|---|
+| Memory Saver evicted warm tabs constantly on a 32 GB machine | Live app private memory was ~650 MB, above the fixed **560 MB** pressure budget, so every 20 s sweep discarded up to two background tabs older than 10 s. Switching back to a discarded tab forced a full reload (YouTube/Netflix/game tabs are the slowest to rehydrate). | Budget is now adaptive: **8% of installed RAM, floor 640 MB, cap 1.5 GB** (1.5 GB on this 32 GB PC; `RATTLE_TAB_MEMORY_LIMIT_MB` still overrides). Pressure eviction also requires **30 s** of inactivity instead of 10 s. Idle tabs are still discarded after 2 minutes, so memory stays well below Chrome while recently used tabs stay warm. |
+| Heavy blockers auto-booted at idle and stalled the main thread twice | With heavy blockers loaded 4 s after the last page finished (both at once), the main-lag watchdog recorded **156–208 ms** stalls at ~18.7 s and ~20.0 s after launch (worker boot + AdGuard session-rule refresh), even with DNR rules already active. In the restored-session click test, clicking a YouTube tab at 4.0 s loaded in 1.6 s, then heavy boot produced **184/174 ms** main-loop lag. | Removed the fixed idle auto-load. Heavy blockers now load **only when the window loses focus/blur or is minimized** (1.5 s later, and only when no tab is loading) or when their extension action/options UI is opened. Their static and persisted dynamic DNR rules remain enforced from launch, so network ad blocking still works immediately. When loaded from idle, the two workers are staggered by 1.2 s. |
+| Startup New Tab finished before the heavy controller existed | The startup `rattle://newtab/` `did-stop-loading` ran before `restorePersistedExtensions()` created the heavy controller, so its idle timer was silently skipped; only a later navigation could arm it. | Removed the idle scheduler from navigation/startup; blur/minimize events and explicit extension-UI paths call `ensure()` directly, independent of which page finished first. |
+| Live-profile load audit | Fresh packaged probe with Chrome sync + threat feed + cache cleanup enabled: **Google wall 668–899 ms / load 311–539 ms**, **YouTube wall 1,477–2,340 ms / load 1,067–1,930 ms**, **Netflix wall 2,014–2,221 ms / load 1,656–1,868 ms**, **ChatGPT wall 730 ms / load 287 ms**, **Melty wall 1,859 ms / load 1,481 ms**; `mainLag` max **13–15 ms** during all loads, shell rAF gaps ≥ 34 ms **0** on the final run. Clicking a restored (discarded) YouTube watch tab: `did-navigate` ~0.1 s after click, `did-finish-load` ~1.6 s after click. | No 10-second load reproduced in the copy probe; the two concrete live-profile regressions found (fixed-budget Memory Saver thrash and heavy-worker idle stalls) are fixed above. If a specific URL still takes ~10 s, it is outside what this probe captured (e.g. a logged-in/site-specific response, a specific heavy tab rehydration, or network/server latency at that moment). |
+
+#### Honest remaining limits after pass 20
+
+- A 10-second page load was **not reproduced** in the full-feature live-profile copy probe (the probe copies profile/session/extensions/DNR state, not private Cookies/HTTP cache, and uses CDP navigation rather than clicking the UI).
+- YouTube/Netflix still take roughly **1.5–2.3 s wall / 1.1–1.9 s load** in the probe, mostly their own scripts and network responses; Google/ChatGPT are ~0.7 s wall / ~0.3–0.5 s load. The browser main loop contributes no long stalls (max ~15 ms), but a literal "1 second max for every site" is not claimed.
+- AdGuard AdBlocker and Ad Block Ghost runtime/cosmetic content scripts now boot only on window blur/minimize or when their extension UI is opened. If the app stays focused forever and those UIs are never opened, their network DNR rules are enforced but their cosmetic filters stay asleep.
+- Memory Saver still discards *idle* background tabs after 2 minutes (by design); waking one reloads it and restores its back/forward list. Reducing pressure eviction avoids 10–30 s churn, not deliberate 2-minute sleep.
+- No literal 10×/185×/8× claims are made.
+
+### Loading-hitch fix pass 20 verification
+
+- `npm.cmd test`: **122/122**; `node test\smoke.mjs`: **58/58** checks pass including static + dynamic DNR blocking (`{"blocked":false,"dynamic":false,"ok":true}`).
+- Packaged `probe-hitch.mjs` full live-profile copy (Chrome sync/threat feed/cache cleanup/Widevine enabled): Google wall **768 ms** / load **403 ms** / `mainLag` max **13 ms**; YouTube wall **1,477 ms** / load **1,067 ms** / max **13 ms**; Netflix wall **2,014 ms** / load **1,656 ms** / max **14 ms**; warm Google wall **668 ms** / load **311 ms** / max **15 ms**; **shellJank 0** on all four.
+- 9.5 s idle tail after the last load: `mainLag` max **74 ms** (one sync/GC event) vs **156/208 ms** heavy-worker spikes before the pass; no heavy `loadExtension` during active browsing.
+- Packaged/signed build: **310.9 MB / 21 files**, `resources/app.asar` **1.23 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature valid (**1300 days**); app reopened (11 processes / **~650 MB private** / **~1,202 MB working set** shortly after launch).
+
+### Loading-hitch fix pass 19 — native DNR fingerprints, idle heavy blockers, async cache cleanup
+
+**Scope:** user reported page loads still "hitching" while the Ethernet/Wi-Fi stack was healthy. A real-profile copy (9 extensions / 8 enabled, 241 bookmarks, 421 history entries) was instrumented with main-process event-loop lag and slow-call probes (`test-output/probe-hitch.mjs`, optional `PROFILE_MAIN`, `MAIN_SLOW`, `RATTLE_HITCH_DEBUG`). Clean-profile Rattle vs system Chrome loads were already at parity; the stalls were all main-process work triggered during startup/first navigation.
+
+| Issue / hotspot | Evidence | Fix in pass 19 |
+|---|---|---|
+| DNR runtime state re-hashed and re-sent on every worker refresh | Ad Block Ghost exposes **10,873 dynamic rules (11.79 MB of JSON)**. `runtimeRulesFingerprint()` ran a JS char-by-char FNV loop over every serialized rule on every refresh: **179 ms warm** in isolation, and the profiler attributed **~286 ms + ~86 ms** during page loads. Waking the worker also shipped all 11.79 MB over IPC so the main process could hash it again. | `runtimeRulesFingerprint()` now uses native `crypto` SHA-1 over the serialized rules (**179 → ~36 ms warm**). The worker shim computes SHA-1 fingerprints off the main thread with WebCrypto and answers state queries with a tiny metadata payload (enabled rulesets, counts, fingerprints) instead of 10+ MB of rules. The provider caches state/metadata per worker and invalidates it on rule updates. Main only requests the full rule arrays when a fingerprint differs; empty arrays normalize to `''`. Result: unchanged worker wake-ups transfer no rules and do no main-process hashing/compilation (previously 202 ms IPC wait + 144 ms + 36 ms fingerprint on the first YouTube load). |
+| Heavy blockers loaded synchronously on the first navigation | `ensureHeavyExtensionsLoaded('navigation')` called `loadExtension` for AdGuard AdBlocker and Ad Block Ghost during the first HTTP page navigation. Electron's native extension load + content-script registration blocked the main thread **225–274 ms** and delayed the page; with those two disabled the same Google load was **728 ms wall / 374 ms load / max lag 12 ms** vs **1.01 s wall / 0.65 s load / max lag 252–285 ms** with them. | Heavy blockers' native DNR rules (static + persisted dynamic) are still registered and enforced from launch, but their runtime `loadExtension` is deferred until a page has been idle for **4 s** with no tab loading (the timer is cancelled on navigation and retried after the next page completes), or until the user opens that extension's action/options UI. Light extensions still load at startup as before. |
+| HTTP cache wiped on every launch | `cleanupProfileCaches()` ran at 5.2 s and walked cache directories synchronously: **Cache 1,201 files / 143.6 MB (~62 ms)**, **Code Cache 1,151 files / 159.6 MB (~41 ms)**, GPUCache 223 files (~4 ms). The Cache budget was 128 MB while Chromium's normal 128 MB HTTP cache plus index files is ~143.6 MB, so a healthy warm cache was deleted on every launch. | Cleanup now uses `fs.promises` (async directory walk/delete) and is deferred to 6.5 s so it cannot block the main loop or compete with first-page I/O. Cache budget raised to **192 MB** (Code Cache stays 192 MB, GPUCache 32 MB) so a normal warm cache survives restarts. |
+| Taskbar task registration stalled early browsing | `app.setUserTasks()` is a synchronous Windows shell call measured at **70–94 ms**, originally timed at 5.5 s after launch. | Registered once after 15 s, skipped and retried every 4 s while any tab is loading. |
+| Renderer long tasks on YouTube/Netflix | Remaining `longTasks` on YouTube (4–5, max ~550–770 ms) are YouTube's own page scripts; the browser shell had **0 rAF gaps ≥ 34 ms** and the main loop no longer stalls. | No browser-side change to page scripts; main-process hitches above removed. |
+
+#### Honest remaining limits after pass 19
+
+- AdGuard AdBlocker and Ad Block Ghost runtime/content scripts are loaded after ~4 s of no tab loading or when their extension UI is opened; their network DNR rules are active from launch, so network ad blocking works immediately, but cosmetic/element-hiding scripts from those two blockers may not be present on a page viewed before the idle load.
+- Worker metadata fingerprints are computed with WebCrypto SHA-1 in the extension service worker; if WebCrypto is unavailable for an extension, main falls back to requesting the full state and hashing it there (correct, just slower).
+- `Store.saveAsync()` still serializes the full profile (~383 KB) on the main thread (~1–5 ms per debounced save); it is not the source of the 200–300 ms hitches.
+- Some startup work is intentionally delayed (taskbar tasks 15 s, cache cleanup 6.5 s, heavy blockers 4 s idle) to keep the first navigation responsive.
+- No literal 10×/185×/8× claims are made.
+
+### Loading-hitch fix pass 19 verification
+
+- Unit: **122/122** pass; smoke: **58/58** checks pass including static + dynamic DNR blocking (`{"blocked":false,"dynamic":false,"ok":true}`).
+- Packaged `probe-hitch.mjs real` against a copy of the real profile (9 extensions / 8 enabled, 241 bookmarks, 421 history, main-lag watchdog every 50 ms):
+  - **Google (first page):** wall **756 ms**, load **396 ms**, `mainLag` max **13 ms** (was 1.01 s / 658 ms / **285 ms**).
+  - **YouTube:** wall **2,829 ms**, navigation total **1,033 ms**, `mainLag` max **14 ms** (was 3.03–3.97 s wall with **171–313 ms** main spikes on worker wake).
+  - **Netflix:** wall **2,170 ms**, navigation total **1,769 ms**, `mainLag` max **15 ms** (was 2.02–2.68 s with 200–400 ms CPU profiles behind it).
+  - **Google (warm tab):** wall **702 ms**, load **335 ms**, `mainLag` max **13 ms**.
+  - Shell jank (`rAF` gaps ≥ 34 ms): **0** on all four loads.
+- `probe-hitch.mjs` with heavy blockers enabled confirms the worker meta path reports `dynamic:10873` matching the persisted fingerprint (`dynamic:10873:qCHAgsea4c-yQrHfo3qOLgoyh6Q`) and no full-rule query/hash occurs.
+- `RATTLE_HITCH_DEBUG=1` timeline shows first-load work at 0–4 s: `ensureTabView` 1 ms, heavy-extension `loadExtension` deferred, prewarm favicon/timer callbacks run on time, DNR state queries all metadata-only.
+- Packaged build: **310.9 MB / 21 files**, `resources/app.asar` **1.22 MB**, `Rattle Chrome.exe` **239.47 MB**, production VMP signature valid (**1300 days**), app reopened (11 processes / ~660 MB private / ~1245 MB working set shortly after launch).
+- Working tree intentionally left uncommitted; nothing pushed to `main` in this pass.
+
 ### GPU/occlusion fix pass 18 — heavy tabs stop burning GPU when covered; Discord window shares stay non-black
 
 | Issue / hotspot | Evidence | Fix in pass 18 |
@@ -859,9 +922,10 @@ app. The end-to-end smoke test also writes screenshots of the running app to
 - Multiple windows, including Incognito windows with their own dark chrome and in-memory
   session.
 - **Memory Saver**: restored tabs stay lightweight until activated, and idle background tabs are
-  discarded after 2 minutes or when private memory passes the 560 MB soft budget (active,
-  audible, error and safe-browsing tabs are never discarded). Reactivating a sleeping tab
-  reloads it and restores up to 40 back/forward history entries. Tune it with
+  discarded after 2 minutes or when private memory passes the adaptive soft budget (8% of
+  installed RAM, floored at 640 MB and capped at 1.5 GB; tabs touched in the last 30 s, plus
+  active, audible, error and safe-browsing tabs, are never discarded). Reactivating a sleeping
+  tab reloads it and restores up to 40 back/forward history entries. Tune it with
   `RATTLE_TAB_DISCARD_MS`, `RATTLE_MEMORY_SWEEP_MS` and `RATTLE_TAB_MEMORY_LIMIT_MB`, or inspect
   the effect in `chrome://version/` and Task Manager; discarded tabs stay in the tab strip.
 - Light / dark / follow-system theme; Incognito uses Chrome's darker Incognito palette.
