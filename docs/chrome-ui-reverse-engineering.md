@@ -539,7 +539,9 @@ Not covered by automated tests:
   (`weather dallas` -> current temperature/condition from Open-Meteo, cached
   10 minutes) and a finance row (`$AAPL`, `AAPL stock`, `price of MSFT`, or a
   bare ALL-CAPS ticker -> live quote from Yahoo's chart endpoint, cached
-  60 seconds). Sports and knowledge-graph entity cards are not included.
+  60 seconds) and sports rows (`nba scores`, `lakers score` -> today's ESPN
+  scoreboard entries with scores/status, cached 60 seconds). Knowledge-graph
+  entity cards are not included.
 - Session restore persists per-tab navigation stacks (URL/title entries capped at 40
   per tab, restored via `navigationHistory.restore()`), not just the current URL. The Restore pages card approximates Chrome's own (verified Chrome 159
   strings: "Restore pages?" / "Chrome didn't shut down correctly."); the real Chrome build

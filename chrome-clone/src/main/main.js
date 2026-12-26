@@ -3666,6 +3666,65 @@ async function fetchFinanceEntity(ticker) {
   return entity;
 }
 
+// Sports entity (Chrome shows scores in the omnibox). Data comes from ESPN's
+// public scoreboard; cached 60s per query, failures resolve to no rows.
+const SPORTS_LEAGUES = {
+  nba: 'basketball/nba', wnba: 'basketball/wnba', nfl: 'football/nfl',
+  mlb: 'baseball/mlb', nhl: 'hockey/nhl', 'eng.1': 'soccer/eng.1',
+};
+const sportsEntityCache = new Map();
+function formatSportsEvent(event, leagueSlug) {
+  const competition = Array.isArray(event.competitions) ? event.competitions[0] : null;
+  const competitors = competition && Array.isArray(competition.competitors) ? competition.competitors : [];
+  const away = competitors.find((c) => c.homeAway === 'away') || competitors[0];
+  const home = competitors.find((c) => c.homeAway === 'home') || competitors[1];
+  if (!away || !home) return null;
+  const abbr = (c) => (c.team && (c.team.abbreviation || c.team.shortDisplayName)) || '?';
+  const score = (c) => (c.score && typeof c.score.value === 'number' ? String(Math.round(c.score.value)) : (c.score?.displayValue || ''));
+  const status = event.status && event.status.type ? event.status.type : {};
+  const detail = status.shortDetail || status.detail || '';
+  let primary;
+  if (status.state === 'pre') {
+    primary = `${abbr(away)} at ${abbr(home)}${detail ? ` · ${detail}` : ''}`;
+  } else {
+    const a = score(away); const h = score(home);
+    primary = a && h ? `${abbr(away)} ${a} – ${abbr(home)} ${h}${detail ? ` · ${detail}` : ''}` : `${abbr(away)} at ${abbr(home)}`;
+  }
+  const leagueName = (SPORTS_LEAGUES[leagueSlug] || '').split('/').pop().toUpperCase();
+  return {
+    entity: 'sports',
+    primary,
+    secondary: leagueName,
+    value: `https://www.espn.com/${leagueSlug}/game/_/gameId/${event.id}`,
+    action: 'open',
+  };
+}
+async function fetchSportsEntities(sportsQuery) {
+  const key = `${sportsQuery.league || ''}|${sportsQuery.team || ''}`;
+  const cached = sportsEntityCache.get(key);
+  if (cached && Date.now() - cached.at < 60 * 1000) return cached.entities;
+  const leagues = sportsQuery.league ? [sportsQuery.league] : Object.keys(SPORTS_LEAGUES);
+  const needle = sportsQuery.team ? sportsQuery.team.toLowerCase() : null;
+  const perLeague = await Promise.all(leagues.map(async (slug) => {
+    const data = await httpsGetJson(`https://site.api.espn.com/apis/site/v2/sports/${SPORTS_LEAGUES[slug]}/scoreboard`, 2500);
+    const events = data && Array.isArray(data.events) ? data.events : [];
+    const matched = needle ? events.filter((event) => {
+      const competition = Array.isArray(event.competitions) ? event.competitions[0] : null;
+      const competitors = competition && Array.isArray(competition.competitors) ? competition.competitors : [];
+      return competitors.some((c) => {
+        const team = c.team || {};
+        const hay = `${team.displayName || ''} ${team.shortDisplayName || ''} ${team.abbreviation || ''}`.toLowerCase();
+        return hay.includes(needle);
+      });
+    }) : events;
+    return matched.slice(0, needle ? 2 : 3).map((event) => formatSportsEvent(event, slug)).filter(Boolean);
+  }));
+  const entities = perLeague.flat().slice(0, 3);
+  if (sportsEntityCache.size >= 20) sportsEntityCache.clear();
+  sportsEntityCache.set(key, { at: Date.now(), entities });
+  return entities;
+}
+
 // Warm DNS/TCP/TLS before a navigation is committed. The first connection to
 // a site is often the slowest part of opening a page; starting it while the
 // window/shell is still loading hides most of that latency.
@@ -6576,6 +6635,12 @@ class BrowserWindowController {
         const entity = await fetchFinanceEntity(ticker);
         if (entity) out.push(entity);
       } catch { /* finance is optional */ }
+    }
+    const sportsQuery = urlTools.sportsQueryFromText(q);
+    if (sportsQuery) {
+      try {
+        out.push(...await fetchSportsEntities(sportsQuery));
+      } catch { /* sports is optional */ }
     }
     const engine = store.settings.searchEngine || 'google';
     if (engine === 'google') {

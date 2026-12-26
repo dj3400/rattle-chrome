@@ -16,6 +16,7 @@ const {
   keywordSearchResult,
   exactHistoryHostUrl,
   financeTickerFromQuery,
+  sportsQueryFromText,
   normalizeTypedUrl,
 } = require('../src/shared/url');
 const { Store } = require('../src/main/store');
@@ -87,6 +88,17 @@ test('financeTickerFromQuery recognizes finance entity triggers only', () => {
   assert.equal(financeTickerFromQuery('weather dallas'), null);
   assert.equal(financeTickerFromQuery('hello world'), null);
   assert.equal(financeTickerFromQuery('TOOLONGTICKER'), null);
+});
+
+test('sportsQueryFromText recognizes sports entity triggers only', () => {
+  assert.deepEqual(sportsQueryFromText('nba scores'), { league: 'nba', team: null });
+  assert.deepEqual(sportsQueryFromText('Premier League results'), { league: 'eng.1', team: null });
+  assert.deepEqual(sportsQueryFromText('lakers score'), { league: null, team: 'lakers' });
+  assert.deepEqual(sportsQueryFromText('Cowboys game today'), { league: null, team: 'cowboys' });
+  assert.equal(sportsQueryFromText('weather dallas'), null);
+  assert.equal(sportsQueryFromText('what is the score'), null);
+  assert.equal(sportsQueryFromText('nba'), null, 'bare league name is not a score query');
+  assert.equal(sportsQueryFromText('best pizza near me'), null);
 });
 
 test('resolveInput sends empty input to the New Tab page', () => {

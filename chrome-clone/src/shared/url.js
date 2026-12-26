@@ -227,7 +227,30 @@ function financeTickerFromQuery(text) {
   return null;
 }
 
+// Sports entity trigger: `<league> scores`, `<team> score`, `<team> results`,
+// `<team> game today`. Returns { league, team } (either may be null) or null
+// when the text is an ordinary search. League aliases map to ESPN slugs.
+const SPORTS_LEAGUE_ALIASES = {
+  nba: 'nba', nfl: 'nfl', mlb: 'mlb', nhl: 'nhl', wnba: 'wnba',
+  'premier league': 'eng.1', epl: 'eng.1', soccer: 'eng.1',
+};
+function sportsQueryFromText(text) {
+  const q = String(text == null ? '' : text).trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!q || q.length > 60) return null;
+  let m = /^(nba|nfl|mlb|nhl|wnba|premier league|epl|soccer)\s+(scores|score|results|games|schedule)$/.exec(q);
+  if (m) return { league: SPORTS_LEAGUE_ALIASES[m[1]], team: null };
+  m = /^(.{2,40}?)\s+(score|results|game today|game)$/.exec(q);
+  if (m) {
+    const team = m[1].trim();
+    if (/^(what|when|where|how|the|a|an)$/.test(team.split(' ')[0])) return null;
+    if (Object.prototype.hasOwnProperty.call(SPORTS_LEAGUE_ALIASES, team)) return null;
+    return { league: null, team };
+  }
+  return null;
+}
+
 module.exports = {
+  sportsQueryFromText,
   financeTickerFromQuery,
   exactHistoryHostUrl,
   INTERNAL_HOSTS,
