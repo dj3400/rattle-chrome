@@ -136,7 +136,8 @@
   flex: 1 1 auto;
   min-width: 0;
   padding: 22px 36px 80px 83px;
-  max-width: 920px;
+  /* Card width measured on chrome://settings: 680px at x=349. */
+  max-width: 799px;
 }
 
 .settings-block {
@@ -162,7 +163,8 @@
   display: flex;
   align-items: center;
   gap: 18px;
-  padding: 16px 20px;
+  /* Chrome cr-link-row is 48px single-line; two-line rows land ~65px. */
+  padding: 12px 20px;
   border-top: 1px solid var(--divider);
 }
 
