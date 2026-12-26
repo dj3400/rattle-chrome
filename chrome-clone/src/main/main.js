@@ -15,6 +15,7 @@ const {
   clipboard,
   safeStorage,
   components,
+  screen,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -263,6 +264,45 @@ let triggerStartupExtensions = null;
 const controllerByShell = new Map();
 const controllerByWindow = new Map();
 const tabRegistry = new Map(); // webContents.id -> { controller, tab }
+
+// Cross-window tab drag support. HTML5 drag events never reach another
+// BrowserWindow, so while a tab drag is in flight the main process polls
+// the OS cursor position; on dragend it can then tell which window (if
+// any) the tab was dropped over.
+let tabDragTransfer = null;
+function beginTabDragTransfer(controller, tabId) {
+  endTabDragTransfer();
+  const drag = { controller, tabId, point: null, timer: null, deadline: null };
+  drag.timer = setInterval(() => {
+    try { drag.point = screen.getCursorScreenPoint(); } catch { /* ignore */ }
+  }, 40);
+  if (drag.timer.unref) drag.timer.unref();
+  drag.deadline = setTimeout(() => { if (tabDragTransfer === drag) endTabDragTransfer(); }, 60000);
+  if (drag.deadline.unref) drag.deadline.unref();
+  tabDragTransfer = drag;
+}
+function endTabDragTransfer() {
+  const drag = tabDragTransfer;
+  tabDragTransfer = null;
+  if (drag) {
+    if (drag.timer) clearInterval(drag.timer);
+    if (drag.deadline) clearTimeout(drag.deadline);
+  }
+  return drag;
+}
+function controllerAtScreenPoint(point, exclude) {
+  if (!point) return null;
+  for (const candidate of controllers) {
+    if (candidate === exclude || !candidate.win || candidate.win.isDestroyed()) continue;
+    let bounds;
+    try { bounds = candidate.win.getBounds(); } catch { continue; }
+    if (point.x >= bounds.x && point.x < bounds.x + bounds.width
+      && point.y >= bounds.y && point.y < bounds.y + bounds.height) {
+      return { controller: candidate, bounds };
+    }
+  }
+  return null;
+}
 const configuredSessions = new WeakSet();
 let dnrEngineInstance = null;
 
@@ -4775,6 +4815,26 @@ class BrowserWindowController {
     this.closeTab(id, { recordClosed: false });
   }
 
+  // Chrome cross-window tab drag: move the tab into another existing window
+  // (same incognito profile only), preserving its history stack and landing
+  // near the dropped x position. Returns false when the move is not allowed.
+  transferTabToWindow(id, target, index) {
+    const tab = this.tabs.get(id);
+    if (!tab || tab.isPinned || !target || target === this) return false;
+    if (Boolean(target.incognito) !== Boolean(this.incognito)) return false;
+    const url = tab.actualUrl || tab.targetUrl || tab.url;
+    if (!url) return false;
+    const history = tab.wc ? snapshotNavigationHistory(tab.wc)
+      : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
+    const targetIndex = Math.max(0, Math.min(Number(index) || 0, target.tabOrder.length));
+    const created = target.createTab({
+      url, title: tab.title || '', history, index: targetIndex, activate: true, focusOmnibox: false,
+    });
+    if (!created) return false;
+    this.closeTab(id, { recordClosed: false });
+    return true;
+  }
+
   setPinned(id, pinned) {
     const tab = this.tabs.get(id);
     if (!tab || tab.isPinned === pinned) return;
@@ -7296,6 +7356,26 @@ class BrowserWindowController {
       case 'tab:detach':
         this.detachTabToNewWindow(payload.id || this.activeTabId);
         break;
+      case 'tab:drag-start':
+        beginTabDragTransfer(this, payload.id || this.activeTabId);
+        break;
+      case 'tab:drag-end': {
+        const drag = endTabDragTransfer();
+        const dragTabId = payload.id || this.activeTabId;
+        const hit = drag && drag.controller === this && drag.tabId === dragTabId
+          ? controllerAtScreenPoint(drag.point, this) : null;
+        if (hit) {
+          const fraction = hit.bounds.width > 0
+            ? (drag.point.x - hit.bounds.x) / hit.bounds.width : 0;
+          const index = Math.round(Math.max(0, Math.min(1, fraction)) * hit.controller.tabOrder.length);
+          if (!this.transferTabToWindow(dragTabId, hit.controller, index)) {
+            this.detachTabToNewWindow(dragTabId);
+          }
+        } else {
+          this.detachTabToNewWindow(dragTabId);
+        }
+        break;
+      }
       case 'tab:open-url':
         if (payload.url) this.createTab({ url: String(payload.url), activate: payload.background !== true, focusOmnibox: false });
         break;

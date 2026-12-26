@@ -520,7 +520,11 @@ Not covered by automated tests:
   window, preserving its history stack; the page reloads in the new window because
   Electron views cannot be reparented between windows reliably) and dragging links
   onto the tab strip (opens in a background tab) are implemented. Dragging a tab
-  between two existing windows is not (HTML5 drag does not cross BrowserWindows).
+  between two existing windows works via main-process cursor polling during the
+  drag (HTML5 drag never reaches another BrowserWindow); the drop position maps
+  approximately to a tab index from the cursor's x fraction across the target
+  window, and the target window shows no live drop indicator. Cross-incognito
+  drops fall back to tear-off into a new window of the source profile.
 - The omnibox is a truthful URL/search resolver, not Chrome's full autocomplete: history
   suggestions now use simple frecency scoring (match tier plus visit frequency/recency
   decay, with an exact-host boost) and Chrome-style search-engine keywords

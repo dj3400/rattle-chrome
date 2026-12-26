@@ -735,6 +735,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       draggedTabId = tabId;
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', tabId);
+      // Let main poll the OS cursor so the drop can land in another window.
+      api.command({ type: 'tab:drag-start', id: tabId });
       setTimeout(() => node.classList.add('dragging'), 0);
     });
     node.addEventListener('dragover', (event) => {
@@ -757,10 +759,11 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       const wasDragging = draggedTabId;
       draggedTabId = null;
       // Chrome tear-off: releasing the tab outside the strip (dropEffect
-      // 'none' — no drop target accepted it) moves it to a new window.
+      // 'none' — no drop target accepted it) ends the cross-window drag in
+      // main, which moves it to the window under the cursor or a new window.
       // Pinned tabs cannot be torn off.
       if (wasDragging === tabId && event && event.dropEffect === 'none' && !tab.isPinned) {
-        api.command({ type: 'tab:detach', id: tabId });
+        api.command({ type: 'tab:drag-end', id: tabId });
       }
     });
 
