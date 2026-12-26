@@ -545,7 +545,11 @@ Not covered by automated tests:
 - AI Mode is bring-your-own-key (Gemini or OpenAI-compatible) rather than Google's AI Mode;
   Google account sign-in works through the real Google page and bookmarks/extensions mirror
   directly with the local Chrome profile, but Google's own sync service, Cast, profile
-  migration and Google's real Safe Browsing API remain unimplemented. Translate,
+  migration and Google's real Safe Browsing API remain unimplemented. Cast and Google
+  Sync are platform limits rather than unfinished work: they need Google's media-router
+  and sync/GCM server components (Chrome OAuth client, sync cryptographer keys), none
+  of which exist in the open Castlabs ECS/Chromium build this app runs on, so they
+  cannot be reproduced faithfully from an Electron shell. Translate,
   password manager and update service are functional subsets as described in §4.
 
 **Platform**
