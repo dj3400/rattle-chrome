@@ -2566,8 +2566,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       { label: 'Send to your devices', icon: 'i-share', disabled: true },
       { sep: true },
       { label: 'Close', icon: 'i-close', action: command({ type: 'tab:close', id: tabId }) },
-      { label: 'Close other tabs', action: command({ type: 'tab:close-others', id: tabId }), disabled: state.tabs.length < 2 },
-      { label: 'Close tabs to right', action: command({ type: 'tab:close-right', id: tabId }), disabled: index >= state.tabs.length - 1 },
+      { label: 'Close other tabs', action: command({ type: 'tab:close-others', id: tabId }), disabled: !state.tabs.some((item) => item.id !== tabId && !item.isPinned) },
+      { label: 'Close tabs to right', action: command({ type: 'tab:close-right', id: tabId }), disabled: !state.tabs.slice(index + 1).some((item) => !item.isPinned) },
       { sep: true },
       { label: 'Reopen closed tab', action: command({ type: 'tab:reopen' }) },
     ];

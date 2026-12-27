@@ -1395,6 +1395,63 @@ async function main() {
       assertEqual(readThirdProfile().session.closed.length, 0, 'empty closed stack remains persisted');
       ok('consumed closed tabs are not reloaded from an empty stack');
 
+      // Bulk-close menu availability must account for pinned tabs, not just
+      // tab count and position. Pinning all tabs leaves nothing to close.
+      const pinnedIds = await shell3.evaluate(`[...document.querySelectorAll('.tab')].map((node) => node.dataset.id)`);
+      assertEqual(pinnedIds.length, 3, 'three tabs available for pinned bulk-close test');
+      await shell3.evaluate(`(() => {
+        for (const id of ${JSON.stringify(pinnedIds)}) window.browserAPI.command({ type: 'tab:pin', id, pinned: true });
+        return true;
+      })()`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.pinned').length`)) === 3, { label: 'all tabs pinned' });
+      const bulkAnchorId = await shell3.evaluate(`document.querySelector('.tab').dataset.id`);
+      const openBulkMenu = async () => {
+        await shell3.evaluate(`(() => {
+          const node = document.querySelector('.tab[data-id="${bulkAnchorId}"]');
+          const rect = node.getBoundingClientRect();
+          node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: rect.left + 60, clientY: rect.top + 16, button: 2 }));
+          return true;
+        })()`);
+        await waitFor(async () => (await shell3.evaluate(`document.querySelector('#tabContextMenu').hidden`)) === false, { label: 'bulk-close context menu open' });
+      };
+      await openBulkMenu();
+      const bulkDisabled = await shell3.evaluate(`(() => {
+        const item = (label) => [...document.querySelectorAll('#tabContextMenu .context-item')].find((node) => node.textContent.trim().startsWith(label));
+        return {
+          closeOthers: item('Close other tabs')?.classList.contains('disabled'),
+          closeRight: item('Close tabs to right')?.classList.contains('disabled'),
+        };
+      })()`);
+      assertEqual(bulkDisabled.closeOthers, true, 'Close other tabs is disabled when every other tab is pinned');
+      assertEqual(bulkDisabled.closeRight, true, 'Close tabs to right is disabled when every tab to the right is pinned');
+      ok('bulk-close menu items disable when only pinned tabs remain');
+      await shell3.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('#tabContextMenu').hidden`)) === true, { label: 'bulk-close menu closed' });
+
+      const lastPinnedId = await shell3.evaluate(`[...document.querySelectorAll('.tab')].at(-1).dataset.id`);
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:pin', id: ${JSON.stringify(lastPinnedId)}, pinned: false }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.pinned').length`)) === 2, { label: 'one tab unpinned' });
+      await openBulkMenu();
+      assertEqual(await shell3.evaluate(`(() => {
+        const item = [...document.querySelectorAll('#tabContextMenu .context-item')].find((node) => node.textContent.trim().startsWith('Close tabs to right'));
+        if (!item || item.classList.contains('disabled')) return false;
+        item.click();
+        return true;
+      })()`), true, 'Close tabs to right is enabled for an unpinned tab to the right');
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length === 2 && document.querySelectorAll('.tab.pinned').length === 2`)) === true, { label: 'close-right preserves pinned tabs' });
+
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}?close-other=1`)} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length === 3 && document.querySelectorAll('.tab.pinned').length === 2`)) === true, { label: 'unpinned tab added for close-other' });
+      await openBulkMenu();
+      assertEqual(await shell3.evaluate(`(() => {
+        const item = [...document.querySelectorAll('#tabContextMenu .context-item')].find((node) => node.textContent.trim().startsWith('Close other tabs'));
+        if (!item || item.classList.contains('disabled')) return false;
+        item.click();
+        return true;
+      })()`), true, 'Close other tabs is enabled for an unpinned tab');
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length === 2 && document.querySelectorAll('.tab.pinned').length === 2`)) === true, { label: 'close-other preserves pinned tabs' });
+      ok('bulk-close menu commands preserve pinned tabs');
+
       await shell3.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
       await waitFor(async () => child3Exited, { label: 'third app exit', timeout: 8000 });
     } finally {
