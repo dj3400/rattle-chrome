@@ -853,6 +853,9 @@ const SHIM_FILES = {
       }
     }
   } catch { /* keep native debugger */ }
+  if (extBridge && (!cookieManifest || !cookiePermissions.has('debugger'))) {
+    try { chromeApi.debugger = undefined; } catch {}
+  }
 
   // Relay navigation events from content scripts to the service worker.
   // Content blockers (AdGuard) build their per-tab frame context and cosmetic

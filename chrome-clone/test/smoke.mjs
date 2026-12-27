@@ -1456,7 +1456,7 @@ async function main() {
       manifest_version: 3,
       name: 'Rattle Active Tab Smoke',
       version: '1.0',
-      permissions: ['tabs', 'activeTab', 'scripting', 'cookies', 'webNavigation'],
+      permissions: ['tabs', 'activeTab', 'scripting', 'cookies', 'webNavigation', 'debugger'],
       host_permissions: ['https://example.com/*'],
       background: { service_worker: 'sw.js' },
       action: { default_title: 'Active Tab Capture', default_icon: 'icon.png' },
@@ -1643,6 +1643,10 @@ async function main() {
       assert(unauthorizedScripting.error && /scripting.*permission/i.test(unauthorizedScripting.error), `direct scripting bridge call is denied: ${JSON.stringify(unauthorizedScripting)}`);
       ok('extension scripting API requires the scripting permission');
 
+      const unauthorizedDebugger = await noCookieWorker.evaluate(`({ apiType: typeof chrome.debugger })`);
+      assertEqual(unauthorizedDebugger.apiType, 'undefined', 'extensions without debugger permission do not receive the API');
+      ok('extension debugger API requires the debugger permission');
+
       const unauthorizedWebNavigation = await noCookieWorker.evaluate(`({ apiType: typeof chrome.webNavigation })`);
       assertEqual(unauthorizedWebNavigation.apiType, 'undefined', 'extensions without webNavigation permission do not receive the API');
       ok('extension webNavigation API requires the webNavigation permission');
@@ -1724,6 +1728,9 @@ async function main() {
       const permittedWebNavigation = await activeTabWorker.evaluate(`({ apiType: typeof chrome.webNavigation })`);
       assertEqual(permittedWebNavigation.apiType, 'object', 'extensions with webNavigation permission retain the API');
       ok('extension webNavigation API remains available with its permission');
+      const permittedDebugger = await activeTabWorker.evaluate(`({ apiType: typeof chrome.debugger })`);
+      assertEqual(permittedDebugger.apiType, 'object', 'extensions with debugger permission retain the API');
+      ok('extension debugger API remains available with its permission');
 
       // The cookies API needs both its own permission and host access. Use the
       // active-tab fixture with only an example.com host grant; a local cookie
