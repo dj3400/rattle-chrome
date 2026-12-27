@@ -1638,7 +1638,18 @@ function buildExtensionWorkerHandlers() {
       return erased;
     },
     'downloads.setShelfEnabled': () => undefined,
-    'downloads.getFileIcon': () => '',
+    'downloads.getFileIcon': async (_runtimeId, id, options = {}) => {
+      const record = findRecord(id);
+      if (!record || !record.path || !fs.existsSync(record.path)) return '';
+      const size = options && ['small', 'normal', 'large'].includes(options.size) ? options.size : 'large';
+      try {
+        const image = await app.getFileIcon(record.path, { size });
+        const dataUrl = image && typeof image.toDataURL === 'function' ? image.toDataURL() : '';
+        return typeof dataUrl === 'string' && /^data:image\//i.test(dataUrl) ? dataUrl : '';
+      } catch {
+        return '';
+      }
+    },
   };
 }
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem

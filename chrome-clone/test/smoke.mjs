@@ -1347,8 +1347,11 @@ async function main() {
         headers: { 'X-Rattle-Smoke': 'header-ok' },
       }))
       .then(async (id) => {
+        await waitForDownloadState(id, 'complete');
         const items = await chrome.downloads.search({ id });
         reportDownload({ type: 'extension-download', id, items });
+        const icon = await chrome.downloads.getFileIcon(id, { size: 'small' });
+        reportDownload({ type: 'extension-file-icon', id, icon });
         const dangerId = await chrome.downloads.download({
           url: 'http://127.0.0.1:${sitePort}/dangerous',
           filename: 'extension-danger.exe',
@@ -1420,6 +1423,11 @@ async function main() {
       }, { label: 'extension download file and headers', timeout: 15000 });
       assert((extensionDownloadEvent.items || []).some((item) => item.id === extensionDownloadEvent.id && String(item.url).includes('/extension-download')), 'returned ID is searchable through chrome.downloads.search');
       ok('extension downloads API starts a real download and returns a searchable ID');
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-file-icon'), { label: 'extension download file icon', timeout: 15000 });
+      const extensionIconEvent = extensionEvents.find((event) => event.type === 'extension-file-icon');
+      assert(typeof extensionIconEvent.icon === 'string' && extensionIconEvent.icon.startsWith('data:image/'), 'getFileIcon returns a native image data URL');
+      ok('extension downloads API returns file icons');
 
       await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-danger-accepted' || event.type === 'extension-download-error'), { label: 'extension dangerous download decision', timeout: 15000 });
       const extensionDangerEvent = extensionEvents.find((event) => event.type === 'extension-danger-accepted' || event.type === 'extension-download-error');
