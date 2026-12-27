@@ -66,6 +66,11 @@ function readChromeFaviconMap(chromeDataDir, bookmarks) {
     .filter((bookmark) => bookmark && typeof bookmark.url === 'string' && faviconHostFor(bookmark.url));
   const neededHosts = new Set(bookmarkList.map((bookmark) => faviconHostFor(bookmark.url)));
   if (!neededHosts.size) return {};
+  const neededPages = new Set();
+  for (const bookmark of bookmarkList) {
+    neededPages.add(bookmark.url);
+    try { neededPages.add(`${new URL(bookmark.url).origin}/`); } catch { /* invalid URLs were filtered above */ }
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-chrome-favicons-'));
   const copy = path.join(tmpDir, 'Favicons');
   let db = null;
@@ -77,14 +82,27 @@ function readChromeFaviconMap(chromeDataDir, bookmarks) {
       }
     }
     db = new DatabaseSync(copy, { readOnly: true });
-    // Read only lightweight mapping/bitmap metadata first. Icon blobs can add
-    // up to many megabytes in Chrome's database; only the handful of icons
-    // actually referenced by Rattle bookmarks are decoded.
-    const mappings = db.prepare('SELECT page_url AS pageUrl, icon_id AS iconId FROM icon_mapping').all();
-    const bitmapMeta = db.prepare('SELECT icon_id AS iconId, width AS width, height AS height FROM favicon_bitmaps WHERE length(image_data) > 0').all();
+    // Filter mappings in SQLite instead of materializing Chrome's complete
+    // icon tables. The temporary host list also avoids SQLite parameter limits
+    // for profiles with many bookmarks. Rows are iterated, never collected with
+    // StatementSync.all(), and only metadata for relevant icons is retained.
+    db.function('rattle_favicon_host', { deterministic: true }, (value) => (
+      faviconHostFor(value == null ? '' : String(value))
+    ));
+    db.exec('CREATE TEMP TABLE rattle_favicon_hosts (host TEXT PRIMARY KEY)');
+    const insertHost = db.prepare('INSERT INTO temp.rattle_favicon_hosts (host) VALUES (?)');
+    for (const host of neededHosts) insertHost.run(host);
 
+    const candidateQuery = `
+      SELECT m.page_url AS pageUrl, m.icon_id AS iconId, b.width AS width, b.height AS height
+      FROM icon_mapping AS m
+      JOIN favicon_bitmaps AS b ON b.icon_id = m.icon_id
+      WHERE rattle_favicon_host(m.page_url) IN (SELECT host FROM temp.rattle_favicon_hosts)
+        AND length(b.image_data) > 0
+    `;
+    const candidates = db.prepare(candidateQuery);
     const metaByIcon = new Map();
-    for (const row of bitmapMeta) {
+    for (const row of candidates.iterate()) {
       const iconId = Number(row && row.iconId);
       if (!Number.isFinite(iconId)) continue;
       const width = Number(row.width) || 0;
@@ -97,7 +115,7 @@ function readChromeFaviconMap(chromeDataDir, bookmarks) {
 
     const bestByPage = new Map();
     const bestByHost = new Map();
-    for (const row of mappings) {
+    for (const row of candidates.iterate()) {
       if (!row || !row.pageUrl) continue;
       const pageUrl = String(row.pageUrl);
       const host = faviconHostFor(pageUrl);
@@ -106,8 +124,12 @@ function readChromeFaviconMap(chromeDataDir, bookmarks) {
       const meta = metaByIcon.get(iconId);
       if (!meta) continue;
       const candidate = { iconId, width: meta.width, height: meta.height, score: meta.score, host, pageUrl };
-      const currentPage = bestByPage.get(pageUrl);
-      if (!currentPage || candidate.score > currentPage.score) bestByPage.set(pageUrl, candidate);
+      // Only exact bookmark pages and their origins are consulted below; do
+      // not retain a best-candidate entry for every page on a popular host.
+      if (neededPages.has(pageUrl)) {
+        const currentPage = bestByPage.get(pageUrl);
+        if (!currentPage || candidate.score > currentPage.score) bestByPage.set(pageUrl, candidate);
+      }
       const currentHost = bestByHost.get(host);
       if (!currentHost || candidate.score > currentHost.score) bestByHost.set(host, candidate);
     }
@@ -142,18 +164,20 @@ function readChromeFaviconMap(chromeDataDir, bookmarks) {
         SELECT icon_id AS iconId, width AS width, image_data AS image
         FROM favicon_bitmaps
         WHERE icon_id IN (${placeholders}) AND length(image_data) > 0
-      `).all(...chunk);
+          AND length(image_data) <= 24000
+      `).iterate(...chunk);
       for (const row of rows) {
         if (!row || !row.image) continue;
         const iconId = Number(row.iconId);
+        const score = candidateScore(row.width);
+        const current = blobsByIcon.get(iconId);
+        if (current && score <= current.score) continue;
         const buffer = Buffer.isBuffer(row.image) ? row.image : Buffer.from(row.image);
         const mime = imageMime(buffer);
         if (!mime) continue;
         const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`;
         if (dataUrl.length > 32000) continue;
-        const score = candidateScore(row.width);
-        const current = blobsByIcon.get(iconId);
-        if (!current || score > current.score) blobsByIcon.set(iconId, { dataUrl, score });
+        blobsByIcon.set(iconId, { dataUrl, score });
       }
     }
 

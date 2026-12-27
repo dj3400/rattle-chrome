@@ -5,8 +5,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 
 const { Store } = require('../src/main/store');
+const chromeFavicons = require('../src/main/chrome-favicons');
 const chromeSync = require('../src/main/chrome-sync');
 const chromeImport = require('../src/main/chrome-import');
 
@@ -352,6 +354,79 @@ test('chrome sync: same-version re-extract repairs changed files and unchanged t
     assert.equal(third.extensionsChanged, false);
     assert.equal(opts3.loaded.length, 0, 'no file copy or reload when the source stamp is unchanged');
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('chrome favicons: SQLite import streams relevant rows and preserves icon selection', () => {
+  const root = tempDir('rattle-chrome-favicons-');
+  const chromeRoot = path.join(root, 'Chrome User Data');
+  const profileDir = path.join(chromeRoot, 'Default');
+  fs.mkdirSync(profileDir, { recursive: true });
+  const dbFile = path.join(profileDir, 'Favicons');
+  const db = new DatabaseSync(dbFile);
+  db.exec(`
+    CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER);
+    CREATE TABLE favicon_bitmaps (icon_id INTEGER, width INTEGER, height INTEGER, image_data BLOB);
+  `);
+  const png = (id, size = 8) => {
+    const data = Buffer.alloc(size, id);
+    data.set([0x89, 0x50, 0x4e, 0x47], 0);
+    return data;
+  };
+  const addMapping = db.prepare('INSERT INTO icon_mapping (page_url, icon_id) VALUES (?, ?)');
+  const addBitmap = db.prepare('INSERT INTO favicon_bitmaps (icon_id, width, height, image_data) VALUES (?, ?, ?, ?)');
+  // Exact-page candidate: icon 1 has a second bitmap row, so its best width
+  // must be used when comparing it with icon 2.
+  addMapping.run('https://www.exact.test/exact', 1);
+  addMapping.run('https://www.exact.test/exact', 2);
+  addBitmap.run(1, 16, 16, png(1));
+  addBitmap.run(1, 64, 64, png(1));
+  addBitmap.run(2, 32, 32, png(2));
+  // Origin fallback for a bookmark on another path on the same host.
+  addMapping.run('https://origin.test/', 4);
+  addBitmap.run(4, 48, 48, png(4));
+  // Host fallback chooses the largest suitable icon for the host.
+  addMapping.run('https://fallback.test/a', 5);
+  addMapping.run('https://fallback.test/b', 6);
+  addBitmap.run(5, 16, 16, png(5));
+  addBitmap.run(6, 64, 64, png(6));
+  // This host has only an oversized blob; it must not be base64-encoded.
+  addMapping.run('https://oversize.test/page', 7);
+  addBitmap.run(7, 64, 64, png(7, 30000));
+  // An unrelated host must not be loaded into the result.
+  addMapping.run('https://unrelated.test/', 8);
+  addBitmap.run(8, 128, 128, png(8));
+  db.close();
+
+  const bookmarks = [
+    { url: 'https://www.exact.test/exact' },
+    { url: 'https://origin.test/path' },
+    { url: 'https://fallback.test/no-page' },
+    { url: 'https://oversize.test/' },
+  ];
+  const originalPrepare = DatabaseSync.prototype.prepare;
+  let allCalls = 0;
+  DatabaseSync.prototype.prepare = function (...args) {
+    const statement = originalPrepare.apply(this, args);
+    const originalAll = statement.all;
+    statement.all = (...allArgs) => {
+      allCalls += 1;
+      return originalAll.apply(statement, allArgs);
+    };
+    return statement;
+  };
+  try {
+    const result = chromeFavicons.readChromeFaviconMap(chromeRoot, bookmarks);
+    assert.equal(allCalls, 0, 'favicon import must not materialize query results with all()');
+    assert.deepEqual(Object.keys(result).sort(), ['exact.test', 'fallback.test', 'origin.test']);
+    const iconId = (host) => Buffer.from(result[host].split(',')[1], 'base64').at(-1);
+    assert.equal(iconId('exact.test'), 1, 'exact page uses the icon with the best bitmap metadata');
+    assert.equal(iconId('origin.test'), 4, 'origin fallback is preserved');
+    assert.equal(iconId('fallback.test'), 6, 'host fallback chooses the best width');
+    assert.equal(result['oversize.test'], undefined, 'oversized blobs are skipped before encoding');
+  } finally {
+    DatabaseSync.prototype.prepare = originalPrepare;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
