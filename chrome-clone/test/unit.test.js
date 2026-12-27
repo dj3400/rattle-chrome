@@ -761,6 +761,10 @@ test('synchronous LRU cache evicts old values and refreshes cache hits', () => {
   cache.set('a', 4);
   assert.equal(cache.size, 2);
   assert.equal(cache.get('a'), 4);
+  cache.delete('a');
+  assert.equal(cache.get('a'), undefined);
+  assert.equal(cache.size, 1);
+  assert.equal(cache.get('c'), 3);
   cache.clear();
   assert.equal(cache.size, 0);
 });

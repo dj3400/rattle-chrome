@@ -35,6 +35,7 @@ const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
 const { registerDefaultProtocols, registerWebFileAssociations } = require('./default-browser');
 const { createBoundedPromiseCache } = require('./bounded-promise-cache');
+const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
 
 // Feature modules that are not needed to open the first window are loaded on
@@ -436,7 +437,7 @@ const extensionScriptInjectTimers = new Map(); // `${tabId}|${runtimeId}|${scrip
 const extensionScriptInjectedKeys = new Set(); // `${tabId}|${runtimeId}|${scriptId}|${url}`
 const extensionUrlPatternRegexCache = new Map();
 const extensionInjectionFileCache = new Map();
-const extensionDirRuntimeCache = new Map();
+const extensionDirRuntimeCache = createLruCache(64);
 
 function ensureExtensionWorkerBridge() {
   if (!extensionWorkerBridgeInstance) {
@@ -808,6 +809,7 @@ function extensionDirForRuntime(runtimeId) {
   if (!id || !store || !Array.isArray(store.data.extensions)) return '';
   const cached = extensionDirRuntimeCache.get(id);
   if (cached && Date.now() - cached.at < 5000 && fs.existsSync(cached.path)) return cached.path;
+  if (cached) extensionDirRuntimeCache.delete(id);
   let found = '';
   const ext = store.data.extensions.find((item) => item && (item.runtimeId === id || item.id === id));
   if (ext && ext.path && fs.existsSync(ext.path)) found = ext.path;
@@ -816,6 +818,7 @@ function extensionDirForRuntime(runtimeId) {
     if (fs.existsSync(direct)) found = direct;
   }
   if (found) extensionDirRuntimeCache.set(id, { path: found, at: Date.now() });
+  else extensionDirRuntimeCache.delete(id);
   return found;
 }
 
