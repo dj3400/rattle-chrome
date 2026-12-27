@@ -84,6 +84,55 @@ test('checkForUpdate and downloadUpdate work against a real local HTTP server', 
   }
 });
 
+test('downloadUpdate streams with a hard byte cap and cleans temporary files', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-update-stream-'));
+  try {
+    const chunks = [Buffer.from('ab'), Buffer.from('cdef')];
+    let index = 0;
+    let cancelled = false;
+    let arrayBufferCalled = false;
+    const body = {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true };
+            return { done: false, value: chunks[index++] };
+          },
+          async cancel() { cancelled = true; },
+          releaseLock() {},
+        };
+      },
+      async cancel() { cancelled = true; },
+    };
+    const response = {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body,
+      async arrayBuffer() {
+        arrayBufferCalled = true;
+        throw new Error('arrayBuffer must not be used for streamed updates');
+      },
+    };
+    const dest = path.join(dir, 'update.exe');
+    await assert.rejects(
+      () => update.downloadUpdate({
+        url: 'https://example.com/update.exe',
+        destPath: dest,
+        fetchImpl: async () => response,
+        maxBytes: 4,
+      }),
+      /unexpectedly large/,
+    );
+    assert.equal(cancelled, true, 'the response body is cancelled when the cap is exceeded');
+    assert.equal(arrayBufferCalled, false, 'the installer is not buffered in memory');
+    assert.equal(fs.existsSync(dest), false);
+    assert.deepEqual(fs.readdirSync(dir), [], 'the partial temporary download is removed');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('checkForUpdate surfaces HTTP and JSON errors', async () => {
   const badStatus = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await assert.rejects(() => update.checkForUpdate({ feedUrl: 'http://x/feed', currentVersion: '0.1.0', fetchImpl: badStatus }), /HTTP 500/);

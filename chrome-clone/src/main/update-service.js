@@ -88,25 +88,85 @@ async function checkForUpdate({ feedUrl, currentVersion, fetchImpl = globalThis.
   };
 }
 
-async function downloadUpdate({ url, sha256, destPath, fetchImpl = globalThis.fetch, timeoutMs = 120000 }) {
+const DEFAULT_UPDATE_MAX_BYTES = 512 * 1024 * 1024;
+
+async function downloadUpdate({ url, sha256, destPath, fetchImpl = globalThis.fetch, timeoutMs = 120000, maxBytes = DEFAULT_UPDATE_MAX_BYTES }) {
   let parsed;
   try { parsed = new URL(String(url)); } catch { throw new Error('Invalid update download URL.'); }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Invalid update download URL.');
   if (!destPath) throw new Error('A destination path is required.');
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new Error('Invalid update download size limit.');
   const response = await fetchImpl(parsed.toString(), { signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`Update download failed with HTTP ${response.status}.`);
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (!buffer.length) throw new Error('Update download was empty.');
-  if (buffer.length > 512 * 1024 * 1024) throw new Error('Update download is unexpectedly large.');
-  if (sha256) {
-    const digest = crypto.createHash('sha256').update(buffer).digest('hex');
-    if (digest !== String(sha256).toLowerCase()) throw new Error('Update file failed SHA-256 verification.');
+  const cancelResponse = async () => {
+    try {
+      if (response.body && typeof response.body.cancel === 'function') await response.body.cancel();
+    } catch { /* the response may already be closed or locked */ }
+  };
+  const declaredLength = Number(response.headers && typeof response.headers.get === 'function'
+    ? response.headers.get('content-length')
+    : 0) || 0;
+  if (declaredLength > maxBytes) {
+    await cancelResponse();
+    throw new Error('Update download is unexpectedly large.');
   }
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tmp = `${destPath}.${process.pid}.download`;
-  fs.writeFileSync(tmp, buffer);
-  fs.renameSync(tmp, destPath);
-  return { path: destPath, bytes: buffer.length, sha256: sha256 || crypto.createHash('sha256').update(buffer).digest('hex') };
+  await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+  const tmp = `${destPath}.${process.pid}.${Date.now()}.download`;
+  const hash = crypto.createHash('sha256');
+  let handle = null;
+  let reader = null;
+  let bytes = 0;
+  const writeChunk = async (value) => {
+    const chunk = Buffer.from(value);
+    if (!chunk.length) return;
+    bytes += chunk.length;
+    if (bytes > maxBytes) throw new Error('Update download is unexpectedly large.');
+    hash.update(chunk);
+    let offset = 0;
+    while (offset < chunk.length) {
+      const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset, null);
+      if (!bytesWritten) throw new Error('Could not write the update download.');
+      offset += bytesWritten;
+    }
+  };
+  try {
+    handle = await fs.promises.open(tmp, 'w');
+    if (response.body && typeof response.body.getReader === 'function') {
+      reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await writeChunk(value);
+      }
+    } else if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
+      for await (const value of response.body) await writeChunk(value);
+    } else {
+      throw new Error('Update download response does not provide a readable stream.');
+    }
+    await handle.close();
+    handle = null;
+    if (!bytes) throw new Error('Update download was empty.');
+    const digest = hash.digest('hex');
+    if (sha256 && digest !== String(sha256).toLowerCase()) {
+      throw new Error('Update file failed SHA-256 verification.');
+    }
+    await fs.promises.rename(tmp, destPath);
+    return { path: destPath, bytes, sha256: sha256 || digest };
+  } catch (error) {
+    if (reader) {
+      try { await reader.cancel(); } catch { /* response may already be closed */ }
+    }
+    if (handle) {
+      try { await handle.close(); } catch { /* best effort cleanup */ }
+    }
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+    await cancelResponse();
+    throw error;
+  } finally {
+    if (reader) {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+  }
 }
 
 function updateFileName(version, url) {
