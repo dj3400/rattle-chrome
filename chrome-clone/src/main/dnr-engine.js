@@ -1042,6 +1042,7 @@ class DnrEngine {
   }
 
   async compileStaticRuleset(ext, resource, disabledIds, fingerprint) {
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return null;
     const startedAt = Date.now();
     let heavy = false;
     try {
@@ -1050,7 +1051,7 @@ class DnrEngine {
       const tRead = HITCH_DEBUG ? performance.now() : 0;
       const source = await fs.promises.readFile(full, 'utf8');
       if (HITCH_DEBUG) hitchLogDnr('staticRead', { id: ext.id, resource: resource.id, bytes: source.length, ms: Math.round(performance.now() - tRead) });
-      if (!this.extensions.has(ext.runtimeId)) return null;
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
       if (source.length > 1024 * 1024) {
         heavy = true;
         this.beginHeavyCompile();
@@ -1066,6 +1067,7 @@ class DnrEngine {
         runtimeId: ext.runtimeId,
         source: `static:${resource.id}`,
       }, { sliceMs: 10 });
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
       if (HITCH_DEBUG) hitchLogDnr('staticCompile', { id: ext.id, resource: resource.id, ms: Math.round(performance.now() - tCompile), total: Math.round(performance.now() - startedAt) });
       compiled.fingerprint = fingerprint || '';
       compiled.sourceKind = 'static';
@@ -1082,6 +1084,7 @@ class DnrEngine {
   }
 
   async compileRuntimeRuleset(ext, kind, rawRules, fingerprint) {
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return null;
     if (!Array.isArray(rawRules) || rawRules.length === 0) return null;
     const startedAt = Date.now();
     hitchLogDnr('runtimeCompileStart', { id: ext.id, kind, count: rawRules.length });
@@ -1093,6 +1096,7 @@ class DnrEngine {
         runtimeId: ext.runtimeId,
         source: kind,
       }, { sliceMs: 10 });
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
       compiled.sourceKind = kind;
       compiled.fingerprint = fingerprint || '';
       this.stats.ruleSetsLoaded += 1;
@@ -1107,9 +1111,10 @@ class DnrEngine {
   }
 
   async syncStaticRuleSets(ext) {
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return;
     const next = new Map();
     for (const id of ext.enabledRulesetIds) {
-      if (!this.extensions.has(ext.runtimeId)) return;
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       const resource = ext.manifestRuleResources.get(id);
       if (!resource) continue;
       const disabled = ext.disabledRulesetIds.get(id);
@@ -1120,6 +1125,7 @@ class DnrEngine {
         continue;
       }
       const computed = await this.compileStaticRuleset(ext, resource, disabled, fingerprint);
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       if (computed) {
         next.set(id, computed);
         // Activate each ruleset as soon as it finishes so a large filter list
@@ -1128,6 +1134,7 @@ class DnrEngine {
         this.rebuildActive(ext);
       }
     }
+    if (this.extensions.get(ext.runtimeId) !== ext) return;
     ext.staticRuleSets = next;
     this.rebuildActive(ext);
   }
@@ -1155,6 +1162,7 @@ class DnrEngine {
   // booting the worker (which later wakes on the first page and reuses the same
   // compiled snapshot because the rule fingerprint matches).
   async syncPersistedDynamicRules(ext) {
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return;
     const file = this.persistedDynamicRulesPath(ext);
     if (!file) return;
     let stat;
@@ -1167,13 +1175,13 @@ class DnrEngine {
       const parsed = JSON.parse(text);
       rules = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.rules) ? parsed.rules : []);
     } catch { return; }
-    if (!this.extensions.has(ext.runtimeId)) return;
+    if (this.extensions.get(ext.runtimeId) !== ext) return;
     ext.persistedDynamicStat = statKey;
     const fingerprint = runtimeRulesFingerprint('dynamic', rules);
     if (rules.length) {
       if (!ext.dynamicRuleSet || ext.dynamicFingerprint !== fingerprint) {
         const compiled = await this.compileRuntimeRuleset(ext, 'dynamic', rules, fingerprint);
-        if (!this.extensions.has(ext.runtimeId)) return;
+        if (this.extensions.get(ext.runtimeId) !== ext) return;
         ext.dynamicRuleSet = compiled;
         ext.dynamicFingerprint = fingerprint;
       }
@@ -1181,10 +1189,12 @@ class DnrEngine {
       ext.dynamicRuleSet = null;
       ext.dynamicFingerprint = '';
     }
+    if (this.extensions.get(ext.runtimeId) !== ext) return;
     this.rebuildActive(ext);
   }
 
   rebuildActive(ext) {
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return;
     const active = [];
     for (const id of ext.enabledRulesetIds) {
       const set = ext.staticRuleSets.get(id);
@@ -1222,6 +1232,7 @@ class DnrEngine {
           state = await this.queryWorkerState(ext);
         } else {
           await this.syncPersistedDynamicRules(ext);
+          if (this.extensions.get(ext.runtimeId) !== ext) return;
           ext.compiledReady = true;
           return;
         }
@@ -1303,7 +1314,9 @@ class DnrEngine {
         hitchLogDnr('dnrFingerprint', { id: ext.id, kind: 'dynamic', count: dynamicRules.length, ms: Math.round(performance.now() - tFp) });
         if (dynamicRules.length) {
           if (!ext.dynamicRuleSet || ext.dynamicFingerprint !== dynamicFingerprint) {
-            ext.dynamicRuleSet = await this.compileRuntimeRuleset(ext, 'dynamic', dynamicRules, dynamicFingerprint);
+            const compiled = await this.compileRuntimeRuleset(ext, 'dynamic', dynamicRules, dynamicFingerprint);
+            if (this.extensions.get(ext.runtimeId) !== ext) return;
+            ext.dynamicRuleSet = compiled;
             ext.dynamicFingerprint = dynamicFingerprint;
           }
         } else {
@@ -1320,7 +1333,9 @@ class DnrEngine {
         hitchLogDnr('dnrFingerprint', { id: ext.id, kind: 'session', count: sessionRules.length, ms: Math.round(performance.now() - tFpS) });
         if (sessionRules.length) {
           if (!ext.sessionRuleSet || ext.sessionFingerprint !== sessionFingerprint) {
-            ext.sessionRuleSet = await this.compileRuntimeRuleset(ext, 'session', sessionRules, sessionFingerprint);
+            const compiled = await this.compileRuntimeRuleset(ext, 'session', sessionRules, sessionFingerprint);
+            if (this.extensions.get(ext.runtimeId) !== ext) return;
+            ext.sessionRuleSet = compiled;
             ext.sessionFingerprint = sessionFingerprint;
           }
         } else {
@@ -1328,6 +1343,7 @@ class DnrEngine {
           ext.sessionFingerprint = '';
         }
       }
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       this.rebuildActive(ext);
       ext.compiledReady = true;
       // An extension with no static rulesets and no runtime rules whose worker

@@ -614,6 +614,33 @@ test('dnr: stale refreshes cannot resume after extension replacement', async () 
   assert.equal(oldExtension.refreshTimer, undefined, 'stale instances cannot schedule new refresh timers');
 });
 
+test('dnr: stale static compilation cannot rebuild a replaced extension', async () => {
+  const { DnrEngine } = require('../src/main/dnr-engine');
+  const engine = new DnrEngine({ partition: 'persist:test', preloadPath: '' });
+  const oldExtension = {
+    runtimeId: 'ext-static-replaced',
+    enabledRulesetIds: new Set(['rules']),
+    disabledRulesetIds: new Map(),
+    manifestRuleResources: new Map([['rules', { id: 'rules', path: 'rules.json' }]]),
+    staticRuleSets: new Map(),
+  };
+  engine.extensions.set(oldExtension.runtimeId, oldExtension);
+  engine.staticFingerprint = () => 'fingerprint';
+  let releaseCompile;
+  const compiling = new Promise((resolve) => { releaseCompile = resolve; });
+  engine.compileStaticRuleset = () => compiling;
+  let rebuilds = 0;
+  engine.rebuildActive = () => { rebuilds += 1; };
+  const syncing = engine.syncStaticRuleSets(oldExtension);
+  const replacement = { runtimeId: oldExtension.runtimeId };
+  engine.extensions.set(oldExtension.runtimeId, replacement);
+  releaseCompile({ id: 1 });
+  await syncing;
+  assert.equal(oldExtension.staticRuleSets.size, 0, 'a removed extension does not retain late compiled rules');
+  assert.equal(rebuilds, 0, 'a stale compilation cannot rebuild the active ruleset set');
+  assert.equal(engine.extensions.get(oldExtension.runtimeId), replacement);
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');
