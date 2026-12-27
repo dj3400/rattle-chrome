@@ -434,6 +434,7 @@ let extTabSeq = 0;
 const extDownloadIds = new Map(); // store download id -> numeric extension download id
 const extDownloadRecords = new Map(); // numeric id -> store download id
 let extDownloadSeq = 0;
+const pendingExtensionDownloadRequests = new Map(); // webContents id -> pending extension downloads
 let extensionWorkerBridgeInstance = null;
 const extensionInsertedCss = new Map(); // numerical tab id -> [{ css, key }]
 const extensionRegisteredScripts = new Map(); // runtimeId -> [{ id, matches, excludeMatches, js, css, runAt, allFrames }]
@@ -727,6 +728,171 @@ function resolveExtensionDownloadRecordId(value) {
   if (Number.isFinite(numeric) && extDownloadRecords.has(numeric)) return extDownloadRecords.get(numeric);
   if (typeof value === 'string' && value) return value;
   return null;
+}
+
+function extensionDownloadRequestKey(webContents) {
+  try { return webContents && !webContents.isDestroyed() ? String(webContents.id) : 'session'; } catch { return 'session'; }
+}
+
+function removePendingExtensionDownload(request) {
+  if (!request) return;
+  const list = pendingExtensionDownloadRequests.get(request.key);
+  if (!list) return;
+  const index = list.indexOf(request);
+  if (index >= 0) list.splice(index, 1);
+  if (!list.length) pendingExtensionDownloadRequests.delete(request.key);
+}
+
+function takePendingExtensionDownload(webContents, item) {
+  let key = extensionDownloadRequestKey(webContents);
+  let list = pendingExtensionDownloadRequests.get(key);
+  let chain = [];
+  let url = '';
+  try { chain = item.getURLChain() || []; } catch { /* item may already be gone */ }
+  try { url = item.getURL(); } catch { /* item may already be gone */ }
+  const matches = (candidateList) => {
+    if (!candidateList || !candidateList.length) return -1;
+    return candidateList.findIndex((request) => request.url === url || chain.includes(request.url));
+  };
+  let index = matches(list);
+  // A session-initiated download can have no WebContents. In that case only
+  // correlate an unambiguous URL match; never steal an unrelated tab download.
+  if (index < 0 && (!webContents || key === 'session')) {
+    for (const [candidateKey, candidateList] of pendingExtensionDownloadRequests) {
+      const candidateIndex = matches(candidateList);
+      if (candidateIndex >= 0) {
+        list = candidateList;
+        key = candidateKey;
+        index = candidateIndex;
+        break;
+      }
+    }
+  }
+  if (!list || index < 0) return null;
+  const [request] = list.splice(index, 1);
+  if (!list.length) pendingExtensionDownloadRequests.delete(key);
+  return request;
+}
+
+function validateExtensionDownloadFilename(filename) {
+  if (path.isAbsolute(filename)) throw new Error('Download filename must be relative to the download directory');
+  const normalized = filename.split('\\').join(path.sep).split('/').join(path.sep);
+  if (normalized.split(path.sep).includes('..')) throw new Error('Download filename cannot leave the download directory');
+}
+
+function reserveExtensionDownloadPath(options, suggestedFilename) {
+  const configuredDirectory = options.directory != null && String(options.directory)
+    ? String(options.directory)
+    : (store.settings.downloadDirectory || app.getPath('downloads'));
+  const baseDir = path.resolve(configuredDirectory || app.getPath('downloads'));
+  const requested = options.filename != null ? String(options.filename) : String(suggestedFilename || 'download');
+  validateExtensionDownloadFilename(requested || 'download');
+  const normalized = (requested || 'download').split('\\').join(path.sep).split('/').join(path.sep);
+  const parts = normalized.split(path.sep).filter(Boolean).map((part) => (
+    part.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_') || 'download'
+  ));
+  if (!parts.length) parts.push('download');
+  const candidate = path.resolve(baseDir, ...parts);
+  const relative = path.relative(baseDir, candidate);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error('Download filename cannot leave the download directory');
+  }
+  if (options.conflictAction === 'overwrite') {
+    if (reservedDownloadPaths.has(candidate)) throw new Error('Download path is already reserved');
+    reservedDownloadPaths.add(candidate);
+    return candidate;
+  }
+  const ext = path.extname(candidate);
+  const stem = candidate.slice(0, candidate.length - ext.length);
+  let finalPath = candidate;
+  let counter = 1;
+  while (fs.existsSync(finalPath) || reservedDownloadPaths.has(finalPath)) {
+    finalPath = `${stem} (${counter})${ext}`;
+    counter += 1;
+  }
+  reservedDownloadPaths.add(finalPath);
+  return finalPath;
+}
+
+function startExtensionDownload(runtimeId, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  let parsed;
+  try { parsed = new URL(String(opts.url || '')); } catch { throw new Error('Invalid download URL'); }
+  if (!/^https?:$/.test(parsed.protocol)) throw new Error('Unsupported download URL scheme');
+  const method = String(opts.method || 'GET').toUpperCase();
+  if (method !== 'GET') throw new Error(`Unsupported download method: ${method}`);
+  if (opts.body != null && String(opts.body).length > 0) throw new Error('Download request bodies are not supported');
+  const conflictAction = String(opts.conflictAction || 'uniquify');
+  if (!['uniquify', 'overwrite', 'prompt'].includes(conflictAction)) throw new Error(`Invalid conflictAction: ${conflictAction}`);
+  const headers = {};
+  if (opts.headers && typeof opts.headers === 'object' && !Array.isArray(opts.headers)) {
+    for (const [name, value] of Object.entries(opts.headers)) {
+      if (!name || /[\r\n]/.test(name) || /[\r\n]/.test(String(value))) throw new Error('Invalid download header');
+      headers[name] = String(value);
+    }
+  }
+  if (opts.filename != null) validateExtensionDownloadFilename(String(opts.filename));
+  const controller = focusedBrowserController();
+  if (!controller || controller.incognito) throw new Error('No normal browser window available');
+  let tab = controller.activeTab();
+  if (!tab && controller.tabOrder.length) tab = controller.tabs.get(controller.tabOrder[0]);
+  if (!tab) tab = controller.createTab({ url: 'rattle://newtab/', activate: false, focusOmnibox: false });
+  if (!tab.wc || tab.wc.isDestroyed()) controller.ensureTabView(tab, { initialLoad: false });
+  const wc = tab.wc;
+  if (!wc || wc.isDestroyed() || typeof wc.downloadURL !== 'function') throw new Error('No browser tab available for download');
+  return new Promise((resolve, reject) => {
+    const key = String(wc.id);
+    const request = {
+      key,
+      url: parsed.href,
+      runtimeId: String(runtimeId || ''),
+      options: {
+        filename: opts.filename != null ? String(opts.filename) : undefined,
+        directory: opts.directory != null ? String(opts.directory) : undefined,
+        saveAs: opts.saveAs === true,
+        conflictAction,
+      },
+      settled: false,
+      timedOut: false,
+    };
+    const list = pendingExtensionDownloadRequests.get(key) || [];
+    list.push(request);
+    pendingExtensionDownloadRequests.set(key, list);
+    const cleanup = () => {
+      clearTimeout(request.timer);
+      clearTimeout(request.expireTimer);
+    };
+    request.resolve = (record) => {
+      if (request.settled) return;
+      request.settled = true;
+      cleanup();
+      removePendingExtensionDownload(request);
+      resolve(extensionDownloadId(record.id));
+    };
+    request.fail = (error) => {
+      if (request.settled) return;
+      request.settled = true;
+      cleanup();
+      removePendingExtensionDownload(request);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    request.timer = setTimeout(() => {
+      if (request.settled) return;
+      request.settled = true;
+      request.timedOut = true;
+      reject(new Error('Download did not start before timeout'));
+      // Keep a late will-download correlated just long enough to cancel it;
+      // otherwise a timed-out extension request could save an unsolicited file.
+      request.expireTimer = setTimeout(() => removePendingExtensionDownload(request), 15000);
+      if (request.expireTimer.unref) request.expireTimer.unref();
+    }, 8000);
+    if (request.timer.unref) request.timer.unref();
+    try {
+      wc.downloadURL(parsed.href, Object.keys(headers).length ? { headers } : undefined);
+    } catch (error) {
+      request.fail(error);
+    }
+  });
 }
 
 function extensionDownloadItem(record) {
@@ -1411,7 +1577,7 @@ function buildExtensionWorkerHandlers() {
       extensionRegisteredScripts.set(runtimeId, list);
       return undefined;
     },
-    'downloads.download': () => undefined,
+    'downloads.download': (runtimeId, options = {}) => startExtensionDownload(runtimeId, options),
     'downloads.search': (_runtimeId, query = {}) => {
       const data = store && store.data && store.data.downloads ? store.data.downloads : [];
       let list = data.slice();
@@ -2337,10 +2503,27 @@ function uniqueDownloadPath(filename) {
 }
 
 function handleWillDownload(ses, event, item, webContents) {
+  const pendingRequest = takePendingExtensionDownload(webContents, item);
+  if (pendingRequest && pendingRequest.timedOut) {
+    try { item.cancel(); } catch { /* already finished */ }
+    return;
+  }
+  const extensionOptions = pendingRequest ? pendingRequest.options : null;
   const entry = tabRegistry.get(webContents && webContents.id);
   const controller = entry ? entry.controller : null;
-  const originalFilename = item.getFilename();
-  const finalPath = uniqueDownloadPath(originalFilename);
+  const originalFilename = extensionOptions && extensionOptions.filename
+    ? String(extensionOptions.filename)
+    : item.getFilename();
+  let finalPath;
+  try {
+    finalPath = extensionOptions
+      ? reserveExtensionDownloadPath(extensionOptions, item.getFilename())
+      : uniqueDownloadPath(originalFilename);
+  } catch (error) {
+    if (pendingRequest) pendingRequest.fail(error);
+    try { item.cancel(); } catch { /* already finished */ }
+    return;
+  }
   // Safe Browsing download protection: executable file types are downloaded to
   // a quarantine folder first and only moved into Downloads if the user keeps
   // them in the in-browser warning prompt.
@@ -2353,7 +2536,8 @@ function handleWillDownload(ses, event, item, webContents) {
     savePath = path.join(quarantineDir, `${Date.now()}-${Math.random().toString(16).slice(2, 10)}${safeExt}`);
   }
   const forcePrompt = Boolean(controller && controller.forceSaveDialogUrls && controller.forceSaveDialogUrls.delete(item.getURL()));
-  const promptSave = !danger && (store.settings.askWhereToSave === true || forcePrompt);
+  const extensionPrompt = Boolean(extensionOptions && (extensionOptions.saveAs || extensionOptions.conflictAction === 'prompt'));
+  const promptSave = !danger && (extensionPrompt || store.settings.askWhereToSave === true || forcePrompt);
   let chosenPath = savePath;
   if (promptSave) {
     try {
@@ -2456,6 +2640,7 @@ function handleWillDownload(ses, event, item, webContents) {
       paused: false,
     });
   });
+  if (pendingRequest) pendingRequest.resolve(record);
 }
 
 // ---------------------------------------------------------------------------

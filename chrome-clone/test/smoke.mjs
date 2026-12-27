@@ -247,6 +247,16 @@ function startSite() {
       res.end(payload);
       return;
     }
+    if (url.pathname === '/extension-download') {
+      const payload = Buffer.from(`extension download ${req.headers['x-rattle-smoke'] || 'missing'}\n`, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(payload.length),
+        'Content-Disposition': 'attachment; filename="server-name.txt"',
+      });
+      res.end(payload);
+      return;
+    }
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('not found');
   });
@@ -1315,7 +1325,24 @@ async function main() {
           body: JSON.stringify({ tabId, removeInfo, remaining: tabs.map((tab) => tab.id), removedTab: removedTab || null }),
         }))
         .catch(() => {});
-    });\n`);
+    });\n    const reportDownload = (payload) => fetch('http://127.0.0.1:${sitePort}/extension-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+    Promise.resolve()
+      .then(() => chrome.downloads.download({
+        url: 'http://127.0.0.1:${sitePort}/extension-download',
+        filename: 'extension-smoke.txt',
+        directory: ${JSON.stringify(DOWNLOAD_DIR)},
+        conflictAction: 'uniquify',
+        headers: { 'X-Rattle-Smoke': 'header-ok' },
+      }))
+      .then(async (id) => {
+        const items = await chrome.downloads.search({ id });
+        reportDownload({ type: 'extension-download', id, items });
+      })
+      .catch((error) => reportDownload({ type: 'extension-download-error', error: String(error) }));\n`);
     profile.extensions = [{
       id: 'rattleSmokeDnrExtension0000000000',
       name: 'Rattle DNR Smoke',
@@ -1364,6 +1391,17 @@ async function main() {
       await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'previous session restored', timeout: 10000 });
       await waitFor(async () => (await shell2.evaluate(`document.querySelector('#restorePrompt').hidden`)) === true, { label: 'restore prompt hidden after restore' });
       ok('default startup opens New Tab and the top-right Restore prompt restores previous tabs', `${restorableSaved} tabs restored`);
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-download' || event.type === 'extension-download-error'), { label: 'extension download API response', timeout: 15000 });
+      const extensionDownloadEvent = extensionEvents.find((event) => event.type === 'extension-download' || event.type === 'extension-download-error');
+      assertEqual(extensionDownloadEvent.type, 'extension-download', 'extension downloads API resolves');
+      assert(Number.isInteger(extensionDownloadEvent.id), 'extension downloads API returns a numeric download ID');
+      const extensionDownloadPath = path.join(DOWNLOAD_DIR, 'extension-smoke.txt');
+      await waitFor(async () => {
+        try { return fs.readFileSync(extensionDownloadPath, 'utf8').includes('extension download header-ok'); } catch { return false; }
+      }, { label: 'extension download file and headers', timeout: 15000 });
+      assert((extensionDownloadEvent.items || []).some((item) => item.id === extensionDownloadEvent.id && String(item.url).includes('/extension-download')), 'returned ID is searchable through chrome.downloads.search');
+      ok('extension downloads API starts a real download and returns a searchable ID');
 
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.
