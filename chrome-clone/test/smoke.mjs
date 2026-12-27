@@ -498,6 +498,34 @@ async function main() {
     assertEqual(ntpInfo.shortcuts[1], 'Add shortcut', 'second shortcut');
     ok('New Tab page matches measured Chrome 159 geometry', `logo ${ntpInfo.logoW}x${ntpInfo.logoH} at y=${ntpInfo.logoTop + 86}, search ${ntpInfo.searchW}x${ntpInfo.searchH} at y=${ntpInfo.searchTop + 86}`);
 
+    // Middle-click must open a shortcut in a background tab, not navigate the
+    // current New Tab. Close the temporary tab so later tab-count checks stay
+    // independent of this behavior check.
+    const beforeMiddleClick = await shell.evaluate(`(() => ({
+      ids: [...document.querySelectorAll('.tab')].map((node) => node.dataset.id),
+      active: document.querySelector('.tab.active')?.dataset.id,
+    }))()`);
+    const webStoreUrl = await tab.evaluate(`document.querySelector('.ntp-shortcut')?.title || ''`);
+    assert(webStoreUrl, 'Web Store shortcut URL is available');
+    await tab.evaluate(`(() => {
+      const tile = document.querySelector('.ntp-shortcut');
+      tile.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 2, { label: 'middle-click opened a background tab', timeout: 5000 });
+    const afterMiddleClick = await shell.evaluate(`(() => ({
+      ids: [...document.querySelectorAll('.tab')].map((node) => node.dataset.id),
+      active: document.querySelector('.tab.active')?.dataset.id,
+    }))()`);
+    assertEqual(afterMiddleClick.active, beforeMiddleClick.active, 'middle-click keeps the New Tab active');
+    const backgroundTabId = afterMiddleClick.ids.find((id) => !beforeMiddleClick.ids.includes(id));
+    assert(backgroundTabId, 'middle-click created a distinct tab');
+    await waitFor(async () => (await getTargets(cdpPort)).some((item) => item.url === webStoreUrl), { label: 'background shortcut loaded', timeout: 10000 });
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:close', id: ${JSON.stringify(backgroundTabId)} }); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'temporary background tab closed' });
+    assertEqual(await shell.evaluate(`document.querySelector('.tab.active')?.dataset.id`), beforeMiddleClick.active, 'original New Tab remains active after cleanup');
+    ok('Middle-click opens a New Tab shortcut in a background tab');
+
     // Add-shortcut dialog validation (page-level fix from the audit).
     await tab.evaluate(`(() => {
       const add = [...document.querySelectorAll('.ntp-shortcut')].find((node) => node.querySelector('.ntp-shortcut-label')?.textContent === 'Add shortcut');

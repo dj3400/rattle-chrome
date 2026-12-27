@@ -121,7 +121,7 @@
       tile.addEventListener('auxclick', (event) => {
         if (event.button === 1) {
           event.preventDefault();
-          openUrl(shortcut.url);
+          bridge.action('new-tab', { url: shortcut.url, background: true }).catch(() => {});
         }
       });
       shortcuts.appendChild(tile);

@@ -7277,9 +7277,17 @@ class BrowserWindowController {
         if (tab) this.navigateTab(tab, payload.url);
         break;
       }
-      case 'new-tab':
-        this.createTab({ url: normalizeForLoad(payload.url || 'rattle://newtab/'), activate: true, focusOmnibox: !payload.url, blockAudibleAutoplay: Boolean(payload.url) });
+      case 'new-tab': {
+        const background = Boolean(payload.background);
+        this.createTab({
+          url: normalizeForLoad(payload.url || 'rattle://newtab/'),
+          activate: !background,
+          background,
+          focusOmnibox: !payload.url && !background,
+          blockAudibleAutoplay: Boolean(payload.url),
+        });
         break;
+      }
       case 'new-window':
         createBrowserWindow({ incognito: this.incognito, initialUrl: payload.url || null });
         break;
