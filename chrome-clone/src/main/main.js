@@ -38,7 +38,7 @@ const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
 const { googleSuggest: requestGoogleSuggest } = require('./google-suggest');
-const { readBoundedResponseBuffer, readFileWithinLimit } = require('./image-utils');
+const { readBoundedResponseBuffer, readFileWithinLimit, captureImageDataUrl } = require('./image-utils');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -369,12 +369,8 @@ let dnrEngineInstance = null;
 const extensionPermissionCache = new Map();
 
 function refreshExtensionPermissions(dir, ...ids) {
-  let manifest = null;
-  try { manifest = getExtensionCompat().readManifest(dir); } catch { /* unreadable manifest */ }
-  const permissionList = [
-    ...(manifest && Array.isArray(manifest.permissions) ? manifest.permissions : []),
-    ...(manifest && Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : []),
-  ];
+  let permissionList = [];
+  try { permissionList = getExtensionCompat().readDeclaredPermissions(dir); } catch { /* unreadable manifest/metadata */ }
   const permissions = new Set(permissionList);
   const resolvedDir = dir ? path.resolve(dir) : '';
   for (const raw of ids) {
@@ -1619,6 +1615,21 @@ function buildExtensionWorkerHandlers() {
         if (info) moved.push(info);
       }
       return Array.isArray(tabIds) ? moved : moved[0];
+    },
+    'tabs.captureVisibleTab': async (_runtimeId, windowId, options = {}) => {
+      if (windowId && typeof windowId === 'object') {
+        options = windowId;
+        windowId = undefined;
+      }
+      const controller = findWindowController(windowId);
+      if (!controller) throw new Error('No browser window available');
+      const tab = controller.activeTab();
+      if (!tab || !tab.wc || tab.wc.isDestroyed() || typeof tab.wc.capturePage !== 'function') {
+        throw new Error('No active tab available for capture');
+      }
+      const image = await promiseWithTimeout(tab.wc.capturePage(), 5000, null);
+      if (!image) throw new Error('Could not capture the active tab');
+      return captureImageDataUrl(image, options);
     },
     'tabs.discard': (_runtimeId, tabId) => {
       const hit = findExtensionTab(tabId);

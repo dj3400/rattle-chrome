@@ -31,7 +31,7 @@ const { registerDefaultProtocols, registerWebFileAssociations, isWindowsDefaultB
 const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
 const { createLruCache } = require('../src/main/lru-cache');
 const { calculateTabDropTarget } = require('../src/shared/tab-drop');
-const { readBoundedResponseBuffer, readFileWithinLimit } = require('../src/main/image-utils');
+const { readBoundedResponseBuffer, readFileWithinLimit, captureImageDataUrl } = require('../src/main/image-utils');
 const { saveFileName, saveRenderedPage } = require('../src/main/save-page');
 
 test('tab drop geometry uses actual tab rectangles and clamps pinned regions', () => {
@@ -551,15 +551,47 @@ test('extension compat: cookies permission is preserved without an unknown nativ
       version: '1.0',
       permissions: ['tabs', 'cookies'],
     }));
-    const { prepareExtension, readManifest } = require('../src/main/extension-compat');
+    const { prepareExtension, readManifest, readDeclaredPermissions } = require('../src/main/extension-compat');
     assert.equal(prepareExtension(dir), true);
     let manifest = readManifest(dir);
     assert.deepEqual(manifest.permissions, ['tabs']);
-    assert(manifest.__rattle_permissions.includes('cookies'));
+    assert(!Object.prototype.hasOwnProperty.call(manifest, '__rattle_permissions'));
+    assert.deepEqual(readDeclaredPermissions(dir), ['tabs', 'cookies']);
+    assert(fs.readFileSync(path.join(dir, 'rattle-permissions.js'), 'utf8').includes('globalThis.__rattleDeclaredPermissions'));
     assert.equal(prepareExtension(dir), true, 'preparation is idempotent');
     manifest = readManifest(dir);
     assert.deepEqual(manifest.permissions, ['tabs']);
-    assert(manifest.__rattle_permissions.includes('cookies'));
+    assert(!Object.prototype.hasOwnProperty.call(manifest, '__rattle_permissions'));
+    assert.deepEqual(readDeclaredPermissions(dir), ['tabs', 'cookies']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extension compat: legacy wrappers retain the original worker while adding permission declarations', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-legacy-wrapper-'));
+  const dir = path.join(root, 'ext');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Legacy Wrapper Fixture',
+      version: '1.0',
+      permissions: ['tabs', 'cookies'],
+      background: { service_worker: 'rattle-sw.0123456789.js' },
+    }));
+    fs.writeFileSync(path.join(dir, 'sw.js'), '// original worker\n');
+    fs.writeFileSync(path.join(dir, 'rattle-sw.0123456789.js'), "importScripts('./rattle-sw-shim.js');\nimportScripts('./sw.js');\n// old wrapper\n");
+    const { prepareExtension, readManifest } = require('../src/main/extension-compat');
+    assert.equal(prepareExtension(dir), true);
+    const metadata = JSON.parse(fs.readFileSync(path.join(dir, '.rattle-compat.json'), 'utf8'));
+    assert.equal(metadata.originalServiceWorker, 'sw.js');
+    const manifest = readManifest(dir);
+    assert.equal(manifest.background.service_worker, metadata.wrapperPath);
+    assert(!Object.prototype.hasOwnProperty.call(manifest, '__rattle_permissions'));
+    const wrapper = fs.readFileSync(path.join(dir, manifest.background.service_worker), 'utf8');
+    assert(wrapper.indexOf('rattle-permissions.js') < wrapper.indexOf('rattle-sw-shim.js'));
+    assert(wrapper.includes("importScripts('./sw.js')"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1268,6 +1300,19 @@ test('Windows default browser status requires both explicit UserChoice commands 
   values.delete(`${choiceRoot}\\https\\UserChoice|ProgId`);
   assert.equal(isWindowsDefaultBrowser({ ...options, read }), false, 'a missing explicit choice is not assumed');
   assert.equal(isWindowsDefaultBrowser({ ...options, platform: 'linux', read: () => { throw new Error('must not query'); } }), false);
+});
+
+test('extension capture conversion emits PNG and JPEG data URLs', () => {
+  const png = { toDataURL: () => 'data:image/png;base64,UE5H' };
+  assert.equal(captureImageDataUrl(png), 'data:image/png;base64,UE5H');
+  let quality = null;
+  const jpeg = { toJPEG(value) { quality = value; return Buffer.from('jpeg'); } };
+  assert.equal(captureImageDataUrl(jpeg, { format: 'jpeg', quality: 80 }), `data:image/jpeg;base64,${Buffer.from('jpeg').toString('base64')}`);
+  assert.equal(quality, 80);
+  captureImageDataUrl(jpeg, { format: 'jpeg', quality: 150 });
+  assert.equal(quality, 100, 'JPEG quality is clamped to Chrome’s range');
+  assert.throws(() => captureImageDataUrl(png, { format: 'webp' }), /Unsupported capture format/);
+  assert.throws(() => captureImageDataUrl(null), /No captured image/);
 });
 
 test('bounded image file reads reject oversized files before reading them', (t) => {

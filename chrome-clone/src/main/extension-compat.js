@@ -547,7 +547,25 @@ const SHIM_FILES = {
     tabsApi.discard = function (tabId, callback) {
       return invokeCall('tabs.discard', [tabId], callback, undefined);
     };
-    for (const [method, value] of [['sendMessage', undefined], ['executeScript', undefined], ['insertCSS', undefined], ['removeCSS', undefined], ['captureVisibleTab', undefined]]) {
+    tabsApi.captureVisibleTab = function (windowId, options, callback) {
+      let window = windowId;
+      let opts = options;
+      let cb = callback;
+      if (typeof windowId === 'function') {
+        cb = windowId;
+        window = undefined;
+        opts = {};
+      } else if (windowId && typeof windowId === 'object') {
+        cb = typeof options === 'function' ? options : callback;
+        opts = windowId;
+        window = undefined;
+      } else if (typeof options === 'function') {
+        cb = options;
+        opts = {};
+      }
+      return invokeCall('tabs.captureVisibleTab', [window, opts || {}], cb, undefined, true);
+    };
+    for (const [method, value] of [['sendMessage', undefined], ['executeScript', undefined], ['insertCSS', undefined], ['removeCSS', undefined]]) {
       if (typeof tabsApi[method] !== 'function') {
         tabsApi[method] = function (arg1, arg2, callback) {
           const cb = typeof arg2 === 'function' ? arg2 : callback;
@@ -656,9 +674,11 @@ const SHIM_FILES = {
     catch { return null; }
   })();
   const cookiesApi = chromeApi.cookies || {};
+  const rattleDeclaredPermissions = typeof globalThis !== 'undefined' && Array.isArray(globalThis.__rattleDeclaredPermissions)
+    ? globalThis.__rattleDeclaredPermissions : [];
   const cookiePermissions = new Set([
     ...(cookieManifest && Array.isArray(cookieManifest.permissions) ? cookieManifest.permissions : []),
-    ...(cookieManifest && Array.isArray(cookieManifest.__rattle_permissions) ? cookieManifest.__rattle_permissions : []),
+    ...rattleDeclaredPermissions,
   ]);
   if (extBridge && (!cookieManifest || !cookiePermissions.has('cookies'))) {
     try { chromeApi.cookies = undefined; } catch {}
@@ -1463,6 +1483,8 @@ const SHIM_FILES = {
 `,
 };
 
+const PERMISSIONS_FILE = 'rattle-permissions.js';
+const PERMISSIONS_GLOBAL = '__rattleDeclaredPermissions';
 const SHIM_MARKER = '.rattle-shim-version';
 const SHIM_FINGERPRINT = crypto.createHash('sha1')
   .update(Object.keys(SHIM_FILES).sort().map((name) => `${name}\0${SHIM_FILES[name]}`).join('\0'))
@@ -1511,11 +1533,36 @@ function readMetadata (dir) {
   try { return JSON.parse(fs.readFileSync(path.join(dir, '.rattle-compat.json'), 'utf8')); } catch { return {}; }
 }
 
+function readDeclaredPermissions (dir) {
+  const manifest = readManifest(dir);
+  const metadata = readMetadata(dir);
+  return [...new Set([
+    ...(manifest && Array.isArray(manifest.permissions) ? manifest.permissions : []),
+    ...(metadata && Array.isArray(metadata.declaredPermissions) ? metadata.declaredPermissions : []),
+    // Migrate extensions prepared by the earlier manifest-key implementation.
+    ...(manifest && Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : []),
+  ])];
+}
+
+function writeDeclaredPermissions (dir, permissions) {
+  const source = `/* Rattle extension permission declarations. */\nglobalThis.${PERMISSIONS_GLOBAL} = ${JSON.stringify(permissions)};\n`;
+  const file = path.join(dir, PERMISSIONS_FILE);
+  try {
+    let current = null;
+    try { current = fs.readFileSync(file, 'utf8'); } catch { /* missing */ }
+    if (current !== source) fs.writeFileSync(file, source, 'utf8');
+  } catch { /* best effort; main-process authorization still uses metadata */ }
+}
+
 function originalPathFromWrapper (wrapperSource) {
-  const moduleMatch = wrapperSource.match(/import ['"]\.\/([^'"]+)['"];\s*$/m);
-  if (moduleMatch) return moduleMatch[1];
-  const classicMatch = wrapperSource.match(/importScripts\(['"]([^'"]+)['"]\);\s*$/m);
-  if (classicMatch) return classicMatch[1];
+  const generated = (name) => name === PERMISSIONS_FILE || name === 'rattle-sw-shim.js'
+    || /^rattle-sw(?:\.[0-9a-f]+)?\.js$/.test(name);
+  const moduleMatches = [...wrapperSource.matchAll(/import\s+['"]\.\/([^'"]+)['"]\s*;/g)]
+    .map((match) => match[1].replace(/^\.\//, '')).filter((name) => !generated(name));
+  if (moduleMatches.length) return moduleMatches[moduleMatches.length - 1];
+  const classicMatches = [...wrapperSource.matchAll(/importScripts\(['"]([^'"]+)['"]\);/g)]
+    .map((match) => match[1].replace(/^\.\//, '')).filter((name) => !generated(name));
+  if (classicMatches.length) return classicMatches[classicMatches.length - 1];
   return null;
 }
 
@@ -1523,19 +1570,30 @@ function prepareExtension (dir) {
   if (!dir || !fs.existsSync(dir)) return false;
   const manifest = readManifest(dir);
   if (!manifest || !manifest.manifest_version) return false;
-  writeShimFiles(dir);
+  const metadata = readMetadata(dir);
   let changed = false;
   // Electron/Chromium does not recognize the cookies manifest permission.
-  // Preserve Chrome's declaration for Rattle's bridge/shim, but keep the
-  // native manifest limited to permissions Chromium knows about.
+  // Preserve Chrome's declaration in compatibility metadata and a generated
+  // script, while keeping the native manifest limited to permissions Chromium
+  // knows about. The sidecar migrates older __rattle_permissions manifests.
   const declaredPermissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+  const preservedPermissions = Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : [];
+  const savedPermissions = Array.isArray(metadata.declaredPermissions) ? metadata.declaredPermissions : [];
+  const allDeclaredPermissions = [...new Set([...savedPermissions, ...declaredPermissions, ...preservedPermissions])];
+  if (JSON.stringify(metadata.declaredPermissions || []) !== JSON.stringify(allDeclaredPermissions)) {
+    metadata.declaredPermissions = allDeclaredPermissions;
+    saveMetadata(dir, metadata);
+  }
   if (declaredPermissions.includes('cookies')) {
-    const preservedPermissions = Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : [];
-    manifest.__rattle_permissions = [...new Set([...preservedPermissions, ...declaredPermissions])];
     manifest.permissions = declaredPermissions.filter((permission) => permission !== 'cookies');
     changed = true;
   }
-  const metadata = readMetadata(dir);
+  if (Object.prototype.hasOwnProperty.call(manifest, '__rattle_permissions')) {
+    delete manifest.__rattle_permissions;
+    changed = true;
+  }
+  writeDeclaredPermissions(dir, allDeclaredPermissions);
+  writeShimFiles(dir);
   // Heavy ad-block extensions bundle multi-megabyte static rulesets and build
   // large in-worker filter engines at startup. Electron executes every loaded
   // extension's service worker script immediately on loadExtension, so these
@@ -1586,9 +1644,13 @@ function prepareExtension (dir) {
     const tag = SHIM_FINGERPRINT.slice(0, 10);
     const wrapperRel = originalDir === '.' ? `rattle-sw.${tag}.js` : `${originalDir}/rattle-sw.${tag}.js`;
     const shimRel = path.posix.relative(originalDir === '.' ? '.' : originalDir, 'rattle-sw-shim.js');
+    const permissionsRel = path.posix.relative(originalDir === '.' ? '.' : originalDir, PERMISSIONS_FILE);
     const shimSpec = shimRel.startsWith('.') ? shimRel : `./${shimRel}`;
+    const permissionsSpec = permissionsRel.startsWith('.') ? permissionsRel : `./${permissionsRel}`;
     const originalSpec = `./${path.posix.basename(original)}`;
-    const wrapper = `${type === 'module' ? `import '${shimSpec}';\nimport '${originalSpec}';\n` : `importScripts('${shimSpec}');\nimportScripts('${originalSpec}');\n`}// rattle-shim:${SHIM_FINGERPRINT}\n`;
+    const permissionHash = crypto.createHash('sha1').update(JSON.stringify(allDeclaredPermissions)).digest('hex').slice(0, 10);
+    const load = (spec) => type === 'module' ? `import '${spec}';` : `importScripts('${spec}');`;
+    const wrapper = `${[permissionsSpec, shimSpec, originalSpec].map(load).join('\n')}\n// rattle-shim:${SHIM_FINGERPRINT}:${permissionHash}\n`;
     // Remove the temporary lazy-startup config from earlier builds.
     try {
       const staleConfig = path.join(dir, ...(originalDir === '.' ? ['rattle-sw-config.js'] : [...originalDir.split('/'), 'rattle-sw-config.js']));
@@ -1626,8 +1688,10 @@ function prepareExtension (dir) {
 
   // Background scripts (MV2-style)
   if (manifest.background && Array.isArray(manifest.background.scripts)) {
-    if (manifest.background.scripts[0] !== 'rattle-sw-shim.js') {
-      manifest.background.scripts = ['rattle-sw-shim.js', ...manifest.background.scripts];
+    const originalScripts = manifest.background.scripts.filter((entry) => entry !== PERMISSIONS_FILE && entry !== 'rattle-sw-shim.js');
+    const nextScripts = [PERMISSIONS_FILE, 'rattle-sw-shim.js', ...originalScripts];
+    if (JSON.stringify(nextScripts) !== JSON.stringify(manifest.background.scripts)) {
+      manifest.background.scripts = nextScripts;
       changed = true;
     }
   }
@@ -1636,11 +1700,21 @@ function prepareExtension (dir) {
   if (manifest.background && typeof manifest.background.page === 'string') {
     const pagePath = path.join(dir, manifest.background.page);
     if (fs.existsSync(pagePath)) {
-      let html = fs.readFileSync(pagePath, 'utf8');
-      if (!html.includes('rattle-sw-shim.js')) {
-        html = html.replace(/<head([^>]*)>/i, `<head$1><script src="/rattle-sw-shim.js"></script>`);
-        if (!html.includes('rattle-sw-shim.js')) html = `<script src="/rattle-sw-shim.js"></script>` + html;
-        fs.writeFileSync(pagePath, html, 'utf8');
+      const html = fs.readFileSync(pagePath, 'utf8');
+      const permissionsTag = `<script src="/${PERMISSIONS_FILE}"></script>`;
+      const shimTag = '<script src="/rattle-sw-shim.js"></script>';
+      let nextHtml = html;
+      if (!nextHtml.includes(PERMISSIONS_FILE)) {
+        if (nextHtml.includes('rattle-sw-shim.js')) {
+          nextHtml = nextHtml.replace(/(<script[^>]*src=["']\/rattle-sw-shim\.js["'][^>]*><\/script>)/i, `${permissionsTag}$1`);
+        } else {
+          nextHtml = nextHtml.replace(/<head([^>]*)>/i, `<head$1>${permissionsTag}${shimTag}`);
+          if (!nextHtml.includes('rattle-sw-shim.js')) nextHtml = `${permissionsTag}${shimTag}` + nextHtml;
+        }
+        if (!nextHtml.includes(PERMISSIONS_FILE)) nextHtml = permissionsTag + nextHtml;
+      }
+      if (nextHtml !== html) {
+        fs.writeFileSync(pagePath, nextHtml, 'utf8');
         changed = true;
       }
     }
@@ -1761,5 +1835,6 @@ function extensionManifest (dir) {
 module.exports = {
   prepareExtension,
   readManifest: extensionManifest,
+  readDeclaredPermissions,
   SHIM_FILES,
 };

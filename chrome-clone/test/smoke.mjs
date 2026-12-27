@@ -1589,6 +1589,34 @@ async function main() {
       assert(unauthorizedCookie.error && /cookies.*permission/i.test(unauthorizedCookie.error), `direct cookie bridge call is denied: ${JSON.stringify(unauthorizedCookie)}`);
       ok('extension cookie API requires the cookies permission; filtered event delivery is unit-tested');
 
+      const captureRuntimeId = await waitFor(async () => {
+        const current = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+        const ext = current.extensions.find((item) => item.name === 'Rattle DNR Smoke');
+        return ext && ext.runtimeId ? ext.runtimeId : null;
+      }, { label: 'capture extension runtime ID' });
+      const captureTarget = await findTarget(cdpPort2, (item) => item.type === 'service_worker' && item.url.includes(captureRuntimeId), { label: 'capture extension worker', timeout: 15000 });
+      const captureWorker = track(await connectTarget(captureTarget, 'capture extension'));
+      const captureResult = await captureWorker.evaluate(`(async () => {
+        const tabs = await chrome.tabs.query({});
+        const target = tabs.find((tab) => /^https?:/i.test(tab.url || ''));
+        if (!target) throw new Error('No web tab available for capture');
+        await chrome.tabs.update(target.id, { active: true });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const png = await chrome.tabs.captureVisibleTab(undefined, { format: 'png' });
+        const jpeg = await new Promise((resolve, reject) => {
+          chrome.tabs.captureVisibleTab(undefined, { format: 'jpeg', quality: 80 }, (value) => value ? resolve(value) : reject(new Error('missing JPEG capture')));
+        });
+        return {
+          targetUrl: target.url,
+          png: { prefix: png.slice(0, 40), length: png.length },
+          jpeg: { prefix: jpeg.slice(0, 40), length: jpeg.length },
+        };
+      })()`);
+      assert(captureResult.png.prefix.startsWith('data:image/png;base64,'), `PNG capture missing: ${JSON.stringify(captureResult)}`);
+      assert(captureResult.jpeg.prefix.startsWith('data:image/jpeg;base64,'), `JPEG capture missing: ${JSON.stringify(captureResult)}`);
+      assert(captureResult.png.length > 100 && captureResult.jpeg.length > 100, 'captures contain real image data');
+      ok('extension tabs.captureVisibleTab returns real PNG and JPEG data URLs');
+
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.
       // Give the restored extension's service worker a moment to register its
