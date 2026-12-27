@@ -978,6 +978,34 @@ test('synchronous LRU cache evicts old values and refreshes cache hits', () => {
   assert.equal(cache.size, 0);
 });
 
+test('synchronous LRU cache enforces a byte budget without caching oversized values', () => {
+  const cache = createLruCache(4, { maxBytes: 10, byteSize: (value) => value.bytes });
+  cache.set('a', { bytes: 6 });
+  cache.set('b', { bytes: 6 });
+  assert.equal(cache.get('a'), undefined, 'the least recently used entry is evicted to fit the byte budget');
+  assert.equal(cache.get('b').bytes, 6);
+  assert.equal(cache.bytes, 6);
+  cache.set('c', { bytes: 4 });
+  assert.equal(cache.get('b').bytes, 6);
+  assert.equal(cache.get('c').bytes, 4);
+  cache.set('huge', { bytes: 11 });
+  assert.equal(cache.get('huge'), undefined, 'an individually oversized value is not retained');
+  assert.equal(cache.get('b').bytes, 6, 'an oversized value does not flush unrelated cache entries');
+  assert.equal(cache.get('c').bytes, 4);
+  assert.equal(cache.bytes, 10);
+  cache.set('b', { bytes: 2 });
+  assert.equal(cache.get('b').bytes, 2, 'replacement values update their byte cost');
+  assert.equal(cache.size, 2);
+  assert.equal(cache.bytes, 6);
+  cache.delete('b');
+  assert.equal(cache.size, 1);
+  assert.equal(cache.bytes, 4);
+  assert.equal(cache.get('c').bytes, 4);
+  cache.clear();
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+});
+
 test('bounded promise cache deduplicates reads and evicts the least recently used entry', async () => {
   let loads = 0;
   const cache = createBoundedPromiseCache(2, async (key) => { loads += 1; return key; });

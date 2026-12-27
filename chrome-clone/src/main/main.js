@@ -438,7 +438,10 @@ const extensionRegisteredScripts = new Map(); // runtimeId -> [{ id, matches, ex
 const extensionScriptInjectTimers = new Map(); // `${tabId}|idle|${url}` -> timeout
 const extensionScriptInjectedKeys = new Set(); // `${tabId}|${runtimeId}|${scriptId}|${url}`
 const extensionUrlPatternRegexCache = new Map();
-const extensionInjectionFileCache = new Map();
+const extensionInjectionFileCache = createLruCache(512, {
+  maxBytes: 16 * 1024 * 1024,
+  byteSize: (entry) => entry.bytes,
+});
 const extensionDirRuntimeCache = createLruCache(64);
 
 function ensureExtensionWorkerBridge() {
@@ -836,14 +839,21 @@ function readExtensionInjectionFiles(runtimeId, files) {
     try {
       const stat = fs.statSync(file);
       if (!stat.isFile()) continue;
-      const cacheKey = `${file}|${stat.mtimeMs}|${stat.ctimeMs}|${stat.size}|${stat.ino}`;
-      const cached = extensionInjectionFileCache.get(cacheKey);
-      if (cached !== undefined) {
-        out.push(cached);
+      const cached = extensionInjectionFileCache.get(file);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs
+        && cached.size === stat.size && cached.ino === stat.ino) {
+        out.push(cached.text);
       } else {
+        extensionInjectionFileCache.delete(file);
         const text = fs.readFileSync(file, 'utf8');
-        if (extensionInjectionFileCache.size >= 512) extensionInjectionFileCache.clear();
-        extensionInjectionFileCache.set(cacheKey, text);
+        extensionInjectionFileCache.set(file, {
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          size: stat.size,
+          ino: stat.ino,
+          text,
+          bytes: Buffer.byteLength(text, 'utf8'),
+        });
         out.push(text);
       }
     } catch { /* missing file */ }
