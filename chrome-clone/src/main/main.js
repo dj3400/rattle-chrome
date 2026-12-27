@@ -417,6 +417,22 @@ function broadcastExtensionEvent(channel, ...args) {
   } catch { /* no listeners yet */ }
 }
 
+function allocateFallbackExtensionTabId(controller, tab) {
+  // A discarded tab has no WebContents id yet. Reserve live ids as well as
+  // existing extension ids so a later fallback cannot collide with a tab that
+  // is about to be queried or restored.
+  const reserved = new Set(extTabRefs.keys());
+  for (const entry of tabRegistry.values()) {
+    const wc = entry && entry.tab && entry.tab.wc;
+    if (wc) reserved.add(Number(wc.id) || 0);
+  }
+  let id;
+  do { id = ++extTabSeq; } while (reserved.has(id));
+  extTabIdByObject.set(tab, id);
+  extTabRefs.set(id, { controller, tabId: tab.id, tab });
+  return id;
+}
+
 function getExtensionTabId(controller, tab) {
   if (!tab) return -1;
   // Chromium reports sender.tab.id to content scripts / service workers as the
@@ -431,20 +447,21 @@ function getExtensionTabId(controller, tab) {
   let id = extTabIdByObject.get(tab);
   if (liveWcId) {
     if (id !== liveWcId) {
-      if (id) extTabRefs.delete(id);
+      // If this live id was temporarily used as a discarded tab's fallback,
+      // move that tab to a fresh fallback instead of creating duplicate ids.
+      const liveRef = extTabRefs.get(liveWcId);
+      if (liveRef && liveRef.tab && liveRef.tab !== tab) {
+        allocateFallbackExtensionTabId(liveRef.controller, liveRef.tab);
+      }
+      const previousRef = id ? extTabRefs.get(id) : null;
+      if (previousRef && previousRef.tab === tab) extTabRefs.delete(id);
       id = liveWcId;
       extTabIdByObject.set(tab, id);
-      extTabRefs.set(id, { controller, tabId: tab.id });
+      extTabRefs.set(id, { controller, tabId: tab.id, tab });
     }
     return id;
   }
-  if (!id) {
-    // Fallback for a tab that has not created its WebContents yet.
-    const reserved = new Set(extTabRefs.keys());
-    do { id = ++extTabSeq; } while (reserved.has(id));
-    extTabIdByObject.set(tab, id);
-    extTabRefs.set(id, { controller, tabId: tab.id });
-  }
+  if (!id) return allocateFallbackExtensionTabId(controller, tab);
   return id;
 }
 
@@ -453,7 +470,9 @@ function removeExtensionTabMapping(tab) {
   const id = extTabIdByObject.get(tab);
   if (id) {
     extTabIdByObject.delete(tab);
-    extTabRefs.delete(id);
+    const ref = extTabRefs.get(id);
+    // Never remove another tab's mapping if an old stale id was reused.
+    if (ref && ref.tab === tab) extTabRefs.delete(id);
   }
 }
 
@@ -5106,8 +5125,15 @@ class BrowserWindowController {
     if (!tab) return;
     if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
     const wasActive = this.activeTabId === id;
+    const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
+    removeExtensionTabMapping(tab);
+    extensionInsertedCss.delete(extTabId);
+    clearTabRegisteredScriptState(extTabId);
+    try {
+      broadcastExtensionEvent('tabs.onRemoved', extTabId, { windowId: this.id, isWindowClosing: this.tabOrder.length === 0 && this.closingWindow });
+    } catch { /* ignore */ }
     if (tab.wc) tabRegistry.delete(tab.wc.id);
     if (tab.view) {
       try { this.win.contentView.removeChildView(tab.view); } catch { /* ignore */ }

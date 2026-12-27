@@ -63,6 +63,7 @@ async function freePort() {
 }
 
 function startSite() {
+  const extensionEvents = [];
   const UPDATE_PAYLOAD = 'RATTLE SMOKE UPDATE PAYLOAD\n';
   const UPDATE_SHA256 = crypto.createHash('sha256').update(UPDATE_PAYLOAD).digest('hex');
   // Small audible WAV used to exercise Chrome's autoplay rules in the smoke run.
@@ -195,6 +196,16 @@ function startSite() {
       });
       return;
     }
+    if (url.pathname === '/extension-events' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        try { extensionEvents.push(JSON.parse(raw)); } catch { /* ignore malformed events */ }
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+        res.end('ok');
+      });
+      return;
+    }
     if (url.pathname === '/dnr-page') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html('DNR Smoke', `<h1 id="dnrTitle">Declarative Net Request smoke page</h1>
@@ -240,7 +251,7 @@ function startSite() {
     res.end('not found');
   });
   return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, extensionEvents }));
   });
 }
 
@@ -373,7 +384,7 @@ async function main() {
     session: { tabs: [], activeIndex: 0, closed: [] },
   }, null, 2));
 
-  const { server: siteServer, port: sitePort } = await startSite();
+  const { server: siteServer, port: sitePort, extensionEvents } = await startSite();
   const cdpPort = await freePort();
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -1190,7 +1201,7 @@ async function main() {
       name: 'Rattle DNR Smoke',
       version: '1.0',
       description: 'Declarative Net Request smoke fixture',
-      permissions: ['declarativeNetRequest'],
+      permissions: ['declarativeNetRequest', 'tabs'],
       host_permissions: ['<all_urls>'],
       background: { service_worker: 'sw.js' },
       declarative_net_request: {
@@ -1203,7 +1214,16 @@ async function main() {
     fs.writeFileSync(path.join(dnrExtDir, 'sw.js'), `chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds: [2],
       addRules: [{ id: 2, priority: 1, action: { type: 'block' }, condition: { urlFilter: '/dnr-dynamic.js', resourceTypes: ['script'] } }],
-    }).catch(() => {});\n`);
+    }).catch(() => {});
+    chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+      Promise.all([chrome.tabs.query({}), chrome.tabs.get(tabId).catch(() => null)])
+        .then(([tabs, removedTab]) => fetch('http://127.0.0.1:${sitePort}/extension-events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tabId, removeInfo, remaining: tabs.map((tab) => tab.id), removedTab: removedTab || null }),
+        }))
+        .catch(() => {});
+    });\n`);
     profile.extensions = [{
       id: 'rattleSmokeDnrExtension0000000000',
       name: 'Rattle DNR Smoke',
@@ -1268,8 +1288,33 @@ async function main() {
       assertEqual(dnrResult.blocked, false, 'static declarativeNetRequest block rule enforced');
       assertEqual(dnrResult.dynamic, false, 'dynamic declarativeNetRequest block rule enforced');
       ok('extension declarativeNetRequest static and dynamic rules block matching requests', JSON.stringify(dnrResult));
+      const dnrEventStart = extensionEvents.length;
       await chord(dnrTab, 'w', { ctrl: true }).catch(() => {});
       await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'DNR tab closed' });
+      await waitFor(async () => extensionEvents.length > dnrEventStart, { label: 'normal tab close reaches extension', timeout: 8000 });
+
+      // Bulk-closing tabs uses closeTabSilently(), which must emit the same
+      // extension removal event and drop the closed tab's extension state.
+      const restoredTabIds = await shell2.evaluate(`[...document.querySelectorAll('.tab')].map((node) => node.dataset.id)`);
+      assert(restoredTabIds.length > 0, 'restored tabs provide a close-right anchor');
+      const anchorId = restoredTabIds[restoredTabIds.length - 1];
+      const bulkEventStart = extensionEvents.length;
+      await shell2.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}?bulk=1`)} }); true`);
+      await shell2.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}?bulk=2`)} }); true`);
+      await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved + 2, { label: 'bulk test tabs opened' });
+      await shell2.evaluate(`window.browserAPI.command({ type: 'tab:close-right', id: ${JSON.stringify(anchorId)} }); true`);
+      await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'bulk test tabs closed' });
+      await waitFor(async () => extensionEvents.length >= bulkEventStart + 2, { label: 'bulk closes reach extension', timeout: 8000 });
+      const bulkEvents = extensionEvents.slice(bulkEventStart);
+      assertEqual(bulkEvents.length, 2, 'each bulk-closed tab emits one removal event');
+      for (const event of bulkEvents) {
+        assertEqual(event.removeInfo && event.removeInfo.isWindowClosing, false, 'bulk close is not a window close');
+        assert(!event.remaining.includes(event.tabId), 'removed tab is absent from subsequent tabs.query()');
+        assertEqual(new Set(event.remaining).size, event.remaining.length, 'extension tab ids remain unique');
+        assertEqual(event.removedTab, null, 'removed tab is absent from tabs.get()');
+      }
+      assert(bulkEvents.some((event) => event.remaining.length === restorableSaved), 'extension sees the restored tabs after bulk close');
+      ok('bulk tab close emits extension removal events and clears closed-tab state');
 
       await shell2.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
       await waitFor(async () => child2Exited, { label: 'second app exit', timeout: 8000 });
