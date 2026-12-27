@@ -895,6 +895,27 @@ function startExtensionDownload(runtimeId, options = {}) {
   });
 }
 
+function readExtensionDownloadMetadata(item) {
+  const metadata = {};
+  try {
+    const chain = item.getURLChain();
+    if (chain && chain.length) {
+      metadata.url = chain[0] || '';
+      metadata.finalUrl = chain[chain.length - 1] || '';
+    }
+  } catch { /* item may already be gone */ }
+  try {
+    const url = item.getURL();
+    if (url) {
+      if (!metadata.url) metadata.url = url;
+      metadata.finalUrl = url;
+    }
+  } catch { /* item may already be gone */ }
+  try { metadata.mime = item.getMimeType(); } catch { /* item may already be gone */ }
+  try { metadata.canResume = item.canResume(); } catch { /* item may already be gone */ }
+  return metadata;
+}
+
 function extensionDownloadItem(record) {
   if (!record) return undefined;
   let exists = false;
@@ -902,20 +923,20 @@ function extensionDownloadItem(record) {
   return {
     id: extensionDownloadId(record.id),
     url: record.url || '',
-    finalUrl: record.url || '',
+    finalUrl: record.finalUrl || record.url || '',
     filename: record.path || record.filename || 'download',
-    mime: '',
+    mime: record.mime || '',
     totalBytes: Number(record.totalBytes) || 0,
     receivedBytes: Number(record.receivedBytes) || 0,
     state: extensionDownloadChromeState(record.state),
     paused: Boolean(record.paused),
-    canResume: false,
+    canResume: Boolean(record.canResume),
     danger: record.danger ? 'file' : 'safe',
     startTime: record.startTime ? new Date(record.startTime).toISOString() : new Date().toISOString(),
     endTime: record.endTime ? new Date(record.endTime).toISOString() : undefined,
     exists,
-    byExtensionId: '',
-    byExtensionName: '',
+    byExtensionId: record.byExtensionId || '',
+    byExtensionName: record.byExtensionName || '',
   };
 }
 
@@ -1030,7 +1051,7 @@ function queryExtensionDownloads(data, query = {}) {
 function extensionDownloadDeltaKey(key) {
   if (key === 'receivedBytes') return 'bytesReceived';
   if (key === 'filename' || key === 'path') return 'file';
-  if (['state', 'totalBytes', 'paused', 'danger', 'endTime', 'startTime', 'url'].includes(key)) return key;
+  if (['state', 'totalBytes', 'paused', 'danger', 'endTime', 'startTime', 'url', 'finalUrl', 'mime', 'canResume', 'byExtensionId', 'byExtensionName'].includes(key)) return key;
   return null;
 }
 
@@ -2665,9 +2686,19 @@ function handleWillDownload(ses, event, item, webContents) {
   } else {
     item.setSavePath(savePath);
   }
+  const metadata = readExtensionDownloadMetadata(item);
+  const originalUrl = metadata.url || item.getURL();
+  const extension = pendingRequest && store && Array.isArray(store.data.extensions)
+    ? store.data.extensions.find((entry) => entry && (entry.runtimeId === pendingRequest.runtimeId || entry.id === pendingRequest.runtimeId))
+    : null;
   const base = {
     filename: path.basename(finalPath),
-    url: item.getURL(),
+    url: originalUrl,
+    finalUrl: metadata.finalUrl || originalUrl,
+    mime: metadata.mime || '',
+    canResume: Boolean(metadata.canResume),
+    byExtensionId: extension && extension.id ? extension.id : (pendingRequest ? pendingRequest.runtimeId || '' : ''),
+    byExtensionName: extension ? extension.name || '' : '',
     path: savePath,
     totalBytes: item.getTotalBytes(),
     danger,
@@ -2678,13 +2709,14 @@ function handleWillDownload(ses, event, item, webContents) {
   if (!controller) emitExtensionDownloadCreated(record);
   const id = record.id;
   activeDownloadItems.set(id, item);
-  const update = (patch) => {
-    if (controller) controller.updateDownload(id, patch);
+  const update = (patch = {}) => {
+    const next = { ...readExtensionDownloadMetadata(item), ...patch };
+    if (controller) controller.updateDownload(id, next);
     else {
       const before = store.data.downloads.find((entry) => entry.id === id);
       const snapshot = before ? { ...before } : null;
-      store.updateDownload(id, patch);
-      if (snapshot) emitExtensionDownloadChanged(snapshot, patch);
+      store.updateDownload(id, next);
+      if (snapshot) emitExtensionDownloadChanged(snapshot, next);
       broadcastState();
       broadcastInternalData();
     }
@@ -5842,6 +5874,11 @@ class BrowserWindowController {
         id: `d-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`,
         filename: base.filename || 'download',
         url: base.url || '',
+        finalUrl: base.finalUrl || base.url || '',
+        mime: base.mime || '',
+        canResume: Boolean(base.canResume),
+        byExtensionId: base.byExtensionId || '',
+        byExtensionName: base.byExtensionName || '',
         path: base.path || '',
         state: 'progressing',
         totalBytes: base.totalBytes || 0,

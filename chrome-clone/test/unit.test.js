@@ -891,6 +891,33 @@ test('store: downloads track progress, clear keeps active items', () => {
   }
 });
 
+test('store: download metadata survives persistence', () => {
+  const { store, dir, file } = makeStore();
+  try {
+    const record = store.addDownload({
+      filename: 'meta.txt',
+      url: 'https://example.com/start',
+      finalUrl: 'https://example.com/final',
+      mime: 'text/plain',
+      canResume: true,
+      byExtensionId: 'extension-id',
+      byExtensionName: 'Extension name',
+    });
+    assert.equal(record.canResume, true);
+    store.updateDownload(record.id, { canResume: false });
+    store.saveNow();
+    const reloaded = new Store(file);
+    const saved = reloaded.data.downloads.find((item) => item.id === record.id);
+    assert.equal(saved.finalUrl, 'https://example.com/final');
+    assert.equal(saved.mime, 'text/plain');
+    assert.equal(saved.canResume, false);
+    assert.equal(saved.byExtensionId, 'extension-id');
+    assert.equal(saved.byExtensionName, 'Extension name');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('store: downloads left in progress from a previous run load as interrupted', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-chrome-test-'));
   try {

@@ -247,10 +247,15 @@ function startSite() {
       res.end(payload);
       return;
     }
+    if (url.pathname === '/extension-download-redirect') {
+      res.writeHead(302, { Location: '/extension-download' });
+      res.end();
+      return;
+    }
     if (url.pathname === '/extension-download') {
       const payload = Buffer.from(`extension download ${req.headers['x-rattle-smoke'] || 'missing'}\n`, 'utf8');
       res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
+        'Content-Type': 'text/plain',
         'Content-Length': String(payload.length),
         'Content-Disposition': 'attachment; filename="server-name.txt"',
       });
@@ -1340,7 +1345,7 @@ async function main() {
     };
     Promise.resolve()
       .then(() => chrome.downloads.download({
-        url: 'http://127.0.0.1:${sitePort}/extension-download',
+        url: 'http://127.0.0.1:${sitePort}/extension-download-redirect',
         filename: 'extension-smoke.txt',
         directory: ${JSON.stringify(DOWNLOAD_DIR)},
         conflictAction: 'uniquify',
@@ -1444,8 +1449,15 @@ async function main() {
       await waitFor(async () => {
         try { return fs.readFileSync(extensionDownloadPath, 'utf8').includes('extension download header-ok'); } catch { return false; }
       }, { label: 'extension download file and headers', timeout: 15000 });
-      assert((extensionDownloadEvent.items || []).some((item) => item.id === extensionDownloadEvent.id && String(item.url).includes('/extension-download')), 'returned ID is searchable through chrome.downloads.search');
+      const extensionDownloadItem = (extensionDownloadEvent.items || []).find((item) => item.id === extensionDownloadEvent.id);
+      assert(extensionDownloadItem && String(extensionDownloadItem.url).includes('/extension-download'), 'returned ID is searchable through chrome.downloads.search');
       ok('extension downloads API starts a real download and returns a searchable ID');
+      assertEqual(extensionDownloadItem.mime, 'text/plain', 'DownloadItem exposes the response MIME type');
+      assert(extensionDownloadItem.finalUrl !== extensionDownloadItem.url && String(extensionDownloadItem.finalUrl).includes('/extension-download'), 'DownloadItem preserves the original URL and redirect final URL');
+      assertEqual(extensionDownloadItem.byExtensionId, 'rattleSmokeDnrExtension0000000000', 'DownloadItem identifies the initiating extension');
+      assertEqual(extensionDownloadItem.byExtensionName, 'Rattle DNR Smoke', 'DownloadItem identifies the initiating extension name');
+      assertEqual(extensionDownloadItem.canResume, false, 'completed DownloadItem cannot be resumed');
+      ok('extension downloads API exposes Chrome DownloadItem metadata');
 
       await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-file-icon'), { label: 'extension download file icon', timeout: 15000 });
       const extensionIconEvent = extensionEvents.find((event) => event.type === 'extension-file-icon');
