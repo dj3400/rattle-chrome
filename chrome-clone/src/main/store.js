@@ -7,6 +7,9 @@ const crypto = require('node:crypto');
 const SEARCH_ENGINES = new Set(['google', 'bing', 'duckduckgo', 'yahoo', 'ecosia', 'brave']);
 const LANGUAGES = new Set(['en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh-CN', 'ko', 'ar', 'hi']);
 const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs'];
+// Entry-count limits alone do not bound memory: a query key can be megabytes.
+const SEARCH_QUERY_CACHE_MAX_LENGTH = 512;
+
 const BOOLEAN_DEFAULT_TRUE = [
   'bookmarksBar', 'chromeSyncEnabled', 'memorySaver',
   'safeBrowsing', 'offerToTranslate', 'autofillPayments', 'autofillAddresses',
@@ -577,8 +580,9 @@ class Store {
       this._historyQueryCache = new Map();
       this._historyQueryCacheVersion = this.historyVersion;
     }
-    const cacheKey = `${q}\u0000${limit}`;
-    const cached = this._historyQueryCache.get(cacheKey);
+    const cacheable = q.length <= SEARCH_QUERY_CACHE_MAX_LENGTH;
+    const cacheKey = cacheable ? `${q}\u0000${limit}` : '';
+    const cached = cacheable ? this._historyQueryCache.get(cacheKey) : null;
     if (cached) return cached.slice();
     const tokens = q.indexOf(' ') >= 0 ? q.split(/\s+/).filter(Boolean) : null;
     const urls = index.urls;
@@ -628,9 +632,11 @@ class Store {
     }
     scored.sort((a, b) => (b.score - a.score) || (a.index - b.index));
     const out = scored.slice(0, limit).map((item) => item.entry);
-    this._historyQueryCache.set(cacheKey, out);
-    if (this._historyQueryCache.size > 64) {
-      this._historyQueryCache.delete(this._historyQueryCache.keys().next().value);
+    if (cacheable) {
+      this._historyQueryCache.set(cacheKey, out);
+      if (this._historyQueryCache.size > 64) {
+        this._historyQueryCache.delete(this._historyQueryCache.keys().next().value);
+      }
     }
     return out.slice();
   }
@@ -771,8 +777,9 @@ class Store {
       this._bookmarkQueryCache = new Map();
       this._bookmarkQueryCacheVersion = this.collectionsVersion;
     }
-    const cacheKey = `${q}\u0000${limit}`;
-    const cached = this._bookmarkQueryCache.get(cacheKey);
+    const cacheable = q.length <= SEARCH_QUERY_CACHE_MAX_LENGTH;
+    const cacheKey = cacheable ? `${q}\u0000${limit}` : '';
+    const cached = cacheable ? this._bookmarkQueryCache.get(cacheKey) : null;
     if (cached) return cached.slice();
     const tokens = q.split(/\s+/).filter(Boolean);
     const urls = index.urls;
@@ -810,9 +817,11 @@ class Store {
       if (best.length > limit) best.pop();
     }
     const out = best.map((idx) => items[idx]);
-    this._bookmarkQueryCache.set(cacheKey, out);
-    if (this._bookmarkQueryCache.size > 64) {
-      this._bookmarkQueryCache.delete(this._bookmarkQueryCache.keys().next().value);
+    if (cacheable) {
+      this._bookmarkQueryCache.set(cacheKey, out);
+      if (this._bookmarkQueryCache.size > 64) {
+        this._bookmarkQueryCache.delete(this._bookmarkQueryCache.keys().next().value);
+      }
     }
     return out.slice();
   }

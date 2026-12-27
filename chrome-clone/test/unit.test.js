@@ -300,6 +300,23 @@ test('store: legacy Continue startup migrates to New Tab while preserving the pr
   }
 });
 
+test('store: oversized history and bookmark queries are not retained in caches', () => {
+  const { store, dir } = makeStore();
+  try {
+    const oversized = 'x'.repeat(10000);
+    assert.deepEqual(store.searchHistory(oversized), []);
+    assert.deepEqual(store.searchBookmarks(oversized), []);
+    assert.equal(store._historyQueryCache.size, 0);
+    assert.equal(store._bookmarkQueryCache.size, 0);
+    store.searchHistory('ordinary');
+    store.searchBookmarks('ordinary');
+    assert.equal(store._historyQueryCache.size, 1);
+    assert.equal(store._bookmarkQueryCache.size, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('store: history deduplicates, orders by recency, searches and removes', () => {
   const { store, dir } = makeStore();
   try {
