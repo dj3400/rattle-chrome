@@ -16,6 +16,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const extensionFiles = require('./extension-files');
+const { createLruCache } = require('./lru-cache');
 
 const ROOT_LABELS = {
   bookmark_bar: 'Bookmarks bar',
@@ -175,7 +176,10 @@ function resolveExtensionSourceDir(profileDir, setting) {
   return path.resolve(profileDir, 'Extensions', raw);
 }
 
-const extensionResultCache = new Map();
+// Chrome normally has only a few profiles; cap retained extension lists so
+// imported profile data cannot grow without bound during long sync sessions.
+const EXTENSION_RESULT_CACHE_LIMIT = 32;
+const extensionResultCache = createLruCache(EXTENSION_RESULT_CACHE_LIMIT);
 
 function readChromeExtensionsForProfile(profileDir, profileName = 'Default') {
   const secureFile = path.join(profileDir, 'Secure Preferences');

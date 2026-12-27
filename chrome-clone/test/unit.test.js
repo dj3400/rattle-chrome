@@ -29,6 +29,7 @@ const { evaluateExpression } = require('../src/shared/calculator');
 const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
 const { registerDefaultProtocols, registerWebFileAssociations, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
 const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
+const { createLruCache } = require('../src/main/lru-cache');
 
 test('evaluateExpression powers the omnibox calculator entity', () => {
   assert.equal(evaluateExpression('2+2'), '4');
@@ -725,6 +726,23 @@ test('store: corrupt profile files fall back to defaults', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('synchronous LRU cache evicts old values and refreshes cache hits', () => {
+  const cache = createLruCache(2);
+  cache.set('a', 1);
+  cache.set('b', 2);
+  assert.equal(cache.get('a'), 1);
+  cache.set('c', 3);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('b'), undefined);
+  assert.equal(cache.get('a'), 1);
+  assert.equal(cache.get('c'), 3);
+  cache.set('a', 4);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('a'), 4);
+  cache.clear();
+  assert.equal(cache.size, 0);
 });
 
 test('bounded promise cache deduplicates reads and evicts the least recently used entry', async () => {
