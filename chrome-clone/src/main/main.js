@@ -37,6 +37,7 @@ const { registerDefaultProtocols, registerWebFileAssociations } = require('./def
 const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
+const { googleSuggest: requestGoogleSuggest } = require('./google-suggest');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -3587,52 +3588,7 @@ function isAllowedUrlFrom(openerUrl, targetUrl) {
 }
 
 function googleSuggest(query) {
-  return new Promise((resolve) => {
-    const url = `https://suggestqueries.google.com/complete/search?client=chrome&hl=en&q=${encodeURIComponent(query)}`;
-    let settled = false;
-    let guard = null;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      if (guard) clearTimeout(guard);
-      resolve(value);
-    };
-    const req = https.get(url, { timeout: 1400, headers: { 'User-Agent': userAgentForSession() } }, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        body += chunk;
-        if (body.length > 64 * 1024) {
-          // Oversized or misbehaving response: stop reading and resolve with no
-          // suggestions instead of waiting for 'end'/'error' forever.
-          finish([]);
-          req.destroy();
-        }
-      });
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(body);
-          finish(Array.isArray(parsed[1]) ? parsed[1].filter((s) => typeof s === 'string').slice(0, 6) : []);
-        } catch {
-          finish([]);
-        }
-      });
-      // Destroying req on timeout/size limit can make res emit ECONNRESET;
-      // without this listener Node treats it as an uncaught exception.
-      res.on('error', () => finish([]));
-    });
-    req.on('timeout', () => {
-      req.destroy();
-      finish([]);
-    });
-    req.on('error', () => finish([]));
-    // req's socket timeout does not cover DNS resolution or a stalled connect,
-    // so enforce an overall deadline. Suggestions are purely optional.
-    guard = setTimeout(() => {
-      finish([]);
-      try { req.destroy(); } catch { /* ignore */ }
-    }, 1800);
-  });
+  return requestGoogleSuggest(query, { userAgent: userAgentForSession() });
 }
 
 // Omnibox weather entity (Chrome shows a weather card for `weather <city>`).

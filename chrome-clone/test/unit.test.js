@@ -699,6 +699,51 @@ test('extension compat: periodic alarms fire repeatedly', async () => {
   assert.ok(hits >= 2, `expected the periodic alarm to fire at least twice, got ${hits}`);
 });
 
+test('google suggestions handle valid, aborted and oversized responses', async () => {
+  const { EventEmitter } = require('node:events');
+  const { googleSuggest, parseSuggestionBody } = require('../src/main/google-suggest');
+  assert.deepEqual(parseSuggestionBody(JSON.stringify(['query', ['one', 4, 'two']])), ['one', 'two']);
+  assert.deepEqual(parseSuggestionBody('{'), []);
+  const makeFixture = () => {
+    const request = new EventEmitter();
+    request.destroy = () => { request.destroyed = true; };
+    const response = new EventEmitter();
+    response.setEncoding = () => {};
+    const client = {
+      get: (_url, _options, callback) => {
+        queueMicrotask(() => callback(response));
+        return request;
+      },
+    };
+    return { request, response, client };
+  };
+  const responseReady = () => new Promise((resolve) => setImmediate(resolve));
+  const settle = (promise) => Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 300)),
+  ]);
+
+  const valid = makeFixture();
+  const validPending = googleSuggest('query', { httpsClient: valid.client });
+  await responseReady();
+  valid.response.emit('data', JSON.stringify(['query', ['one', 'two']]));
+  valid.response.emit('end');
+  assert.deepEqual(await settle(validPending), ['one', 'two']);
+
+  const aborted = makeFixture();
+  const abortedPending = googleSuggest('query', { httpsClient: aborted.client });
+  await responseReady();
+  aborted.response.emit('aborted');
+  assert.deepEqual(await settle(abortedPending), [], 'an aborted response must not leave the IPC request pending');
+
+  const oversized = makeFixture();
+  const oversizedPending = googleSuggest('query', { httpsClient: oversized.client });
+  await responseReady();
+  oversized.response.emit('data', 'x'.repeat(64 * 1024 + 1));
+  assert.deepEqual(await settle(oversizedPending), []);
+  assert.equal(oversized.request.destroyed, true);
+});
+
 test('store: favicon updates no longer invalidate bookmark collections', () => {
   const { store, dir } = makeStore();
   try {
