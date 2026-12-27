@@ -54,6 +54,8 @@ let _chromeSyncTools = null;
 const getChromeSyncTools = () => _chromeSyncTools || (_chromeSyncTools = require('./chrome-sync'));
 let _extensionCompat = null;
 const getExtensionCompat = () => _extensionCompat || (_extensionCompat = require('./extension-compat'));
+let _savePageTools = null;
+const getSavePageTools = () => _savePageTools || (_savePageTools = require('./save-page'));
 
 // ---------------------------------------------------------------------------
 // Constants and paths
@@ -6333,12 +6335,32 @@ class BrowserWindowController {
 
   async savePage() {
     const tab = this.activeTab();
-    if (!tab || !tab.wc) return;
-    if (!/^https?:\/\//i.test(tab.actualUrl)) {
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return;
+    let pageUrl = tab.actualUrl || '';
+    try { pageUrl = tab.wc.getURL() || pageUrl; } catch { return; }
+    if (!/^https?:\/\//i.test(pageUrl)) {
       this.sendToShell({ type: 'ui:toast', text: 'This page can’t be saved' });
       return;
     }
-    tab.wc.downloadURL(tab.actualUrl);
+    try {
+      const tools = getSavePageTools();
+      const title = tab.title || tab.wc.getTitle() || 'page';
+      const downloadDirectory = (store && store.settings.downloadDirectory) || app.getPath('downloads');
+      const result = await tools.saveRenderedPage(tab.wc, {
+        dialog,
+        window: this.win,
+        defaultPath: path.join(downloadDirectory, tools.saveFileName(title, pageUrl)),
+        // Automation/test override. Normal browser use leaves this unset and
+        // always presents Chrome's Save page as dialog.
+        filePath: process.env.RATTLE_SAVE_PAGE_PATH || undefined,
+      });
+      if (!result.saved && !result.canceled) {
+        this.sendToShell({ type: 'ui:toast', text: 'Could not save page' });
+      }
+    } catch (error) {
+      console.warn('[save-page] could not save page:', error && error.message ? error.message : error);
+      this.sendToShell({ type: 'ui:toast', text: 'Could not save page' });
+    }
   }
 
   async clearBrowsingData() {

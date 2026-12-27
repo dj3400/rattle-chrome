@@ -32,6 +32,7 @@ const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache
 const { createLruCache } = require('../src/main/lru-cache');
 const { calculateTabDropTarget } = require('../src/shared/tab-drop');
 const { readBoundedResponseBuffer, readFileWithinLimit } = require('../src/main/image-utils');
+const { saveFileName, saveRenderedPage } = require('../src/main/save-page');
 
 test('tab drop geometry uses actual tab rectangles and clamps pinned regions', () => {
   const geometry = {
@@ -819,6 +820,54 @@ test('store: favicon updates no longer invalidate bookmark collections', () => {
     assert.equal(store.collectionsVersion, beforeCollections);
     assert.equal(store.setFavicon('example.com', 'data:image/png;base64,iVBORw0KGgo='), false);
     assert.equal(store.faviconsVersion, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('save page: creates safe HTML filenames and saves rendered DOM', async () => {
+  assert.equal(saveFileName('A/B', 'https://example.com/'), 'A_B.html');
+  assert.equal(saveFileName('CON', 'https://example.com/'), 'page.html');
+  assert.equal(saveFileName('', 'https://example.com/'), 'page.html');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-save-page-'));
+  try {
+    const destination = path.join(dir, 'saved.html');
+    const html = '<!DOCTYPE html>\\n<html><head><title>Rendered</title></head><body><p>current DOM</p></body></html>';
+    let script = '';
+    const webContents = {
+      async executeJavaScript(source) { script = source; return html; },
+    };
+    let dialogCalls = 0;
+    const result = await saveRenderedPage(webContents, {
+      window: {},
+      defaultPath: path.join(dir, 'Rendered.html'),
+      dialog: {
+        async showSaveDialog(_window, options) {
+          dialogCalls += 1;
+          assert.equal(options.title, 'Save page as');
+          assert.deepEqual(options.filters, [{ name: 'HTML', extensions: ['html', 'htm'] }]);
+          return { canceled: false, filePath: destination };
+        },
+      },
+    });
+    assert.equal(dialogCalls, 1);
+    assert.equal(result.saved, true);
+    assert.equal(result.bytes, Buffer.byteLength(html));
+    assert.equal(fs.readFileSync(destination, 'utf8'), html);
+    assert(script.includes('document.documentElement.outerHTML'), 'the current DOM is serialized');
+
+    const cancelled = await saveRenderedPage(webContents, {
+      window: {},
+      dialog: { async showSaveDialog() { return { canceled: true }; } },
+    });
+    assert.deepEqual(cancelled, { saved: false, canceled: true });
+
+    const automated = path.join(dir, 'automated.html');
+    await saveRenderedPage(webContents, {
+      filePath: automated,
+      dialog: { async showSaveDialog() { throw new Error('dialog must not open'); } },
+    });
+    assert.equal(fs.readFileSync(automated, 'utf8'), html, 'automation path bypasses only the dialog');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

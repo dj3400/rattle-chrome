@@ -394,6 +394,7 @@ async function main() {
   env.RATTLE_CHROME_DATA_DIR = path.join(APP_DIR, 'test', '.smoke-no-chrome');
   env.RATTLE_TRANSLATE_ENDPOINT = `http://127.0.0.1:${sitePort}/translate`;
   env.RATTLE_UPDATE_FEED = `http://127.0.0.1:${sitePort}/update-feed.json`;
+  env.RATTLE_SAVE_PAGE_PATH = path.join(DOWNLOAD_DIR, 'smoke-page.html');
   const phishUrl = `http://127.0.0.1:${sitePort}/phishing-smoke`;
   fs.writeFileSync(path.join(PROFILE_DIR, 'threat-list.json'), JSON.stringify({
     updatedAt: Date.now(),
@@ -681,6 +682,23 @@ async function main() {
     await waitFor(async () => (await downloads.evaluate(`document.body.innerText.includes('rattle-smoke.txt')`)) === true, { label: 'downloads page lists file' });
     ok('attachment download saved and listed in bubble + chrome://downloads');
     await screenshot(downloads, 'smoke-downloads.png');
+
+    // Save page as must serialize the current DOM, not download the original
+    // HTTP response. The automation path avoids opening a native dialog.
+    await typeInOmnibox(shell, siteUrl);
+    await pressEnterInOmnibox(shell);
+    await waitFor(async () => (await activeTitle(shell)) === 'Smoke Home', { label: 'save-page source active' });
+    const saveTarget = await tabTarget(cdpPort, (item) => item.url === siteUrl, 'save-page target');
+    const savePage = track(await connectTarget(saveTarget, 'save page'));
+    await savePage.evaluate(`document.querySelector('#needle').textContent = 'rendered save marker'; true`);
+    await shell.evaluate(`window.browserAPI.command({ type: 'window:save-page' }); true`);
+    const savedPagePath = path.join(DOWNLOAD_DIR, 'smoke-page.html');
+    await waitFor(async () => fs.existsSync(savedPagePath), { label: 'rendered page saved', timeout: 15000 });
+    const savedPage = fs.readFileSync(savedPagePath, 'utf8');
+    assert(savedPage.includes('<title>Smoke Home</title>'), 'saved page retains its title');
+    assert(savedPage.includes('rendered save marker'), 'saved page contains the modified DOM');
+    assert(!savedPage.includes('alpha needle omega'), 'saved page does not contain the original response body');
+    ok('Save page as writes rendered HTML instead of re-downloading the response');
 
     // ------------------------------------------------------------------
     console.log('8. Chrome menu -> Settings, theme switching, bookmarks bar toggle');
