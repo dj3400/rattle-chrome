@@ -77,6 +77,7 @@ class ExtensionWorkerBridge {
   detachWorker(versionId) {
     const state = this.workersByVersion.get(versionId);
     if (!state) return;
+    state.detached = true;
     this.workersByVersion.delete(versionId);
     if (this.workerByRuntime.get(state.runtimeId) === state) this.workerByRuntime.delete(state.runtimeId);
     for (const [name, listener] of state.ipcListeners) {
@@ -86,7 +87,7 @@ class ExtensionWorkerBridge {
   }
 
   async handleRequest(state, message) {
-    if (!message || !Number.isFinite(Number(message.id))) return;
+    if (state.detached || !message || !Number.isFinite(Number(message.id))) return;
     const id = message.id;
     const method = String(message.method || '');
     const args = Array.isArray(message.args) ? message.args : [];
@@ -160,6 +161,7 @@ class ExtensionWorkerBridge {
   }
 
   respond(state, payload) {
+    if (state.detached) return;
     try { state.worker.send('rattle-ext-api-response', payload); } catch { /* worker gone */ }
   }
 
@@ -179,7 +181,14 @@ class ExtensionWorkerBridge {
   }
 
   clearRuntimeState(runtimeId) {
-    this.storageSession.delete(String(runtimeId || ''));
+    const id = String(runtimeId || '');
+    for (const [versionId, state] of [...this.workersByVersion]) {
+      if (state.runtimeId === id) this.detachWorker(versionId);
+    }
+    const current = this.workerByRuntime.get(id);
+    if (current) this.detachWorker(current.versionId);
+    this.workerByRuntime.delete(id);
+    this.storageSession.delete(id);
   }
 }
 

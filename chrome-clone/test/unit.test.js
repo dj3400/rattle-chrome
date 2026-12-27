@@ -495,6 +495,45 @@ test('extension worker bridge: storage.session is isolated per extension', async
   assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
 });
 
+test('extension worker bridge: clearing runtime detaches workers and drops late responses', async () => {
+  const { EventEmitter } = require('node:events');
+  const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
+  const bridge = new ExtensionWorkerBridge({ handlers: { ping: () => 'pong' } });
+  const workers = new Map();
+  const makeWorker = (runtimeId) => ({
+    scope: `chrome-extension://${runtimeId}/`,
+    ipc: new EventEmitter(),
+    sent: [],
+    send(_channel, payload) { this.sent.push(payload); },
+  });
+  const workerA = makeWorker('ext-a');
+  const workerB = makeWorker('ext-b');
+  workers.set(1, workerA);
+  workers.set(2, workerB);
+  bridge.session = {
+    serviceWorkers: {
+      getWorkerFromVersionID: (versionId) => workers.get(versionId),
+      getAllRunning: () => ({}),
+    },
+  };
+  const stateA = bridge.attachWorker(1);
+  const stateB = bridge.attachWorker(2);
+  await bridge.handleSessionStorage('ext-a', 'storage.session.set', [{ token: 'old' }]);
+  const lateResponse = bridge.handleRequest(stateA, { id: 1, method: 'ping', args: [] });
+  bridge.clearRuntimeState('ext-a');
+  await lateResponse;
+  assert.equal(bridge.workersByVersion.has(1), false);
+  assert.equal(bridge.workerByRuntime.has('ext-a'), false);
+  assert.equal(bridge.workersByVersion.has(2), true);
+  assert.equal(bridge.workerByRuntime.has('ext-b'), true);
+  assert.equal(workerA.ipc.listenerCount('rattle-ext-api-request'), 0);
+  assert.equal(workerA.sent.length, 0, 'a request already in flight cannot respond after detachment');
+  assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
+  await bridge.handleRequest(stateB, { id: 2, method: 'ping', args: [] });
+  assert.equal(workerB.sent.length, 1, 'other extensions remain connected');
+  assert.equal(stateB.detached, undefined);
+});
+
 test('extension worker bridge: tracks installed sessions weakly and only once', () => {
   const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
   const bridge = new ExtensionWorkerBridge({ handlers: {} });
