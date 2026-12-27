@@ -817,6 +817,9 @@ const SHIM_FILES = {
       getOptions (options, callback) { if (typeof callback === 'function') setTimeout(() => callback({}), 0); return Promise.resolve({}); },
     };
   }
+  if (extBridge && (!cookieManifest || !cookiePermissions.has('sidePanel'))) {
+    try { chromeApi.sidePanel = undefined; } catch {}
+  }
 
   // permissions: Electron rejects optional permissions it does not know (for
   // example "privacy"), which breaks extensions like AdGuard. Wrap the calls so
