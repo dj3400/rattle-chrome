@@ -30,6 +30,26 @@ const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
 const { registerDefaultProtocols, registerWebFileAssociations, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
 const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
 const { createLruCache } = require('../src/main/lru-cache');
+const { calculateTabDropTarget } = require('../src/shared/tab-drop');
+
+test('tab drop geometry uses actual tab rectangles and clamps pinned regions', () => {
+  const geometry = {
+    point: { x: 150, y: 20 },
+    strip: { left: 0, right: 500, top: 0, bottom: 40 },
+    tabs: [
+      { id: 'p1', left: 0, right: 48 },
+      { id: 't1', left: 50, right: 290 },
+      { id: 't2', left: 292, right: 500 },
+    ],
+  };
+  assert.deepEqual(calculateTabDropTarget({ ...geometry, point: { x: 160, y: 20 } }), { index: 1, targetId: 't1', after: false });
+  assert.deepEqual(calculateTabDropTarget({ ...geometry, point: { x: 280, y: 20 } }), { index: 2, targetId: 't2', after: false });
+  assert.deepEqual(calculateTabDropTarget({ ...geometry, point: { x: 480, y: 20 } }), { index: 3, targetId: 't2', after: true });
+  assert.deepEqual(calculateTabDropTarget({ ...geometry, point: { x: 495, y: 20 } }, { minIndex: 1, maxIndex: 2 }), { index: 2, targetId: 't2', after: false });
+  assert.deepEqual(calculateTabDropTarget({ ...geometry, point: { x: 10, y: 20 } }, { minIndex: 1, maxIndex: 2 }), { index: 1, targetId: 't1', after: false });
+  assert.equal(calculateTabDropTarget({ ...geometry, point: { x: 600, y: 20 } }), null);
+  assert.deepEqual(calculateTabDropTarget({ ...geometry, tabs: [], point: { x: 200, y: 20 } }), { index: 0, targetId: null, after: false });
+});
 
 test('evaluateExpression powers the omnibox calculator entity', () => {
   assert.equal(evaluateExpression('2+2'), '4');

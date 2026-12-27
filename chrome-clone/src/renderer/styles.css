@@ -448,6 +448,7 @@ html[data-theme="dark"] .restore-prompt-btn:active {
 }
 
 .tabstrip {
+  position: relative;
   height: 40px;
   display: flex;
   align-items: flex-end;
@@ -462,6 +463,22 @@ html[data-theme="dark"] .restore-prompt-btn:active {
 
 .tabstrip::-webkit-scrollbar {
   display: none;
+}
+
+.tabstrip.drop-empty {
+  min-width: 2px;
+}
+
+.tabstrip.drop-empty::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  z-index: 3;
 }
 
 .tab {

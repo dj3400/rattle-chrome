@@ -209,8 +209,8 @@ the product.
 | Window frame, caption buttons | Implemented (Windows) | Native Windows caption buttons via Electron `titleBarOverlay` in the tab-strip color; 40 px strip. No custom rounded corners or Mica. |
 | Tab strip visuals | Implemented | Measured colors, 240×34 px tabs, active tab in toolbar color with 9 px top radius, hover states, favicons, loading ring, close button, audio indicator. |
 | Tab management | Implemented with differences | New, close, activate, drag reorder, pin/unpin (context menu), mute/unmute, duplicate, close others, close to the right, reopen closed (up to 25), tab-search popover. Unpinned tabs compress from 240 px to 46 px before the strip scrolls; tab-strip editing is not implemented. Dragging a tab out of the strip tears it off into a new window, preserving its history stack. |
-| Overflow / tab scrolling | Approximation | Tabs compress before horizontal scrolling. The target window has no live drop indicator and cross-window drop positions are approximate. |
-| Drag to pin / drag out of window | Implemented with differences | Pinning is available via the tab context menu; dragging a tab off the strip tears it off into a new window. Cross-incognito drops fall back to tear-off. |
+| Overflow / tab scrolling | Approximation | Tabs compress before horizontal scrolling. Cross-window drops use the target tab strip's actual DOM rectangles and show live before/after or empty-strip indicators; scrolling beyond the compressed-tab layout remains an approximation. |
+| Drag to pin / drag out of window | Implemented with differences | Pinning is available via the tab context menu (not by dragging onto the pinned region); dragging a tab off the strip tears it off into a new window. Same-profile cross-window drops insert at the measured tab position; cross-incognito drops fall back to tear-off. |
 | Incognito windows | Implemented | `Ctrl+Shift+N`, separate in-memory partition, dark Incognito chrome, no history/session persistence; downloads are still written to disk. |
 | Omnibox resolution | Implemented | Rattle-dialect core binary verified asynchronously against a parity-tested JS twin (which answers synchronously so navigation is never blocked by a helper process); URL / search / internal-page classification, scheme defaulting, UTF-8 percent encoding. Covered by unit + parity tests. |
 | Omnibox suggestions | Approximation | Local history and bookmarks are ranked together by match tier and frecency (deduplicated, 10-row cap), typed search row shown immediately, then Google Suggest (online, 1.4 s timeout, only for search-like input) merged into the open dropdown, URL row; arrow/Tab/Enter/Escape navigation. Simpler ranking than Chrome; no rich suggestions, no site chips, no history thumbnails. |
@@ -522,10 +522,13 @@ Not covered by automated tests:
   Electron views cannot be reparented between windows reliably) and dragging links
   onto the tab strip (opens in a background tab) are implemented. Dragging a tab
   between two existing windows works via main-process cursor polling during the
-  drag (HTML5 drag never reaches another BrowserWindow); the drop position maps
-  approximately to a tab index from the cursor's x fraction across the target
-  window, and the target window shows no live drop indicator. Cross-incognito
-  drops fall back to tear-off into a new window of the source profile. Tab hover
+  drag (HTML5 drag never reaches another BrowserWindow). The target shell reports
+  its actual tab-strip and tab DOM rectangles, so the insertion uses the same
+  before/after geometry as an in-window reorder and shows a live marker (including
+  an empty-strip marker). A real Windows two-window input check verified the marker
+  and exact transferred-tab order. The page reloads in the destination window because
+  Electron views cannot be reparented reliably. Cross-incognito drops fall back to
+  tear-off into a new window of the source profile. Tab hover
   cards (favicon + title + domain after a 600 ms hover on an inactive tab, plus
   a live page thumbnail captured on demand from the tab's frame, cached per
   tab+URL) are implemented.

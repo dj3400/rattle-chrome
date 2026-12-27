@@ -35,6 +35,7 @@ const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
 const { registerDefaultProtocols, registerWebFileAssociations } = require('./default-browser');
 const { createBoundedPromiseCache } = require('./bounded-promise-cache');
+const { calculateTabDropTarget } = require('../shared/tab-drop');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -274,16 +275,65 @@ const tabRegistry = new Map(); // webContents.id -> { controller, tab }
 // the OS cursor position; on dragend it can then tell which window (if
 // any) the tab was dropped over.
 let tabDragTransfer = null;
+function clearTabDragTarget(drag) {
+  if (!drag || (!drag.targetController && !drag.target)) return;
+  if (drag.targetController) {
+    drag.targetController.sendToShell({ type: 'ui:tab-drop-indicator', target: null });
+  }
+  drag.target = null;
+  drag.targetController = null;
+  drag.targetKey = '';
+}
+function sameScreenPoint(a, b) {
+  return Boolean(a && b && a.x === b.x && a.y === b.y);
+}
+async function updateTabDragTarget(drag) {
+  if (tabDragTransfer !== drag) return;
+  let point;
+  try { point = screen.getCursorScreenPoint(); drag.point = point; } catch { return; }
+  const query = (drag.querySequence || 0) + 1;
+  drag.querySequence = query;
+  if (drag.queryInFlight) return;
+  const hit = controllerAtScreenPoint(point, drag.controller);
+  if (!hit || Boolean(hit.controller.incognito) !== Boolean(drag.controller.incognito)) {
+    clearTabDragTarget(drag);
+    return;
+  }
+  const targetController = hit.controller;
+  drag.queryInFlight = true;
+  try {
+    const target = await targetController.tabDropTargetAtScreenPoint(point, { minIndex: targetController.pinnedCount() });
+    if (tabDragTransfer !== drag || drag.querySequence !== query || !sameScreenPoint(point, drag.point)) return;
+    if (!target) {
+      clearTabDragTarget(drag);
+      return;
+    }
+    const key = JSON.stringify(target);
+    if (drag.targetController === targetController && drag.targetKey === key) return;
+    if (drag.targetController && drag.targetController !== targetController) {
+      drag.targetController.sendToShell({ type: 'ui:tab-drop-indicator', target: null });
+    }
+    drag.target = target;
+    drag.targetController = targetController;
+    drag.targetKey = key;
+    targetController.sendToShell({ type: 'ui:tab-drop-indicator', target });
+  } catch { /* the target shell may be closing or navigating */ } finally {
+    drag.queryInFlight = false;
+  }
+}
 function beginTabDragTransfer(controller, tabId) {
   endTabDragTransfer();
-  const drag = { controller, tabId, point: null, timer: null, deadline: null };
-  drag.timer = setInterval(() => {
-    try { drag.point = screen.getCursorScreenPoint(); } catch { /* ignore */ }
-  }, 40);
+  const drag = {
+    controller, tabId, point: null, target: null, targetController: null, targetKey: '',
+    querySequence: 0, queryInFlight: false, timer: null, deadline: null,
+  };
+  try { drag.point = screen.getCursorScreenPoint(); } catch { /* ignore */ }
+  drag.timer = setInterval(() => { updateTabDragTarget(drag).catch(() => {}); }, 40);
   if (drag.timer.unref) drag.timer.unref();
   drag.deadline = setTimeout(() => { if (tabDragTransfer === drag) endTabDragTransfer(); }, 60000);
   if (drag.deadline.unref) drag.deadline.unref();
   tabDragTransfer = drag;
+  updateTabDragTarget(drag).catch(() => {});
 }
 function endTabDragTransfer() {
   const drag = tabDragTransfer;
@@ -291,6 +341,8 @@ function endTabDragTransfer() {
   if (drag) {
     if (drag.timer) clearInterval(drag.timer);
     if (drag.deadline) clearTimeout(drag.deadline);
+    drag.querySequence = (drag.querySequence || 0) + 1;
+    clearTabDragTarget(drag);
   }
   return drag;
 }
@@ -5057,7 +5109,7 @@ class BrowserWindowController {
     if (!url) return false;
     const history = tab.wc ? snapshotNavigationHistory(tab.wc)
       : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
-    const targetIndex = Math.max(0, Math.min(Number(index) || 0, target.tabOrder.length));
+    const targetIndex = Math.max(target.pinnedCount(), Math.min(Number(index) || 0, target.tabOrder.length));
     const created = target.createTab({
       url, title: tab.title || '', history, index: targetIndex, activate: true, focusOmnibox: false,
     });
@@ -6347,6 +6399,30 @@ class BrowserWindowController {
     webContents.on('before-input-event', (event, input) => {
       this.handleShortcutInput(event, input, 'shell');
     });
+  }
+
+  async tabDropTargetAtScreenPoint(point, options = {}) {
+    if (!point || !this.shellReady || !this.win || this.win.isDestroyed()) return null;
+    let bounds;
+    try { bounds = this.win.getContentBounds(); } catch { return null; }
+    const localPoint = { x: point.x - bounds.x, y: point.y - bounds.y };
+    const script = `(() => {
+      const strip = document.getElementById('tabstrip');
+      if (!strip) return null;
+      const rect = strip.getBoundingClientRect();
+      return {
+        point: ${JSON.stringify(localPoint)},
+        strip: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+        tabs: Array.from(strip.querySelectorAll('.tab')).map((node) => {
+          const tabRect = node.getBoundingClientRect();
+          return { id: node.dataset.id || '', left: tabRect.left, right: tabRect.right };
+        }),
+      };
+    })()`;
+    try {
+      const geometry = await this.win.webContents.executeJavaScript(script);
+      return calculateTabDropTarget(geometry, { minIndex: options.minIndex, maxIndex: options.maxIndex });
+    } catch { return null; }
   }
 
   sendToShell(payload) {
@@ -7668,20 +7744,19 @@ class BrowserWindowController {
         break;
       }
       case 'tab:drag-end': {
-        const drag = endTabDragTransfer();
         const dragTabId = payload.id || this.activeTabId;
+        if (tabDragTransfer && tabDragTransfer.controller === this && tabDragTransfer.tabId === dragTabId) {
+          try { tabDragTransfer.point = screen.getCursorScreenPoint(); } catch { /* ignore */ }
+        }
+        const drag = endTabDragTransfer();
         const hit = drag && drag.controller === this && drag.tabId === dragTabId
           ? controllerAtScreenPoint(drag.point, this) : null;
-        if (hit) {
-          const fraction = hit.bounds.width > 0
-            ? (drag.point.x - hit.bounds.x) / hit.bounds.width : 0;
-          const index = Math.round(Math.max(0, Math.min(1, fraction)) * hit.controller.tabOrder.length);
-          if (!this.transferTabToWindow(dragTabId, hit.controller, index)) {
-            this.detachTabToNewWindow(dragTabId);
-          }
-        } else {
-          this.detachTabToNewWindow(dragTabId);
+        let target = null;
+        if (hit && Boolean(hit.controller.incognito) === Boolean(this.incognito)) {
+          target = await hit.controller.tabDropTargetAtScreenPoint(drag.point, { minIndex: hit.controller.pinnedCount() });
         }
+        if (target && this.transferTabToWindow(dragTabId, hit.controller, target.index)) break;
+        this.detachTabToNewWindow(dragTabId);
         break;
       }
       case 'tab:open-url':

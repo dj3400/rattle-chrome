@@ -105,6 +105,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   let bookmarkOverflowOpen = false;
   let overflowBookmarks = [];
   let draggedTabId = null;
+  let crossWindowDropTarget = null;
   let tabLayoutKey = '';
   let accountSignature = null;
   let extensionActionsSignature = null;
@@ -847,11 +848,13 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       // main, which moves it to the window under the cursor or a new window.
       // Pinned tabs cannot be torn off.
       if (wasDragging === tabId) {
-        if (event && event.dropEffect === 'none' && !tab.isPinned) {
-          api.command({ type: 'tab:drag-end', id: tabId });
-        } else {
-          api.command({ type: 'tab:drag-cancel', id: tabId });
-        }
+        // A drop in another BrowserWindow does not run this renderer's
+        // dragover/drop handlers. Chromium can still report effectAllowed's
+        // move value, so always give main the final cursor position for an
+        // unpinned tab; completed in-window drops have already cleared
+        // draggedTabId and never reach this branch.
+        if (!tab.isPinned) api.command({ type: 'tab:drag-end', id: tabId });
+        else api.command({ type: 'tab:drag-cancel', id: tabId });
       }
     });
 
@@ -897,12 +900,41 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       tabLayoutKey = layoutKey;
       updateTabWidths();
     }
+    if (crossWindowDropTarget) renderCrossWindowDropIndicator();
   }
 
   function clearDropIndicators() {
+    crossWindowDropTarget = null;
     for (const node of tabstrip.querySelectorAll('.drop-before, .drop-after, .dragging')) {
       node.classList.remove('drop-before', 'drop-after', 'dragging');
     }
+    tabstrip.classList.remove('drop-empty');
+  }
+
+  function renderCrossWindowDropIndicator() {
+    for (const node of tabstrip.querySelectorAll('.drop-before, .drop-after')) {
+      node.classList.remove('drop-before', 'drop-after');
+    }
+    tabstrip.classList.remove('drop-empty');
+    const target = crossWindowDropTarget;
+    if (!target || !state) return;
+    let node = target.targetId
+      ? Array.from(tabstrip.querySelectorAll('.tab')).find((item) => item.dataset.id === target.targetId)
+      : null;
+    if (!node && Number.isInteger(target.index)) node = tabstrip.children[target.index] || null;
+    if (node) {
+      node.classList.add(target.after ? 'drop-after' : 'drop-before');
+    } else if (!state.tabs.length) {
+      tabstrip.classList.add('drop-empty');
+    } else {
+      const last = tabstrip.lastElementChild;
+      if (last) last.classList.add('drop-after');
+    }
+  }
+
+  function showTabDropIndicator(target) {
+    crossWindowDropTarget = target || null;
+    renderCrossWindowDropIndicator();
   }
 
   function completeTabDrop(targetId, after) {
@@ -2863,6 +2895,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       dismissRestorePrompt();
       closePopups();
       closeDropdown();
+    } else if (message.type === 'ui:tab-drop-indicator') {
+      showTabDropIndicator(message.target || null);
     } else if (message.type === 'ui:open-tab-search') {
       closePopups('tab-search');
       tabSearchOpen = true;
