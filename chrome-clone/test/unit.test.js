@@ -27,7 +27,7 @@ const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
 const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
-const { registerDefaultProtocols } = require('../src/main/default-browser');
+const { registerDefaultProtocols, registerWebFileAssociations, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
 
 test('evaluateExpression powers the omnibox calculator entity', () => {
   assert.equal(evaluateExpression('2+2'), '4');
@@ -716,6 +716,30 @@ test('store: corrupt profile files fall back to defaults', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('default browser web file associations use per-user classes without UserChoice writes', () => {
+  const calls = [];
+  const options = {
+    platform: 'win32', executablePath: 'C:\\Browser\\electron.exe', defaultApp: true, appRoot: 'C:\\Browser\\app',
+    run: (file, args) => calls.push([file, args]),
+  };
+  assert.deepEqual(registerWebFileAssociations(options), WEB_FILE_EXTENSIONS);
+  assert.equal(calls.length, WEB_FILE_EXTENSIONS.length + 1);
+  assert.deepEqual(calls[0], ['reg.exe', [
+    'add', 'HKCU\\Software\\Classes\\RattleChromeWebDocument\\shell\\open\\command',
+    '/ve', '/t', 'REG_SZ', '/d', '"C:\\Browser\\electron.exe" "C:\\Browser\\app" "%1"', '/f',
+  ]]);
+  assert.deepEqual(calls[1], ['reg.exe', [
+    'add', 'HKCU\\Software\\Classes\\.html', '/ve', '/t', 'REG_SZ', '/d', 'RattleChromeWebDocument', '/f',
+  ]]);
+  assert.equal(calls.some(([, args]) => args.some((arg) => arg.includes('UserChoice'))), false);
+  calls.length = 0;
+  registerWebFileAssociations({ ...options, executablePath: 'C:\\Browser\\Rattle Chrome.exe', defaultApp: false });
+  assert.equal(calls[0][1].some((arg) => arg.includes('"C:\\Browser\\Rattle Chrome.exe" "%1"')), true);
+  calls.length = 0;
+  assert.deepEqual(registerWebFileAssociations({ ...options, platform: 'linux' }), []);
+  assert.equal(calls.length, 0);
 });
 
 test('default browser protocol registration handles development and packaged Windows apps', () => {
