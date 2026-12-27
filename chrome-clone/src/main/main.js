@@ -1361,7 +1361,76 @@ function buildExtensionWorkerHandlers() {
     }
     return null;
   };
+  const extensionCookieStore = () => session.fromPartition(PERSIST_PARTITION).cookies;
+  const extensionCookieFilter = (details = {}) => {
+    const source = details && typeof details === 'object' ? details : {};
+    const filter = {};
+    for (const key of ['url', 'name', 'domain', 'path']) {
+      if (typeof source[key] === 'string') filter[key] = source[key];
+    }
+    for (const key of ['secure', 'httpOnly', 'session']) {
+      if (typeof source[key] === 'boolean') filter[key] = source[key];
+    }
+    return filter;
+  };
+  const extensionCookieFor = (cookie) => {
+    if (!cookie) return null;
+    const result = {
+      name: String(cookie.name || ''),
+      value: String(cookie.value || ''),
+      domain: String(cookie.domain || ''),
+      path: String(cookie.path || '/'),
+      secure: Boolean(cookie.secure),
+      httpOnly: Boolean(cookie.httpOnly),
+      session: Boolean(cookie.session),
+    };
+    if (Number.isFinite(cookie.expirationDate)) result.expirationDate = cookie.expirationDate;
+    if (typeof cookie.hostOnly === 'boolean') result.hostOnly = cookie.hostOnly;
+    if (cookie.sameSite && cookie.sameSite !== 'unspecified') result.sameSite = cookie.sameSite;
+    return result;
+  };
   return {
+    'cookies.get': async (_runtimeId, details = {}) => {
+      if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
+      const cookies = await extensionCookieStore().get(extensionCookieFilter(details));
+      return extensionCookieFor(cookies[0] || null);
+    },
+    'cookies.getAll': async (_runtimeId, details = {}) => {
+      const cookies = await extensionCookieStore().get(extensionCookieFilter(details));
+      return cookies.map((cookie) => extensionCookieFor(cookie));
+    },
+    'cookies.set': async (_runtimeId, details = {}) => {
+      if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
+      const input = details && typeof details === 'object' ? details : {};
+      const setDetails = {
+        url: input.url,
+        name: String(input.name || ''),
+        value: String(input.value || ''),
+      };
+      for (const key of ['domain', 'path']) {
+        if (typeof input[key] === 'string') setDetails[key] = input[key];
+      }
+      for (const key of ['secure', 'httpOnly']) {
+        if (typeof input[key] === 'boolean') setDetails[key] = input[key];
+      }
+      if (Number.isFinite(input.expirationDate)) setDetails.expirationDate = input.expirationDate;
+      if (['unspecified', 'no_restriction', 'lax', 'strict'].includes(input.sameSite)) setDetails.sameSite = input.sameSite;
+      const store = extensionCookieStore();
+      await store.set(setDetails);
+      const cookies = await store.get({ url: setDetails.url, name: setDetails.name });
+      const cookie = cookies.find((item) => (!setDetails.path || item.path === setDetails.path)
+        && (!setDetails.domain || item.domain === setDetails.domain || item.domain === `.${setDetails.domain}`))
+        || cookies[0];
+      return extensionCookieFor(cookie || { ...setDetails, session: setDetails.expirationDate == null });
+    },
+    'cookies.remove': async (_runtimeId, details = {}) => {
+      if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
+      if (typeof details.name !== 'string') throw new Error('Invalid cookie name');
+      const store = extensionCookieStore();
+      const cookies = await store.get(extensionCookieFilter(details));
+      await store.remove(details.url, details.name);
+      return extensionCookieFor(cookies[0] || null);
+    },
     'tabs.query': (_runtimeId, query) => queryExtensionTabs(query || {}),
     'tabs.get': (_runtimeId, tabId) => {
       const hit = findExtensionTab(tabId);

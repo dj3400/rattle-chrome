@@ -199,12 +199,18 @@ const SHIM_FILES = {
     try { return extBridge.invoke(method, ...args).catch(() => fallback); }
     catch { return Promise.resolve(fallback); }
   };
-  const invokeCall = (method, args, callback, fallback) => {
-    const promise = invokeFallback(method, args, fallback);
+  const invokeCall = (method, args, callback, fallback, preserveErrors = false) => {
+    let promise;
+    if (preserveErrors && extBridge) {
+      try { promise = extBridge.invoke(method, ...args); }
+      catch (error) { promise = Promise.reject(error); }
+    } else {
+      promise = invokeFallback(method, args, fallback);
+    }
     if (typeof callback === 'function') {
       promise.then((value) => {
         try { callback(value); } catch (error) { console.error('[rattle-compat] callback failed:', method, error); }
-      });
+      }, () => {});
       return undefined;
     }
     return promise;
@@ -645,7 +651,17 @@ const SHIM_FILES = {
     }
   }
 
-  if (!chromeApi.cookies) {
+  const cookiesApi = chromeApi.cookies || {};
+  if (extBridge) {
+    cookiesApi.get = (details, callback) => invokeCall('cookies.get', [details], callback, null, true);
+    cookiesApi.getAll = (details, callback) => invokeCall('cookies.getAll', [details], callback, [], true);
+    cookiesApi.set = (details, callback) => invokeCall('cookies.set', [details], callback, null, true);
+    cookiesApi.remove = (details, callback) => invokeCall('cookies.remove', [details], callback, null, true);
+    if (!cookiesApi.onChanged) {
+      try { cookiesApi.onChanged = bridgeEvent('cookies.onChanged'); } catch { cookiesApi.onChanged = makeEvent(); }
+    }
+    chromeApi.cookies = cookiesApi;
+  } else if (!chromeApi.cookies) {
     chromeApi.cookies = {
       get (details, callback) { if (typeof callback === 'function') setTimeout(() => callback(null), 0); return Promise.resolve(null); },
       getAll (details, callback) { if (typeof callback === 'function') setTimeout(() => callback([]), 0); return Promise.resolve([]); },

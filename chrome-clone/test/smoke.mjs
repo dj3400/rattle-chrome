@@ -1335,6 +1335,26 @@ async function main() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).catch(() => {});
+    const cookieUrl = 'http://127.0.0.1:${sitePort}/cookie-smoke';
+    const cookieDetails = { url: cookieUrl, name: 'rattleSmokeCookie' };
+    Promise.resolve()
+      .then(() => chrome.cookies.set({ ...cookieDetails, value: 'cookie-ok', path: '/' }))
+      .then(() => chrome.cookies.get(cookieDetails))
+      .then((cookie) => {
+        reportDownload({ type: 'extension-cookie-get', cookie });
+        return new Promise((resolve) => chrome.cookies.get(cookieDetails, resolve));
+      })
+      .then((callbackCookie) => {
+        reportDownload({ type: 'extension-cookie-callback', cookie: callbackCookie });
+        return chrome.cookies.getAll(cookieDetails);
+      })
+      .then((cookies) => {
+        reportDownload({ type: 'extension-cookie-all', cookies });
+        return chrome.cookies.remove(cookieDetails);
+      })
+      .then(() => chrome.cookies.get(cookieDetails))
+      .then((cookie) => reportDownload({ type: 'extension-cookie-removed', cookie }))
+      .catch((error) => reportDownload({ type: 'extension-cookie-error', error: String(error) }));
     chrome.downloads.onChanged.addListener((delta) => {
       if (delta.danger && delta.danger.current === 'accepted') {
         reportDownload({ type: 'extension-danger-changed', delta });
@@ -1501,6 +1521,18 @@ async function main() {
       assertEqual(extensionDangerChange.delta.danger.previous, 'file', 'accepted danger delta starts at the suspicious file state');
       assertEqual(extensionDangerChange.delta.danger.current, 'accepted', 'accepted danger delta uses the accepted DangerType');
       ok('extension download change events report accepted danger');
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-cookie-removed' || event.type === 'extension-cookie-error'), { label: 'extension cookie API response', timeout: 15000 });
+      const extensionCookieResult = extensionEvents.find((event) => event.type === 'extension-cookie-removed' || event.type === 'extension-cookie-error');
+      assertEqual(extensionCookieResult.type, 'extension-cookie-removed', 'extension cookies API completes without an error');
+      const extensionCookieGet = extensionEvents.find((event) => event.type === 'extension-cookie-get');
+      const extensionCookieCallback = extensionEvents.find((event) => event.type === 'extension-cookie-callback');
+      const extensionCookieAll = extensionEvents.find((event) => event.type === 'extension-cookie-all');
+      assert(extensionCookieGet && extensionCookieGet.cookie && extensionCookieGet.cookie.value === 'cookie-ok', 'cookies.get returns the stored value');
+      assert(extensionCookieCallback && extensionCookieCallback.cookie && extensionCookieCallback.cookie.value === 'cookie-ok', 'cookies.get supports callbacks');
+      assert(extensionCookieAll && Array.isArray(extensionCookieAll.cookies) && extensionCookieAll.cookies.some((cookie) => cookie.name === 'rattleSmokeCookie' && cookie.value === 'cookie-ok'), 'cookies.getAll applies the URL and name filter');
+      assertEqual(extensionCookieResult.cookie, null, 'cookies.remove removes the stored cookie');
+      ok('extension cookies API reads, filters, writes, and removes real cookies');
 
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.
