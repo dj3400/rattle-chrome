@@ -694,6 +694,9 @@ const SHIM_FILES = {
   if (extBridge && (!cookieManifest || !downloadPermissions.has('downloads'))) {
     try { chromeApi.downloads = undefined; } catch {}
   }
+  if (extBridge && (!cookieManifest || !cookiePermissions.has('webNavigation'))) {
+    try { chromeApi.webNavigation = undefined; } catch {}
+  }
   if (extBridge && (!cookieManifest || !cookiePermissions.has('cookies'))) {
     try { chromeApi.cookies = undefined; } catch {}
   } else if (extBridge) {
