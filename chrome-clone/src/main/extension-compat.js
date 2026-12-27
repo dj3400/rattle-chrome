@@ -10,7 +10,7 @@ const SHIM_FILES = {
 (function () {
   const chromeApi = (typeof chrome !== 'undefined') ? chrome : (globalThis.chrome = {});
   const webNavigationEventFilterMatches = ${webNavigationEventFilterMatches.toString()};
-  const makeEvent = (filterMatcher) => {
+  const makeEvent = (filterMatcher, onEmit) => {
     const listeners = new Set();
     const filters = new Map();
     const api = {
@@ -24,6 +24,9 @@ const SHIM_FILES = {
       removeListener (fn) { listeners.delete(fn); filters.delete(fn); },
       hasListener (fn) { return listeners.has(fn); },
       _emit (...args) {
+        if (typeof onEmit === 'function') {
+          try { onEmit(...args); } catch (error) { console.error('[rattle-compat] event tracking failed:', error); }
+        }
         for (const fn of [...listeners]) {
           const filter = filters.get(fn);
           if (filterMatcher && filter && !filterMatcher(filter, ...args)) continue;
@@ -34,6 +37,62 @@ const SHIM_FILES = {
     };
     return api;
   };
+
+  // Keep only frame details supplied by the navigation relay. Electron does
+  // not expose Chromium's process IDs or document UUIDs, so do not invent them.
+  const webNavigationFrames = new Map();
+  const webNavigationFrameKey = (tabId, frameId) => String(tabId) + ':' + String(frameId);
+  const trackWebNavigationFrame = (name, details) => {
+    if (!details || typeof details.tabId !== 'number' || typeof details.frameId !== 'number') return;
+    const key = webNavigationFrameKey(details.tabId, details.frameId);
+    if (name === 'onCommitted' && details.frameId === 0) {
+      const prefix = String(details.tabId) + ':';
+      for (const existing of [...webNavigationFrames.keys()]) {
+        if (existing.startsWith(prefix)) webNavigationFrames.delete(existing);
+      }
+    }
+    if (name === 'onBeforeNavigate' || name === 'onCreatedNavigationTarget') return;
+    const previous = webNavigationFrames.get(key) || {};
+    const next = { ...previous, ...details, errorOccurred: name === 'onErrorOccurred' };
+    webNavigationFrames.set(key, next);
+  };
+  const webNavigationEvent = (name) => makeEvent(
+    webNavigationEventFilterMatches,
+    (details) => trackWebNavigationFrame(name, details),
+  );
+  const webNavigationResponse = (value, callback) => {
+    if (typeof callback === 'function') {
+      setTimeout(() => {
+        try { callback(value); } catch (error) { console.error('[rattle-compat] frame callback failed:', error); }
+      }, 0);
+      return undefined;
+    }
+    return Promise.resolve(value);
+  };
+  const getWebNavigationFrame = (details, callback) => {
+    const query = details && typeof details === 'object' ? details : {};
+    const hasTab = typeof query.tabId === 'number';
+    const hasFrame = typeof query.frameId === 'number';
+    const hasDocument = query.documentId !== undefined;
+    if (!hasTab && !hasFrame && !hasDocument) return webNavigationResponse(null, callback);
+    let frames = [...webNavigationFrames.values()];
+    if (hasTab) frames = frames.filter((item) => item.tabId === query.tabId);
+    if (hasFrame) frames = frames.filter((item) => item.frameId === query.frameId);
+    else if (hasTab && !hasDocument) frames = frames.filter((item) => item.frameId === 0);
+    if (hasDocument) frames = frames.filter((item) => item.documentId === query.documentId);
+    const frame = frames[0] || null;
+    return webNavigationResponse(frame ? { ...frame } : null, callback);
+  };
+  const getAllWebNavigationFrames = (details, callback) => {
+    const tabId = details && details.tabId;
+    if (typeof tabId !== 'number') return webNavigationResponse([], callback);
+    const frames = [...webNavigationFrames.values()]
+      .filter((item) => item.tabId === tabId)
+      .sort((a, b) => a.frameId - b.frameId)
+      .map((item) => ({ ...item }));
+    return webNavigationResponse(frames, callback);
+  };
+
   // Content <-> service-worker message bus. Electron delivers runtime.sendMessage
   // from a content script to the worker, but async sendResponse()/promise
   // replies never reach the content script, so extension requests such as
@@ -241,16 +300,16 @@ const SHIM_FILES = {
   // webNavigation (missing in Electron for extensions)
   if (!chromeApi.webNavigation) {
     chromeApi.webNavigation = {
-      onCommitted: makeEvent(webNavigationEventFilterMatches),
-      onCompleted: makeEvent(webNavigationEventFilterMatches),
-      onDOMContentLoaded: makeEvent(webNavigationEventFilterMatches),
-      onBeforeNavigate: makeEvent(webNavigationEventFilterMatches),
-      onHistoryStateUpdated: makeEvent(webNavigationEventFilterMatches),
-      onErrorOccurred: makeEvent(webNavigationEventFilterMatches),
-      onReferenceFragmentUpdated: makeEvent(webNavigationEventFilterMatches),
-      onCreatedNavigationTarget: makeEvent(webNavigationEventFilterMatches),
-      getFrame () { return Promise.resolve(null); },
-      getAllFrames () { return Promise.resolve([]); },
+      onCommitted: webNavigationEvent('onCommitted'),
+      onCompleted: webNavigationEvent('onCompleted'),
+      onDOMContentLoaded: webNavigationEvent('onDOMContentLoaded'),
+      onBeforeNavigate: webNavigationEvent('onBeforeNavigate'),
+      onHistoryStateUpdated: webNavigationEvent('onHistoryStateUpdated'),
+      onErrorOccurred: webNavigationEvent('onErrorOccurred'),
+      onReferenceFragmentUpdated: webNavigationEvent('onReferenceFragmentUpdated'),
+      onCreatedNavigationTarget: webNavigationEvent('onCreatedNavigationTarget'),
+      getFrame: getWebNavigationFrame,
+      getAllFrames: getAllWebNavigationFrames,
     };
   } else if (!chromeApi.webNavigation.onCreatedNavigationTarget) {
     chromeApi.webNavigation.onCreatedNavigationTarget = makeEvent();

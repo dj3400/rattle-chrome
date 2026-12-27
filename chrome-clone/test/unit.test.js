@@ -928,6 +928,58 @@ test('webNavigation URL filters implement Chrome component and network matching'
   assert.equal(matches({ url: [{ hostEquals: 'example.com' }] }, { url: 'not a url' }), false);
 });
 
+test('extension compat: webNavigation frame queries track relayed frames', async () => {
+  const vm = require('node:vm');
+  const { SHIM_FILES } = require('../src/main/extension-compat');
+  const event = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; } });
+  const context = {
+    chrome: {
+      runtime: {
+        id: 'testext',
+        onMessage: event(),
+        onConnect: event(),
+        onInstalled: event(),
+        onStartup: event(),
+        getManifest() { return { manifest_version: 3 }; },
+        getURL(value) { return `chrome-extension://testext/${value}`; },
+        sendMessage() { return Promise.resolve(); },
+      },
+      storage: { local: { get() {}, set() {} }, session: { get() {}, set() {} } },
+      tabs: {}, windows: {}, downloads: {}, action: {},
+      i18n: { getMessage() { return ''; } },
+    },
+    console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, URL, URLSearchParams, TextEncoder, TextDecoder,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(SHIM_FILES['rattle-sw-shim.js'], context, { filename: 'rattle-sw-shim.js' });
+  const top = { tabId: 7, frameId: 0, parentFrameId: -1, url: 'https://example.com/', documentId: 'doc-top' };
+  const subframe = { tabId: 7, frameId: 2, parentFrameId: 0, url: 'https://example.com/frame', documentId: 'doc-sub' };
+  context.chrome.webNavigation.onCommitted._emit(top);
+  context.chrome.webNavigation.onCommitted._emit(subframe);
+  const frame = await context.chrome.webNavigation.getFrame({ tabId: 7, frameId: 2 });
+  const allFrames = await context.chrome.webNavigation.getAllFrames({ tabId: 7 });
+  assert.equal(frame && frame.url, subframe.url);
+  assert.equal(allFrames.length, 2);
+  assert.equal((await context.chrome.webNavigation.getAllFrames({})).length, 0);
+  const replacement = { ...top, url: 'https://example.com/replacement', documentId: 'doc-replacement' };
+  context.chrome.webNavigation.onCommitted._emit(replacement);
+  const replacementFrames = await context.chrome.webNavigation.getAllFrames({ tabId: 7 });
+  assert.equal(replacementFrames.length, 1);
+  assert.equal(replacementFrames[0].url, replacement.url);
+  assert.equal(await context.chrome.webNavigation.getFrame({ tabId: 7, frameId: 99 }), null);
+  const callbackFrame = await new Promise((resolve) => {
+    const result = context.chrome.webNavigation.getFrame({ tabId: 7 }, resolve);
+    assert.equal(result, undefined);
+  });
+  assert.equal(callbackFrame.url, replacement.url);
+  assert.equal((await context.chrome.webNavigation.getFrame({ documentId: 'doc-replacement' })).url, replacement.url);
+  context.chrome.webNavigation.onErrorOccurred._emit({ ...replacement, url: 'https://example.com/error' });
+  assert.equal((await context.chrome.webNavigation.getFrame({ tabId: 7, frameId: 0 })).errorOccurred, true);
+  context.chrome.webNavigation.onCommitted._emit(replacement);
+  assert.equal((await context.chrome.webNavigation.getFrame({ tabId: 7, frameId: 0 })).errorOccurred, false);
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');

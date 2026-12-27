@@ -1743,6 +1743,17 @@ async function main() {
       })()`);
       assertEqual(JSON.stringify(filteredNavigation), JSON.stringify(['https://example.com/allowed']), 'webNavigation URL filters are enforced in the extension worker');
       ok('extension webNavigation URL filters are enforced');
+      const frameProbe = await activeTabWorker.evaluate(`(async () => {
+        const details = { tabId: 987654, frameId: 0, parentFrameId: -1, url: 'https://example.com/frame-probe', documentId: 'frame-probe' };
+        chrome.webNavigation.onCommitted._emit(details);
+        const frame = await chrome.webNavigation.getFrame({ tabId: 987654, frameId: 0 });
+        const frames = await chrome.webNavigation.getAllFrames({ tabId: 987654 });
+        return { frameUrl: frame && frame.url, count: frames.length, errorOccurred: frame && frame.errorOccurred };
+      })()`);
+      assertEqual(frameProbe.frameUrl, 'https://example.com/frame-probe', 'webNavigation getFrame returns the relayed frame');
+      assertEqual(frameProbe.count, 1, 'webNavigation getAllFrames returns the relayed frame');
+      assertEqual(frameProbe.errorOccurred, false, 'successful relayed frames are not marked as errors');
+      ok('extension webNavigation frame queries track relayed frames');
       const permittedDebugger = await activeTabWorker.evaluate(`({ apiType: typeof chrome.debugger })`);
       assertEqual(permittedDebugger.apiType, 'object', 'extensions with debugger permission retain the API');
       ok('extension debugger API remains available with its permission');
