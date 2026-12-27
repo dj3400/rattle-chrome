@@ -408,8 +408,14 @@ function extensionHasPermission(runtimeId, permission) {
   return Boolean(state && state.permissions && state.permissions.has(permission));
 }
 
+function requireExtensionPermission(runtimeId, permission) {
+  if (!extensionHasPermission(runtimeId, permission)) {
+    throw new Error(`Extension does not have the "${permission}" permission`);
+  }
+}
+
 function requireExtensionCookiePermission(runtimeId) {
-  if (!extensionHasPermission(runtimeId, 'cookies')) throw new Error('Extension does not have the "cookies" permission');
+  requireExtensionPermission(runtimeId, 'cookies');
 }
 
 function extensionCaptureUrl(tab) {
@@ -627,6 +633,17 @@ function broadcastExtensionCookieEvent(change) {
       'cookies.onChanged',
       (runtimeId) => extensionHasPermission(runtimeId, 'cookies'),
       change,
+    );
+  } catch { /* no listeners yet */ }
+}
+
+function broadcastExtensionDownloadEvent(channel, ...args) {
+  if (!hasExtensionWorkerListeners()) return;
+  try {
+    extensionWorkerBridgeInstance.broadcastFiltered(
+      channel,
+      (runtimeId) => extensionHasPermission(runtimeId, 'downloads'),
+      ...args,
     );
   } catch { /* no listeners yet */ }
 }
@@ -1214,7 +1231,7 @@ function extensionDownloadDeltaKey(key) {
 
 function emitExtensionDownloadCreated(record) {
   if (!record) return;
-  broadcastExtensionEvent('downloads.onCreated', extensionDownloadItem(record));
+  broadcastExtensionDownloadEvent('downloads.onCreated', extensionDownloadItem(record));
 }
 
 function emitExtensionDownloadChanged(previous, patch) {
@@ -1247,12 +1264,12 @@ function emitExtensionDownloadChanged(previous, patch) {
     delta[chromeKey] = { previous: prevValue, current: nextValue };
     hasField = true;
   }
-  if (hasField) broadcastExtensionEvent('downloads.onChanged', delta);
+  if (hasField) broadcastExtensionDownloadEvent('downloads.onChanged', delta);
 }
 
 function emitExtensionDownloadErased(record) {
   if (!record) return;
-  broadcastExtensionEvent('downloads.onErased', extensionDownloadId(record.id));
+  broadcastExtensionDownloadEvent('downloads.onErased', extensionDownloadId(record.id));
 }
 
 function forgetExtensionDownloadId(recordId) {
@@ -1526,7 +1543,7 @@ function buildExtensionWorkerHandlers() {
     }
     return filter;
   };
-  return {
+  const handlers = {
     'cookies.get': async (_runtimeId, details = {}) => {
       requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
@@ -2016,6 +2033,14 @@ function buildExtensionWorkerHandlers() {
       }
     },
   };
+  for (const [method, handler] of Object.entries(handlers)) {
+    if (!method.startsWith('downloads.') || typeof handler !== 'function') continue;
+    handlers[method] = (runtimeId, ...args) => {
+      requireExtensionPermission(runtimeId, 'downloads');
+      return handler(runtimeId, ...args);
+    };
+  }
+  return handlers;
 }
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)

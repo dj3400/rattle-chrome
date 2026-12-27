@@ -538,6 +538,10 @@ test('extension worker bridge: filtered broadcasts only reach permitted runtimes
   assert.equal(sent[0].runtimeId, 'ext-a');
   assert.equal(sent[0].channel, 'rattle-ext-event');
   assert.deepEqual(sent[0].payload.args, [{ removed: false }]);
+  bridge.broadcastFiltered('downloads.onCreated', (runtimeId) => runtimeId === 'ext-a', { id: 7 });
+  assert.equal(sent.length, 2, 'unpermitted runtimes receive no download event');
+  assert.equal(sent[1].channel, 'rattle-ext-event');
+  assert.deepEqual(sent[1].payload.args, [{ id: 7 }]);
 });
 
 test('extension compat: cookies permission is preserved without an unknown native permission', () => {

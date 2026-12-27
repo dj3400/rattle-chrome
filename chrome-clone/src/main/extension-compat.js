@@ -680,6 +680,13 @@ const SHIM_FILES = {
     ...(cookieManifest && Array.isArray(cookieManifest.permissions) ? cookieManifest.permissions : []),
     ...rattleDeclaredPermissions,
   ]);
+  const downloadPermissions = new Set([
+    ...(cookieManifest && Array.isArray(cookieManifest.permissions) ? cookieManifest.permissions : []),
+    ...rattleDeclaredPermissions,
+  ]);
+  if (extBridge && (!cookieManifest || !downloadPermissions.has('downloads'))) {
+    try { chromeApi.downloads = undefined; } catch {}
+  }
   if (extBridge && (!cookieManifest || !cookiePermissions.has('cookies'))) {
     try { chromeApi.cookies = undefined; } catch {}
   } else if (extBridge) {

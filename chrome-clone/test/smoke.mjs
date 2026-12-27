@@ -1308,7 +1308,7 @@ async function main() {
       name: 'Rattle DNR Smoke',
       version: '1.0',
       description: 'Declarative Net Request smoke fixture',
-      permissions: ['declarativeNetRequest', 'tabs', 'cookies'],
+      permissions: ['declarativeNetRequest', 'tabs', 'cookies', 'downloads'],
       host_permissions: ['<all_urls>'],
       background: { service_worker: 'sw.js' },
       declarative_net_request: {
@@ -1606,6 +1606,16 @@ async function main() {
       assertEqual(unauthorizedCookie.apiType, 'undefined', 'extensions without cookies permission do not receive the API');
       assert(unauthorizedCookie.error && /cookies.*permission/i.test(unauthorizedCookie.error), `direct cookie bridge call is denied: ${JSON.stringify(unauthorizedCookie)}`);
       ok('extension cookie API requires the cookies permission; filtered event delivery is unit-tested');
+
+      const unauthorizedDownloads = await noCookieWorker.evaluate(`(async () => {
+        const result = { apiType: typeof chrome.downloads };
+        try { result.value = await globalThis.__rattleExtBridge.invoke('downloads.search', [{}]); }
+        catch (error) { result.error = String(error); }
+        return result;
+      })()`);
+      assertEqual(unauthorizedDownloads.apiType, 'undefined', 'extensions without downloads permission do not receive the API');
+      assert(unauthorizedDownloads.error && /downloads.*permission/i.test(unauthorizedDownloads.error), `direct downloads bridge call is denied: ${JSON.stringify(unauthorizedDownloads)}`);
+      ok('extension downloads API requires the downloads permission; filtered event delivery is unit-tested');
 
       const unauthorizedCapture = await noCookieWorker.evaluate(`(async () => {
         const tabs = await chrome.tabs.query({});
