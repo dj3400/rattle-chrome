@@ -1732,6 +1732,17 @@ async function main() {
       const permittedWebNavigation = await activeTabWorker.evaluate(`({ apiType: typeof chrome.webNavigation })`);
       assertEqual(permittedWebNavigation.apiType, 'object', 'extensions with webNavigation permission retain the API');
       ok('extension webNavigation API remains available with its permission');
+      const filteredNavigation = await activeTabWorker.evaluate(`(() => {
+        const seen = [];
+        const listener = (details) => seen.push(details.url);
+        chrome.webNavigation.onCommitted.addListener(listener, { url: [{ hostEquals: 'example.com' }] });
+        chrome.webNavigation.onCommitted._emit({ url: 'https://example.com/allowed' });
+        chrome.webNavigation.onCommitted._emit({ url: 'https://other.test/blocked' });
+        chrome.webNavigation.onCommitted.removeListener(listener);
+        return seen;
+      })()`);
+      assertEqual(JSON.stringify(filteredNavigation), JSON.stringify(['https://example.com/allowed']), 'webNavigation URL filters are enforced in the extension worker');
+      ok('extension webNavigation URL filters are enforced');
       const permittedDebugger = await activeTabWorker.evaluate(`({ apiType: typeof chrome.debugger })`);
       assertEqual(permittedDebugger.apiType, 'object', 'extensions with debugger permission retain the API');
       ok('extension debugger API remains available with its permission');

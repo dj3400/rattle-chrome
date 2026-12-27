@@ -827,6 +827,107 @@ test('dnr: old worker events cannot refresh a replacement extension', () => {
   assert.equal(scheduled, 0, 'queued events from the old worker are ignored after replacement');
 });
 
+test('extension compat: webNavigation URL filters are honored', () => {
+  const vm = require('node:vm');
+  const { SHIM_FILES } = require('../src/main/extension-compat');
+  const event = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; } });
+  const context = {
+    chrome: {
+      runtime: {
+        id: 'testext',
+        onMessage: event(),
+        onConnect: event(),
+        onInstalled: event(),
+        onStartup: event(),
+        getManifest() { return { manifest_version: 3 }; },
+        getURL(value) { return `chrome-extension://testext/${value}`; },
+        sendMessage() { return Promise.resolve(); },
+      },
+      storage: { local: { get() {}, set() {} }, session: { get() {}, set() {} } },
+      tabs: {}, windows: {}, downloads: {}, action: {},
+      i18n: { getMessage() { return ''; } },
+    },
+    console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, URL, URLSearchParams, TextEncoder, TextDecoder,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(SHIM_FILES['rattle-sw-shim.js'], context, { filename: 'rattle-sw-shim.js' });
+  const seen = [];
+  const allSeen = [];
+  context.chrome.webNavigation.onCommitted.addListener((details) => seen.push(details.url), {
+    url: [{ hostContains: 'example.com' }],
+  });
+  context.chrome.webNavigation.onCommitted.addListener((details) => allSeen.push(details.url));
+  context.chrome.webNavigation.onCommitted._emit({ url: 'https://example.com/allowed' });
+  context.chrome.webNavigation.onCommitted._emit({ url: 'https://other.test/blocked' });
+  assert.deepEqual(seen, ['https://example.com/allowed']);
+  assert.deepEqual(allSeen, ['https://example.com/allowed', 'https://other.test/blocked']);
+});
+
+test('webNavigation URL filters implement Chrome component and network matching', () => {
+  const { webNavigationEventFilterMatches: matches } = require('../src/main/web-navigation-filter');
+  const match = (url, ...filters) => matches({ url: filters }, { url });
+  const navigationUrl = 'https://www.example.com/webhp?sourceid=chrome-instant&ie=UTF-8&ion=1#fragment';
+
+  assert.equal(match(navigationUrl, { hostEquals: 'www.example.com' }), true);
+  assert.equal(match(navigationUrl, { hostEquals: 'example.com' }), false);
+  assert.equal(match(navigationUrl, { hostPrefix: 'www' }), true);
+  assert.equal(match(navigationUrl, { hostPrefix: 'example.com' }), false);
+  assert.equal(match(navigationUrl, { hostSuffix: '.example.com' }), true);
+  assert.equal(match(navigationUrl, { hostContains: '.example.' }), true);
+  assert.equal(match(navigationUrl, { hostContains: 'com.' }), false);
+  assert.equal(match(navigationUrl, { pathEquals: '/webhp' }), true);
+  assert.equal(match(navigationUrl, { pathEquals: 'webhp' }), false);
+  assert.equal(match(navigationUrl, { pathPrefix: '/web' }), true);
+  assert.equal(match(navigationUrl, { pathSuffix: 'webhp' }), true);
+  assert.equal(match(navigationUrl, { queryEquals: 'sourceid=chrome-instant&ie=UTF-8&ion=1' }), true);
+  assert.equal(match(navigationUrl, { queryEquals: '?sourceid=chrome-instant&ie=UTF-8&ion=1' }), true);
+  assert.equal(match(navigationUrl, { queryEquals: 'ie=UTF-8' }), true);
+  assert.equal(match(navigationUrl, { queryPrefix: 'ie' }), true);
+  assert.equal(match(navigationUrl, { queryPrefix: 'UTF' }), false);
+  assert.equal(match(navigationUrl, { querySuffix: 'ion=1' }), true);
+  assert.equal(match(navigationUrl, { queryContains: 'ie=UTF' }), true);
+
+  assert.equal(match(navigationUrl, { hostSuffix: 'example.com', pathPrefix: '/web' }), true);
+  assert.equal(match(navigationUrl, { hostSuffix: 'example.com', pathPrefix: '/other' }), false);
+  assert.equal(matches({ url: [{ hostSuffix: 'other.test' }, { hostSuffix: 'example.com' }] }, { url: navigationUrl }), true);
+  assert.equal(matches({ url: [{ hostSuffix: 'other.test' }] }, { url: navigationUrl }), false);
+
+  const normalizedUrl = 'https://user:pass@example.com:443/path?x=1#fragment';
+  assert.equal(match(normalizedUrl, { urlEquals: 'https://example.com/path?x=1' }), true);
+  assert.equal(match(normalizedUrl, { urlEquals: 'https://example.com/path?x=1#fragment' }), false);
+  assert.equal(match(normalizedUrl, { urlContains: ':443' }), false);
+  assert.equal(match('https://example.com:8443/path', { urlContains: ':8443' }), true);
+  assert.equal(match(normalizedUrl, { urlMatches: 'x=1$' }), true);
+  assert.equal(match('https://example.com/path', { urlMatches: '\\Ahttps://example\\.com/' }), true);
+  assert.equal(match('https://example.com/path', { urlMatches: '/path\\z' }), true);
+  assert.equal(match('https://example.com/', { urlMatches: '(?i)^HTTPS://EXAMPLE\\.COM/' }), true);
+  assert.equal(match('https://example.com/', { urlMatches: '\\Qhttps://example.com/\\E' }), true);
+  assert.equal(match('https://example.com/', { urlMatches: '^(?=https)' }), false);
+  assert.equal(match(normalizedUrl, { originAndPathMatches: '^https://example\\.com/path$' }), true);
+  assert.equal(match(normalizedUrl, { originAndPathMatches: 'x=1' }), false);
+
+  assert.equal(match('https://example.com/', { schemes: ['https'] }), true);
+  assert.equal(match('https://example.com/', { schemes: ['http'] }), false);
+  assert.equal(match('https://example.com/', { ports: [443] }), true);
+  assert.equal(match('https://example.com/', { ports: [[400, 500]] }), true);
+  assert.equal(match('https://example.com/', { ports: [80] }), false);
+  assert.equal(match('https://example.com:8443/', { ports: [[8000, 9000]] }), true);
+  assert.equal(match('foo://example.com/', { ports: [-1] }), true);
+  assert.equal(match('foo://example.com/', { ports: [80] }), false);
+
+  assert.equal(match('http://192.168.1.42/', { cidrBlocks: ['192.168.1.0/24'] }), true);
+  assert.equal(match('http://192.168.1.42/', { cidrBlocks: ['192.168.2.0/24'] }), false);
+  assert.equal(match('http://[2001:db8::1]/', { cidrBlocks: ['2001:db8::/32'] }), true);
+  assert.equal(match('http://[2001:db8::1]/', { cidrBlocks: ['2001:db9::/32'] }), false);
+  assert.equal(match('http://[::ffff:192.0.2.1]/', { cidrBlocks: ['::ffff:192.0.2.0/120'] }), true);
+  assert.equal(match('https://example.com/', { cidrBlocks: ['0.0.0.0/0'] }), false);
+  assert.equal(match('https://example.com/', { urlMatches: '[' }), false);
+  assert.equal(matches({}, { url: 'https://example.com/' }), true);
+  assert.equal(matches({ url: 'not-an-array' }, { url: 'https://example.com/' }), false);
+  assert.equal(matches({ url: [{ hostEquals: 'example.com' }] }, { url: 'not a url' }), false);
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');

@@ -3,18 +3,33 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { webNavigationEventFilterMatches } = require('./web-navigation-filter');
 
 const SHIM_FILES = {
   'rattle-sw-shim.js': `/* Rattle extension compatibility shim */
 (function () {
   const chromeApi = (typeof chrome !== 'undefined') ? chrome : (globalThis.chrome = {});
-  const makeEvent = () => {
+  const webNavigationEventFilterMatches = ${webNavigationEventFilterMatches.toString()};
+  const makeEvent = (filterMatcher) => {
     const listeners = new Set();
+    const filters = new Map();
     const api = {
-      addListener (fn) { if (typeof fn === 'function') listeners.add(fn); },
-      removeListener (fn) { listeners.delete(fn); },
+      addListener (fn, filter) {
+        if (typeof fn !== 'function') return;
+        if (!listeners.has(fn)) {
+          listeners.add(fn);
+          filters.set(fn, filter);
+        }
+      },
+      removeListener (fn) { listeners.delete(fn); filters.delete(fn); },
       hasListener (fn) { return listeners.has(fn); },
-      _emit (...args) { for (const fn of [...listeners]) { try { fn(...args); } catch (error) { console.error('[rattle-compat]', error); } } },
+      _emit (...args) {
+        for (const fn of [...listeners]) {
+          const filter = filters.get(fn);
+          if (filterMatcher && filter && !filterMatcher(filter, ...args)) continue;
+          try { fn(...args); } catch (error) { console.error('[rattle-compat]', error); }
+        }
+      },
       _listeners: listeners,
     };
     return api;
@@ -226,14 +241,14 @@ const SHIM_FILES = {
   // webNavigation (missing in Electron for extensions)
   if (!chromeApi.webNavigation) {
     chromeApi.webNavigation = {
-      onCommitted: makeEvent(),
-      onCompleted: makeEvent(),
-      onDOMContentLoaded: makeEvent(),
-      onBeforeNavigate: makeEvent(),
-      onHistoryStateUpdated: makeEvent(),
-      onErrorOccurred: makeEvent(),
-      onReferenceFragmentUpdated: makeEvent(),
-      onCreatedNavigationTarget: makeEvent(),
+      onCommitted: makeEvent(webNavigationEventFilterMatches),
+      onCompleted: makeEvent(webNavigationEventFilterMatches),
+      onDOMContentLoaded: makeEvent(webNavigationEventFilterMatches),
+      onBeforeNavigate: makeEvent(webNavigationEventFilterMatches),
+      onHistoryStateUpdated: makeEvent(webNavigationEventFilterMatches),
+      onErrorOccurred: makeEvent(webNavigationEventFilterMatches),
+      onReferenceFragmentUpdated: makeEvent(webNavigationEventFilterMatches),
+      onCreatedNavigationTarget: makeEvent(webNavigationEventFilterMatches),
       getFrame () { return Promise.resolve(null); },
       getAllFrames () { return Promise.resolve([]); },
     };
