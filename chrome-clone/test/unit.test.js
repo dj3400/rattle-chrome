@@ -28,6 +28,7 @@ const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
 const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
 const { registerDefaultProtocols, registerWebFileAssociations, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
+const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
 
 test('evaluateExpression powers the omnibox calculator entity', () => {
   assert.equal(evaluateExpression('2+2'), '4');
@@ -716,6 +717,38 @@ test('store: corrupt profile files fall back to defaults', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('bounded promise cache deduplicates reads and evicts the least recently used entry', async () => {
+  let loads = 0;
+  const cache = createBoundedPromiseCache(2, async (key) => { loads += 1; return key; });
+  const first = cache.get('a');
+  const second = cache.get('b');
+  assert.strictEqual(cache.get('a'), first);
+  const third = cache.get('c');
+  assert.equal(cache.size, 2);
+  assert.strictEqual(cache.get('a'), first);
+  assert.strictEqual(cache.get('c'), third);
+  const secondAgain = cache.get('b');
+  assert.notStrictEqual(secondAgain, second);
+  await Promise.all([first, second, third, secondAgain]);
+  assert.equal(loads, 4);
+  assert.equal(cache.size, 2);
+});
+
+test('bounded promise cache ignores stale rejections after an entry is evicted', async () => {
+  let rejectOld;
+  const cache = createBoundedPromiseCache(1, (key) => new Promise((resolve, reject) => {
+    if (key === 'old') rejectOld = reject;
+    else resolve(key);
+  }));
+  const old = cache.get('old');
+  const current = cache.get('current');
+  rejectOld(new Error('old read failed'));
+  await assert.rejects(old, /old read failed/);
+  assert.equal(await current, 'current');
+  assert.equal(cache.size, 1);
+  assert.strictEqual(cache.get('current'), current);
 });
 
 test('default browser web file associations use per-user classes without UserChoice writes', () => {

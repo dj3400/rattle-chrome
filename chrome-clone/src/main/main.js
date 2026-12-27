@@ -34,6 +34,7 @@ const { PasswordVault } = require('./password-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
 const { registerDefaultProtocols, registerWebFileAssociations } = require('./default-browser');
+const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -1854,18 +1855,15 @@ const RATTLE_MIME_TYPES = {
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
 };
-const rattleAssetCache = new Map(); // file path -> Promise<{ buffer, contentType }>
+// Internal pages use a small, fixed asset set. Bound the retained buffers so
+// repeated navigation cannot grow the main process heap without limit.
+const rattleAssetCache = createBoundedPromiseCache(64, (file) => fs.promises.readFile(file).then((buffer) => ({
+  buffer,
+  contentType: RATTLE_MIME_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
+})));
 
 function readRattleAsset(file) {
-  const cached = rattleAssetCache.get(file);
-  if (cached) return cached;
-  const reading = fs.promises.readFile(file).then((buffer) => ({
-    buffer,
-    contentType: RATTLE_MIME_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
-  }));
-  rattleAssetCache.set(file, reading);
-  reading.catch(() => { rattleAssetCache.delete(file); });
-  return reading;
+  return rattleAssetCache.get(file);
 }
 
 async function handleRattleProtocol(request) {
