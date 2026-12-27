@@ -7602,9 +7602,9 @@ class BrowserWindowController {
       createBrowserWindow({ incognito: shift });
       return;
     }
-    if (key === 'l' || (key === 'k' && !shift)) {
+    if (key === 'l' || ((key === 'k' || key === 'e') && !shift)) {
       consume();
-      this.focusShellOmnibox(true, key === 'k' ? '?' : null);
+      this.focusShellOmnibox(true, key === 'k' || key === 'e' ? '?' : null);
       return;
     }
     if (key === 'tab') {

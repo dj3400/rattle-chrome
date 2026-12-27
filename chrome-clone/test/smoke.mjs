@@ -308,6 +308,7 @@ const KEY = {
   t: ['t', 'KeyT', 84],
   w: ['w', 'KeyW', 87],
   l: ['l', 'KeyL', 76],
+  e: ['e', 'KeyE', 69],
   escape: ['Escape', 'Escape', 27],
   delete: ['Delete', 'Delete', 46],
 };
@@ -590,6 +591,9 @@ async function main() {
     const typed = `127.0.0.1:${sitePort}/second`;
     await focusOmniboxViaShortcut(shell, history);
     ok('Ctrl+L moves keyboard focus from the page to the address bar');
+    await chord(history, 'e', { ctrl: true });
+    await waitFor(async () => (await shell.evaluate(`document.activeElement?.id === 'omniboxInput' && document.querySelector('#omniboxInput').value === '?'`)) === true, { label: 'Ctrl+E opens default-engine search' });
+    ok('Ctrl+E opens the default-engine search prefix in the address bar');
     await typeInOmnibox(shell, typed);
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxDropdown').hidden === false && (document.querySelector('.omni-row.selected .row-primary')?.textContent || '') === ${JSON.stringify(typed)}`)) === true, { label: 'omnibox dropdown open with fresh suggestions' });
     const firstRow = await shell.evaluate(`(() => { const row = document.querySelector('.omni-row.selected') || document.querySelector('.omni-row'); return { primary: row?.querySelector('.row-primary')?.textContent, secondary: row?.querySelector('.row-secondary')?.textContent }; })()`);
