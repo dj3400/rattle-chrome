@@ -495,6 +495,23 @@ test('extension worker bridge: storage.session is isolated per extension', async
   assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
 });
 
+test('extension worker bridge: tracks installed sessions weakly and only once', () => {
+  const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
+  const bridge = new ExtensionWorkerBridge({ handlers: {} });
+  let listeners = 0;
+  const session = {
+    serviceWorkers: {
+      on() { listeners += 1; },
+      getAllRunning() { return {}; },
+    },
+  };
+  bridge.install(session);
+  bridge.install(session);
+  assert.equal(listeners, 2, 'the two service-worker listeners are installed once');
+  assert.equal(bridge.installedSessions.has(session), true);
+  assert.ok(bridge.installedSessions instanceof WeakSet, 'session tracking does not strongly retain replaced sessions');
+});
+
 test('extension worker bridge: rejects Object.prototype method names', async () => {
   const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
   const responses = [];

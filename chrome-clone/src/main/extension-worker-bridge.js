@@ -8,7 +8,7 @@
 class ExtensionWorkerBridge {
   constructor(options = {}) {
     this.handlers = options.handlers || {};
-    this.installedSessions = new Set();
+    this.installedSessions = new WeakSet();
     this.session = null;
     this.workersByVersion = new Map();
     this.workerByRuntime = new Map();
