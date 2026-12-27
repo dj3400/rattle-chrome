@@ -5,6 +5,10 @@
 // Responses are either a JSON payload or an HTML wrapper that postMessages an
 // escaped JSON string, e.g. window.parent.postMessage('["gaia.l.a.r",[]]', ...).
 
+const { readBoundedResponseBuffer } = require('./image-utils');
+
+const DEFAULT_ACCOUNT_MAX_BYTES = 1024 * 1024;
+
 function decodeJsString(raw) {
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
@@ -151,6 +155,13 @@ function firstAccount(body) {
   return parseListAccounts(body)[0] || null;
 }
 
+async function readListAccountsResponse(response, options = {}) {
+  const maxBytes = options.maxBytes === undefined ? DEFAULT_ACCOUNT_MAX_BYTES : options.maxBytes;
+  const buffer = await readBoundedResponseBuffer(response, maxBytes);
+  if (!buffer) return { read: false, accounts: [], bytes: 0 };
+  return { read: true, accounts: parseListAccounts(buffer.toString('utf8')), bytes: buffer.length };
+}
+
 function sanitizeAccount(account) {
   if (!account || typeof account !== 'object') return null;
   const email = String(account.email || '').trim().slice(0, 254);
@@ -171,5 +182,6 @@ module.exports = {
   extractJson,
   parseListAccounts,
   firstAccount,
+  readListAccountsResponse,
   sanitizeAccount,
 };

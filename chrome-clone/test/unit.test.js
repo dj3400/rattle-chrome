@@ -918,6 +918,31 @@ test('google account: parses signed-out and signed-in ListAccounts responses', (
   assert.equal(googleAccount.firstAccount('not json'), null);
 });
 
+test('google account: bounded ListAccounts reads cancel oversized bodies', async () => {
+  const payload = '["gaia.l.a.r",[["gaia.l.a",1234567890123,"Ada","ada@example.com","",1,1,0]]]';
+  const normal = await googleAccount.readListAccountsResponse(
+    new Response(payload, { status: 200 }),
+  );
+  assert.equal(normal.accounts[0].email, 'ada@example.com');
+  assert.equal(normal.read, true);
+  assert.equal(normal.bytes, Buffer.byteLength(payload));
+
+  let textCalled = false;
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(Buffer.from(payload.padEnd(128, ' '))); },
+    cancel() { cancelled = true; },
+  });
+  const response = new Response(body, { status: 200 });
+  response.text = async () => { textCalled = true; return payload; };
+  const oversized = await googleAccount.readListAccountsResponse(response, { maxBytes: 64 });
+  assert.equal(textCalled, false, 'response.text() must not allocate an unbounded body');
+  assert.equal(cancelled, true, 'the oversized response body is cancelled');
+  assert.equal(oversized.read, false);
+  assert.equal(oversized.bytes, 0);
+  assert.deepEqual(oversized.accounts, []);
+});
+
 test('store: persists the signed-in Google account profile summary', () => {
   const { store, file, dir } = makeStore();
   try {

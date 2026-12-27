@@ -2662,10 +2662,14 @@ async function refreshGoogleAccount() {
       });
       if (HITCH_DEBUG) hitchLog('accountFetchHeaders', { ms: Math.round(performance.now() - tAcc), ok: response.ok });
       if (!response.ok) return store.data.account || null;
-      const body = await response.text();
-      if (HITCH_DEBUG) hitchLog('accountFetchDone', { ms: Math.round(performance.now() - tAcc), bytes: body.length });
-      const detected = googleAccountTools.firstAccount(body);
+      const body = await googleAccountTools.readListAccountsResponse(response);
+      if (HITCH_DEBUG) hitchLog('accountFetchDone', { ms: Math.round(performance.now() - tAcc), bytes: body.bytes });
       const previous = store.data.account || null;
+      // An oversized, non-streaming or otherwise unreadable response is a
+      // transient fetch failure. Keep the saved account instead of treating it
+      // as a confirmed signed-out response.
+      if (!body.read) return previous;
+      const detected = body.accounts[0] || null;
 
       if (detected) {
         const same = previous
