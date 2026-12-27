@@ -382,14 +382,15 @@ class DnrEngine {
     ext.workerState = state;
     try {
       const onRegistered = () => {
-        state.registered = true;
         const current = this.extensions.get(runtimeId);
-        if (current) this.scheduleRefresh(current, 30);
+        if (!current || current.workerState !== state || this.workerStateByRuntime.get(runtimeId) !== state) return;
+        state.registered = true;
+        this.scheduleRefresh(current, 30);
         this.resolveWorkerWaiters(runtimeId, state);
       };
       const onChanged = (_event, kind, detail) => {
         const current = this.extensions.get(runtimeId);
-        if (!current) return;
+        if (!current || current.workerState !== state || this.workerStateByRuntime.get(runtimeId) !== state) return;
         if (kind === 'enabled-changed') {
           current.enabledRulesetsTouched = true;
           if (detail && (Array.isArray(detail.enableRulesetIds) || Array.isArray(detail.disableRulesetIds))) {

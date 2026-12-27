@@ -641,6 +641,28 @@ test('dnr: stale static compilation cannot rebuild a replaced extension', async 
   assert.equal(engine.extensions.get(oldExtension.runtimeId), replacement);
 });
 
+test('dnr: old worker events cannot refresh a replacement extension', () => {
+  const { EventEmitter } = require('node:events');
+  const { DnrEngine } = require('../src/main/dnr-engine');
+  const engine = new DnrEngine({ partition: 'persist:test', preloadPath: '' });
+  const oldExtension = { runtimeId: 'ext-worker-replaced', workerState: null };
+  engine.extensions.set(oldExtension.runtimeId, oldExtension);
+  const worker = {
+    scope: `chrome-extension://${oldExtension.runtimeId}/`,
+    ipc: new EventEmitter(),
+  };
+  engine.session = { serviceWorkers: { getWorkerFromVersionID: () => worker } };
+  let scheduled = 0;
+  engine.scheduleRefresh = () => { scheduled += 1; };
+  engine.attachWorker(7);
+  const replacement = { runtimeId: oldExtension.runtimeId, workerState: null };
+  engine.extensions.set(oldExtension.runtimeId, replacement);
+  scheduled = 0;
+  worker.ipc.emit('rattle-dnr-registered');
+  worker.ipc.emit('rattle-dnr-changed', {}, 'other', null);
+  assert.equal(scheduled, 0, 'queued events from the old worker are ignored after replacement');
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');
