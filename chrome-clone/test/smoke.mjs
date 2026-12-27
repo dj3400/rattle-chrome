@@ -1329,6 +1329,60 @@ async function main() {
       }
     }
 
+    // ------------------------------------------------------------------
+    console.log('16. Closed-tab persistence without session restore');
+    profile.session = {
+      tabs: [],
+      activeIndex: 0,
+      closed: [
+        { url: `${siteUrl}?closed-a=1`, title: 'Closed A' },
+        { url: `${siteUrl}?closed-b=1`, title: 'Closed B' },
+      ],
+    };
+    fs.writeFileSync(path.join(PROFILE_DIR, 'profile.json'), JSON.stringify(profile, null, 2));
+    const cdpPort3 = await freePort();
+    const child3 = spawn(ELECTRON, [APP_DIR, `--remote-debugging-port=${cdpPort3}`, `--user-data-dir=${PROFILE_DIR}`, '--new-window'], {
+      env,
+      stdio: ['ignore', outFd, errFd],
+      windowsHide: false,
+    });
+    let child3Exited = false;
+    child3.on('exit', () => { child3Exited = true; });
+    const readThirdProfile = () => JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+    try {
+      const shellTarget3 = await findTarget(cdpPort3, isShell, { label: 'new-window shell', timeout: 20000 });
+      const shell3 = track(await connectTarget(shellTarget3, 'shell closed tabs'));
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'new-window startup tab' });
+      await waitFor(async () => readThirdProfile().session.closed.length === 2, { label: 'saved closed stack survives startup' });
+      ok('new-window launch preserves the saved closed-tab stack');
+
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:reopen' }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length`)) === 2, { label: 'first closed tab reopened' });
+      await waitFor(async () => {
+        const closedTabs = readThirdProfile().session.closed;
+        return closedTabs.length === 1 && closedTabs[0].url === `${siteUrl}?closed-b=1`;
+      }, { label: 'remaining closed tab persisted' });
+      ok('reopening without session restore persists the remaining closed-tab stack');
+
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:reopen' }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length`)) === 3, { label: 'second closed tab reopened' });
+      await waitFor(async () => readThirdProfile().session.closed.length === 0, { label: 'empty closed stack persisted' });
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:reopen' }); true`);
+      await delay(600);
+      assertEqual(await shell3.evaluate(`document.querySelectorAll('.tab').length`), 3, 'an empty closed stack does not reopen consumed tabs');
+      assertEqual(readThirdProfile().session.closed.length, 0, 'empty closed stack remains persisted');
+      ok('consumed closed tabs are not reloaded from an empty stack');
+
+      await shell3.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
+      await waitFor(async () => child3Exited, { label: 'third app exit', timeout: 8000 });
+    } finally {
+      if (!child3Exited) {
+        try { child3.kill(); } catch { /* ignore */ }
+        await delay(500);
+        try { if (!child3Exited) child3.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    }
+
     assertEqual(pageErrors.length, 0, `no uncaught renderer exceptions (${pageErrors.join(' | ')})`);
     console.log(`\nSmoke test passed: ${passed} checks.`);
     if (consoleErrors.length) {

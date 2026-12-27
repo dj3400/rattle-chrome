@@ -3849,6 +3849,7 @@ class BrowserWindowController {
     this.activeTabId = null;
     this.tabSeq = 0;
     this.closedTabs = [];
+    this.closedTabsLoaded = false;
     this.restorableSession = null;
     this._startupNewTabId = null;
     this.incognitoDownloads = [];
@@ -4064,14 +4065,20 @@ class BrowserWindowController {
 
   // ----- lifecycle -----
 
+  loadClosedTabs(saved = store.data.session || {}) {
+    if (this.incognito || this.closedTabsLoaded) return;
+    this.closedTabs = Array.isArray(saved.closed) ? saved.closed.slice(0, 25) : [];
+    this.closedTabsLoaded = true;
+  }
+
   bootstrapTabs(options) {
     if (this.tabs.size > 0) return;
     const saved = store.data.session || {};
     const savedTabs = Array.isArray(saved.tabs) ? saved.tabs.slice(0, 24) : [];
+    // Keep the recently-closed stack available even for new windows and
+    // --no-session-restore launches; reopening must not reload an empty stack.
+    this.loadClosedTabs(saved);
     if (!this.incognito && options.restore !== false) {
-      // Keep Chrome's recently-closed stack available for Ctrl+Shift+T on
-      // every launch, including the default New Tab startup path.
-      this.closedTabs = Array.isArray(saved.closed) ? [...saved.closed] : [];
       const startup = store.settings.startup;
       if (startup === 'continue' && store.settings.restoreTabs && savedTabs.length > 0) {
         for (const savedTab of savedTabs) {
@@ -5145,12 +5152,12 @@ class BrowserWindowController {
   }
 
   reopenClosedTab() {
-    let entry = this.closedTabs.shift();
-    if (!entry && !this.incognito) {
-      const savedClosed = store.data.session && Array.isArray(store.data.session.closed) ? store.data.session.closed : [];
-      entry = savedClosed.shift() || null;
+    this.loadClosedTabs();
+    const entry = this.closedTabs.shift();
+    if (!entry || !entry.url) {
+      if (entry) this.scheduleSessionSave();
+      return;
     }
-    if (!entry || !entry.url) return;
     this.createTab({ url: normalizeForLoad(entry.url), activate: true, blockAudibleAutoplay: true, history: entry.history || null });
   }
 
