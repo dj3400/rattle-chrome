@@ -435,7 +435,7 @@ let extDownloadSeq = 0;
 let extensionWorkerBridgeInstance = null;
 const extensionInsertedCss = new Map(); // numerical tab id -> [{ css, key }]
 const extensionRegisteredScripts = new Map(); // runtimeId -> [{ id, matches, excludeMatches, js, css, runAt, allFrames }]
-const extensionScriptInjectTimers = new Map(); // `${tabId}|${runtimeId}|${scriptId}` -> timeout
+const extensionScriptInjectTimers = new Map(); // `${tabId}|idle|${url}` -> timeout
 const extensionScriptInjectedKeys = new Set(); // `${tabId}|${runtimeId}|${scriptId}|${url}`
 const extensionUrlPatternRegexCache = new Map();
 const extensionInjectionFileCache = new Map();
@@ -938,6 +938,12 @@ async function injectRegisteredContentScripts(controller, tab, url, trigger = 'i
   if (!/^https?:\/\//i.test(String(url || ''))) return;
   const wc = tab.wc;
   const tabKey = getExtensionTabId(controller, tab);
+  const isCurrentDocument = () => {
+    try {
+      return controller.tabs.get(tab.id) === tab && tab.wc === wc && !wc.isDestroyed() && wc.getURL() === url;
+    } catch { return false; }
+  };
+  if (!isCurrentDocument()) return;
   for (const [runtimeId, scripts] of extensionRegisteredScripts) {
     for (const script of scripts) {
       if (!registeredScriptMatchesUrl(script, url)) continue;
@@ -964,6 +970,7 @@ async function injectRegisteredContentScripts(controller, tab, url, trigger = 'i
                 if (callMs >= 8) hitchLog('injectCssCall', { runtimeId, bytes: css.length, callMs: Math.round(callMs), readMs: Math.round(callStart - tCss) });
               }
               await promiseWithTimeout(call, 2000, null);
+              if (!isCurrentDocument()) return;
             }
           }
         }
@@ -984,6 +991,7 @@ async function injectRegisteredContentScripts(controller, tab, url, trigger = 'i
                   hitchLog('injectJsCall', { runtimeId, trigger, bytes: code.length, callMs: Math.round(callMs), readMs: Math.round(readMs) });
                 }
                 await promiseWithTimeout(pending, 2500, undefined);
+                if (!isCurrentDocument()) return;
               } catch { /* frame gone */ }
             }
           }
@@ -5684,13 +5692,25 @@ class BrowserWindowController {
           const url = wc.getURL();
           if (/^https?:\/\//i.test(url)) {
             injectRegisteredContentScripts(this, tab, url, 'end').catch(() => {});
+            const tabKey = getExtensionTabId(this, tab);
+            const timerKey = `${tabKey}|idle|${url}`;
+            // A repeated did-stop-loading event replaces, rather than stacks,
+            // the pending idle injection for this tab.
+            for (const [key, timer] of [...extensionScriptInjectTimers]) {
+              if (key.startsWith(`${tabKey}|`)) {
+                clearTimeout(timer);
+                extensionScriptInjectTimers.delete(key);
+              }
+            }
             const idleTimer = setTimeout(() => {
-              extensionScriptInjectTimers.delete(`${getExtensionTabId(this, tab)}|idle|${url}`);
+              if (extensionScriptInjectTimers.get(timerKey) !== idleTimer) return;
+              extensionScriptInjectTimers.delete(timerKey);
               if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed()) return;
+              try { if (wc.getURL() !== url) return; } catch { return; }
               injectRegisteredContentScripts(this, tab, url, 'idle').catch(() => {});
             }, 350);
             if (idleTimer.unref) idleTimer.unref();
-            extensionScriptInjectTimers.set(`${getExtensionTabId(this, tab)}|idle|${url}`, idleTimer);
+            extensionScriptInjectTimers.set(timerKey, idleTimer);
           }
         } catch { /* page went away */ }
       }
