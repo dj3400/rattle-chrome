@@ -536,6 +536,14 @@ test('dnr: request context is reused across header phases for the same request i
   assert.notEqual(a, b, 'requests without an id are not cached');
 });
 
+test('dnr: worker wait timeout removes empty waiter state', async () => {
+  const { DnrEngine } = require('../src/main/dnr-engine');
+  const engine = new DnrEngine({ partition: 'persist:test', preloadPath: '' });
+  const result = await engine.waitForWorker({ runtimeId: 'ext-timeout' }, 5);
+  assert.equal(result, null);
+  assert.equal(engine.workerWaiters.size, 0);
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');

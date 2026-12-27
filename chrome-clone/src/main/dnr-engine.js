@@ -462,7 +462,14 @@ class DnrEngine {
         settled = true;
         clearTimeout(timer);
         const waiters = this.workerWaiters.get(ext.runtimeId);
-        if (waiters) waiters.delete(done);
+        if (waiters) {
+          waiters.delete(done);
+          // Do not retain an empty set (or accidentally clear a newer set)
+          // after this waiter times out.
+          if (waiters.size === 0 && this.workerWaiters.get(ext.runtimeId) === waiters) {
+            this.workerWaiters.delete(ext.runtimeId);
+          }
+        }
         resolve(value);
       };
       const timer = setTimeout(() => done(this.workerStateByRuntime.get(ext.runtimeId) || null), timeoutMs);
