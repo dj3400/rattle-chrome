@@ -1429,7 +1429,6 @@ async function main() {
       name: 'Rattle No Cookie Smoke',
       version: '1.0',
       permissions: ['tabs', 'declarativeNetRequest'],
-      host_permissions: ['<all_urls>'],
       background: { service_worker: 'sw.js' },
       declarative_net_request: {
         rule_resources: [{ id: 'no_cookie_static', enabled: true, path: 'rules.json' }],
@@ -1437,6 +1436,18 @@ async function main() {
     }, null, 2));
     fs.writeFileSync(path.join(noCookieExtDir, 'rules.json'), '[]');
     fs.writeFileSync(path.join(noCookieExtDir, 'sw.js'), '// Unauthorized cookie permission probe fixture.\n');
+    const activeTabExtDir = path.join(PROFILE_DIR, 'extensions', 'active-tab-smoke');
+    fs.mkdirSync(activeTabExtDir, { recursive: true });
+    fs.writeFileSync(path.join(activeTabExtDir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Rattle Active Tab Smoke',
+      version: '1.0',
+      permissions: ['tabs', 'activeTab'],
+      background: { service_worker: 'sw.js' },
+      action: { default_title: 'Active Tab Capture', default_icon: 'icon.png' },
+    }, null, 2));
+    fs.writeFileSync(path.join(activeTabExtDir, 'icon.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+    fs.writeFileSync(path.join(activeTabExtDir, 'sw.js'), '// ActiveTab capture permission probe fixture.\n');
     profile.extensions = [{
       id: 'rattleSmokeDnrExtension0000000000',
       name: 'Rattle DNR Smoke',
@@ -1449,6 +1460,13 @@ async function main() {
       name: 'Rattle No Cookie Smoke',
       version: '1.0',
       path: noCookieExtDir,
+      enabled: true,
+      loadedAt: Date.now(),
+    }, {
+      id: 'cccccccccccccccccccccccccccccccc',
+      name: 'Rattle Active Tab Smoke',
+      version: '1.0',
+      path: activeTabExtDir,
       enabled: true,
       loadedAt: Date.now(),
     }];
@@ -1589,6 +1607,21 @@ async function main() {
       assert(unauthorizedCookie.error && /cookies.*permission/i.test(unauthorizedCookie.error), `direct cookie bridge call is denied: ${JSON.stringify(unauthorizedCookie)}`);
       ok('extension cookie API requires the cookies permission; filtered event delivery is unit-tested');
 
+      const unauthorizedCapture = await noCookieWorker.evaluate(`(async () => {
+        const tabs = await chrome.tabs.query({});
+        const target = tabs.find((tab) => /^https?:/i.test(tab.url || ''));
+        if (target) await chrome.tabs.update(target.id, { active: true });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        try {
+          await chrome.tabs.captureVisibleTab(undefined, { format: 'png' });
+          return { error: null };
+        } catch (error) {
+          return { error: String(error) };
+        }
+      })()`);
+      assert(unauthorizedCapture.error && /permission/i.test(unauthorizedCapture.error), `capture without host or activeTab permission was not denied: ${JSON.stringify(unauthorizedCapture)}`);
+      ok('extension visible-tab capture requires host or activeTab permission');
+
       const captureRuntimeId = await waitFor(async () => {
         const current = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
         const ext = current.extensions.find((item) => item.name === 'Rattle DNR Smoke');
@@ -1615,7 +1648,49 @@ async function main() {
       assert(captureResult.png.prefix.startsWith('data:image/png;base64,'), `PNG capture missing: ${JSON.stringify(captureResult)}`);
       assert(captureResult.jpeg.prefix.startsWith('data:image/jpeg;base64,'), `JPEG capture missing: ${JSON.stringify(captureResult)}`);
       assert(captureResult.png.length > 100 && captureResult.jpeg.length > 100, 'captures contain real image data');
-      ok('extension tabs.captureVisibleTab returns real PNG and JPEG data URLs');
+      ok('extension host-permission tabs.captureVisibleTab returns real PNG and JPEG data URLs');
+
+      const activeTabRuntimeId = await waitFor(async () => {
+        const current = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+        const ext = current.extensions.find((item) => item.name === 'Rattle Active Tab Smoke');
+        return ext && ext.runtimeId ? ext.runtimeId : null;
+      }, { label: 'activeTab extension runtime ID' });
+      const activeTabTarget = await findTarget(cdpPort2, (item) => item.type === 'service_worker' && item.url.includes(activeTabRuntimeId), { label: 'activeTab extension worker', timeout: 15000 });
+      const activeTabWorker = track(await connectTarget(activeTabTarget, 'activeTab extension'));
+      await activeTabWorker.evaluate(`(async () => {
+        const tabs = await chrome.tabs.query({});
+        const target = tabs.find((tab) => /^https?:/i.test(tab.url || ''));
+        if (!target) throw new Error('No web tab available for activeTab capture');
+        await chrome.tabs.update(target.id, { active: true });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      })()`);
+      const activeTabDenied = await activeTabWorker.evaluate(`(async () => {
+        try {
+          await chrome.tabs.captureVisibleTab(undefined, { format: 'png' });
+          return { error: null };
+        } catch (error) {
+          return { error: String(error) };
+        }
+      })()`);
+      assert(activeTabDenied.error && /permission/i.test(activeTabDenied.error), `activeTab declaration alone granted capture: ${JSON.stringify(activeTabDenied)}`);
+      ok('activeTab declaration alone does not grant visible-tab capture');
+      await waitFor(async () => (await shell2.evaluate(`Boolean(document.querySelector('.extension-action-btn[title="Active Tab Capture"]'))`)), { label: 'activeTab extension action button' });
+      await trustedClick(shell2, '.extension-action-btn[title="Active Tab Capture"]');
+      await delay(1000);
+      const activeTabCapture = await activeTabWorker.evaluate(`(async () => {
+        const png = await chrome.tabs.captureVisibleTab(undefined, { format: 'png' });
+        const jpeg = await new Promise((resolve, reject) => {
+          chrome.tabs.captureVisibleTab(undefined, { format: 'jpeg', quality: 80 }, (value) => value ? resolve(value) : reject(new Error('missing JPEG capture')));
+        });
+        return {
+          png: { prefix: png.slice(0, 40), length: png.length },
+          jpeg: { prefix: jpeg.slice(0, 40), length: jpeg.length },
+        };
+      })()`);
+      assert(activeTabCapture.png.prefix.startsWith('data:image/png;base64,'), `activeTab PNG capture missing: ${JSON.stringify(activeTabCapture)}`);
+      assert(activeTabCapture.jpeg.prefix.startsWith('data:image/jpeg;base64,'), `activeTab JPEG capture missing: ${JSON.stringify(activeTabCapture)}`);
+      assert(activeTabCapture.png.length > 100 && activeTabCapture.jpeg.length > 100, 'activeTab captures contain real image data');
+      ok('extension activeTab action click grants real PNG and JPEG captures');
 
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.

@@ -369,13 +369,14 @@ let dnrEngineInstance = null;
 const extensionPermissionCache = new Map();
 
 function refreshExtensionPermissions(dir, ...ids) {
-  let permissionList = [];
-  try { permissionList = getExtensionCompat().readDeclaredPermissions(dir); } catch { /* unreadable manifest/metadata */ }
-  const permissions = new Set(permissionList);
+  let details = { permissions: [], hostPermissions: [] };
+  try { details = getExtensionCompat().readPermissionDetails(dir); } catch { /* unreadable manifest/metadata */ }
+  const permissions = new Set(details.permissions);
+  const hostPermissions = new Set(details.hostPermissions);
   const resolvedDir = dir ? path.resolve(dir) : '';
   for (const raw of ids) {
     const id = String(raw || '');
-    if (id) extensionPermissionCache.set(id, { dir: resolvedDir, permissions });
+    if (id) extensionPermissionCache.set(id, { dir: resolvedDir, permissions, hostPermissions });
   }
 }
 
@@ -386,24 +387,90 @@ function clearExtensionPermissions(...ids) {
   }
 }
 
-function extensionHasPermission(runtimeId, permission) {
+function extensionPermissionState(runtimeId) {
   const id = String(runtimeId || '');
-  if (!id) return false;
+  if (!id) return null;
   const ext = store && Array.isArray(store.data.extensions)
     ? store.data.extensions.find((item) => item && (item.id === id || item.runtimeId === id))
     : null;
-  if (ext && ext.enabled === false) return false;
+  if (ext && ext.enabled === false) return null;
   let cached = extensionPermissionCache.get(id);
   if (cached && ext && typeof ext.path === 'string' && cached.dir !== path.resolve(ext.path)) cached = null;
   if (!cached && ext && typeof ext.path === 'string') {
     refreshExtensionPermissions(ext.path, id, ext.id, ext.runtimeId);
     cached = extensionPermissionCache.get(id);
   }
-  return Boolean(cached && cached.permissions.has(permission));
+  return cached || null;
+}
+
+function extensionHasPermission(runtimeId, permission) {
+  const state = extensionPermissionState(runtimeId);
+  return Boolean(state && state.permissions && state.permissions.has(permission));
 }
 
 function requireExtensionCookiePermission(runtimeId) {
   if (!extensionHasPermission(runtimeId, 'cookies')) throw new Error('Extension does not have the "cookies" permission');
+}
+
+function extensionCaptureUrl(tab) {
+  if (!tab) return '';
+  try {
+    if (tab.wc && !tab.wc.isDestroyed()) {
+      const current = tab.wc.getURL();
+      if (current) return current;
+    }
+  } catch { /* tab is going away */ }
+  return tab.actualUrl || tab.targetUrl || tab.url || '';
+}
+
+function extensionActiveTabOrigin(tab) {
+  try {
+    const parsed = new URL(extensionCaptureUrl(tab));
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : '';
+  } catch { return ''; }
+}
+
+function grantExtensionActiveTab(runtimeId, tab) {
+  const id = String(runtimeId || '');
+  if (!id || !tab || !extensionHasPermission(id, 'activeTab')) return false;
+  const origin = extensionActiveTabOrigin(tab);
+  if (!origin) return false;
+  if (!tab.__rattleActiveTabGrants) tab.__rattleActiveTabGrants = new Map();
+  tab.__rattleActiveTabGrants.set(id, origin);
+  return true;
+}
+
+function extensionHasActiveTabGrant(runtimeId, tab) {
+  const id = String(runtimeId || '');
+  const grants = tab && tab.__rattleActiveTabGrants;
+  const grantedOrigin = grants && grants.get(id);
+  if (!grantedOrigin) return false;
+  if (extensionActiveTabOrigin(tab) !== grantedOrigin) {
+    grants.delete(id);
+    return false;
+  }
+  return true;
+}
+
+function clearExtensionActiveTabGrants(runtimeId) {
+  const id = String(runtimeId || '');
+  if (!id) return;
+  for (const controller of controllers) {
+    for (const tab of controller.tabs.values()) {
+      if (tab && tab.__rattleActiveTabGrants) tab.__rattleActiveTabGrants.delete(id);
+    }
+  }
+}
+
+function extensionHasCapturePermission(runtimeId, tab) {
+  const state = extensionPermissionState(runtimeId);
+  if (!state) return false;
+  const hostPermissions = state.hostPermissions || new Set();
+  const url = extensionCaptureUrl(tab);
+  for (const pattern of hostPermissions) {
+    if (getExtensionCompat().hostPermissionMatches(pattern, url)) return true;
+  }
+  return extensionHasActiveTabGrant(runtimeId, tab);
 }
 
 function ensureDnrEngine() {
@@ -1264,6 +1331,7 @@ function clearExtensionRuntimeStateFor(runtimeIds) {
     const id = String(raw || '');
     if (!id) continue;
     clearExtensionPermissions(id);
+    clearExtensionActiveTabGrants(id);
     extensionRegisteredScripts.delete(id);
     extensionDirRuntimeCache.delete(id);
     if (extensionWorkerBridgeInstance) {
@@ -1626,6 +1694,9 @@ function buildExtensionWorkerHandlers() {
       const tab = controller.activeTab();
       if (!tab || !tab.wc || tab.wc.isDestroyed() || typeof tab.wc.capturePage !== 'function') {
         throw new Error('No active tab available for capture');
+      }
+      if (!extensionHasCapturePermission(_runtimeId, tab)) {
+        throw new Error('Extension does not have permission to capture this tab');
       }
       const image = await promiseWithTimeout(tab.wc.capturePage(), 5000, null);
       if (!image) throw new Error('Could not capture the active tab');
@@ -7545,6 +7616,9 @@ class BrowserWindowController {
         const manifest = getExtensionCompat().readManifest(ext.path);
         const action = (manifest && manifest.action) || {};
         const runtimeId = ext.runtimeId || ext.id;
+        // A real shell/internal-page action click is the user invocation that
+        // grants activeTab. Merely declaring the permission is not enough.
+        grantExtensionActiveTab(runtimeId, senderTab || this.activeTab());
         if (action.default_popup) {
           this.createTab({ url: `chrome-extension://${runtimeId}/${String(action.default_popup).replace(/^\/+/, '')}`, activate: true });
           actionResult = { opened: 'popup' };

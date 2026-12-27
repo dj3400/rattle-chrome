@@ -568,6 +568,19 @@ test('extension compat: cookies permission is preserved without an unknown nativ
   }
 });
 
+test('extension host permissions match Chrome URL patterns, subdomains, paths, and ports', () => {
+  const { hostPermissionMatches } = require('../src/main/extension-compat');
+  assert.equal(hostPermissionMatches('<all_urls>', 'https://example.com/path'), true);
+  assert.equal(hostPermissionMatches('<all_urls>', 'chrome://settings/'), false);
+  assert.equal(hostPermissionMatches('https://*.example.com/*', 'https://example.com/'), true);
+  assert.equal(hostPermissionMatches('https://*.example.com/*', 'https://sub.example.com/a?b=1'), true);
+  assert.equal(hostPermissionMatches('https://*.example.com/*', 'https://notexample.com/'), false);
+  assert.equal(hostPermissionMatches('http://127.0.0.1/*', 'http://127.0.0.1:8080/path'), true);
+  assert.equal(hostPermissionMatches('https://example.com/*', 'http://example.com/path'), false);
+  assert.equal(hostPermissionMatches('https://example.com/private/*', 'https://example.com/public/'), false);
+  assert.equal(hostPermissionMatches('', 'https://example.com/'), false);
+});
+
 test('extension compat: legacy wrappers retain the original worker while adding permission declarations', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-legacy-wrapper-'));
   const dir = path.join(root, 'ext');

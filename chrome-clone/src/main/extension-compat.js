@@ -1533,15 +1533,54 @@ function readMetadata (dir) {
   try { return JSON.parse(fs.readFileSync(path.join(dir, '.rattle-compat.json'), 'utf8')); } catch { return {}; }
 }
 
-function readDeclaredPermissions (dir) {
+function isHostPermission (value) {
+  return typeof value === 'string' && (value === '<all_urls>' || /^[a-z][a-z0-9+.-]*:\/\//i.test(value));
+}
+
+function readPermissionDetails (dir) {
   const manifest = readManifest(dir);
   const metadata = readMetadata(dir);
-  return [...new Set([
-    ...(manifest && Array.isArray(manifest.permissions) ? manifest.permissions : []),
-    ...(metadata && Array.isArray(metadata.declaredPermissions) ? metadata.declaredPermissions : []),
-    // Migrate extensions prepared by the earlier manifest-key implementation.
-    ...(manifest && Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : []),
+  const manifestPermissions = manifest && Array.isArray(manifest.permissions) ? manifest.permissions : [];
+  const savedPermissions = metadata && Array.isArray(metadata.declaredPermissions) ? metadata.declaredPermissions : [];
+  const legacyPermissions = manifest && Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : [];
+  const permissions = [...new Set([...manifestPermissions, ...savedPermissions, ...legacyPermissions])];
+  const hostPermissions = [...new Set([
+    ...(manifest && Array.isArray(manifest.host_permissions) ? manifest.host_permissions : []),
+    ...manifestPermissions.filter(isHostPermission),
+    ...savedPermissions.filter(isHostPermission),
+    ...legacyPermissions.filter(isHostPermission),
   ])];
+  return { permissions, hostPermissions };
+}
+
+function readDeclaredPermissions (dir) {
+  return readPermissionDetails(dir).permissions;
+}
+
+function hostPermissionMatches (pattern, url) {
+  const text = String(pattern || '');
+  const value = String(url || '');
+  if (text === '<all_urls>') return /^(https?|file|ftp):/i.test(value);
+  const match = /^(\*|https?|file|ftp):\/\/([^/]*)(\/.*)?$/.exec(text);
+  if (!match) return false;
+  let parsed;
+  try { parsed = new URL(value); } catch { return false; }
+  if (match[1] === '*' ? !['http:', 'https:'].includes(parsed.protocol) : parsed.protocol !== `${match[1]}:`) return false;
+  const hostname = parsed.hostname.toLowerCase();
+  const patternHost = match[2].toLowerCase();
+  let hostMatches = false;
+  if (patternHost === '*') hostMatches = true;
+  else if (patternHost.startsWith('*.')) {
+    const base = patternHost.slice(2);
+    hostMatches = hostname === base || hostname.endsWith(`.${base}`);
+  } else hostMatches = hostname === patternHost;
+  if (!hostMatches) return false;
+  const pathPart = match[3] || '/*';
+  const escape = (part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  try {
+    const pathRegex = new RegExp(`^${pathPart.split('*').map(escape).join('.*')}$`, 'i');
+    return pathRegex.test(`${parsed.pathname || '/'}${parsed.search}`);
+  } catch { return false; }
 }
 
 function writeDeclaredPermissions (dir, permissions) {
@@ -1836,5 +1875,7 @@ module.exports = {
   prepareExtension,
   readManifest: extensionManifest,
   readDeclaredPermissions,
+  readPermissionDetails,
+  hostPermissionMatches,
   SHIM_FILES,
 };
