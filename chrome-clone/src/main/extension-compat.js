@@ -651,15 +651,23 @@ const SHIM_FILES = {
     }
   }
 
+  const cookieManifest = (() => {
+    try { return chromeApi.runtime && typeof chromeApi.runtime.getManifest === 'function' ? chromeApi.runtime.getManifest() : null; }
+    catch { return null; }
+  })();
   const cookiesApi = chromeApi.cookies || {};
-  if (extBridge) {
+  const cookiePermissions = new Set([
+    ...(cookieManifest && Array.isArray(cookieManifest.permissions) ? cookieManifest.permissions : []),
+    ...(cookieManifest && Array.isArray(cookieManifest.__rattle_permissions) ? cookieManifest.__rattle_permissions : []),
+  ]);
+  if (extBridge && (!cookieManifest || !cookiePermissions.has('cookies'))) {
+    try { chromeApi.cookies = undefined; } catch {}
+  } else if (extBridge) {
     cookiesApi.get = (details, callback) => invokeCall('cookies.get', [details], callback, null, true);
     cookiesApi.getAll = (details, callback) => invokeCall('cookies.getAll', [details], callback, [], true);
     cookiesApi.set = (details, callback) => invokeCall('cookies.set', [details], callback, null, true);
     cookiesApi.remove = (details, callback) => invokeCall('cookies.remove', [details], callback, null, true);
-    if (!cookiesApi.onChanged) {
-      try { cookiesApi.onChanged = bridgeEvent('cookies.onChanged'); } catch { cookiesApi.onChanged = makeEvent(); }
-    }
+    try { cookiesApi.onChanged = bridgeEvent('cookies.onChanged'); } catch { cookiesApi.onChanged = makeEvent(); }
     chromeApi.cookies = cookiesApi;
   } else if (!chromeApi.cookies) {
     chromeApi.cookies = {
@@ -1517,6 +1525,16 @@ function prepareExtension (dir) {
   if (!manifest || !manifest.manifest_version) return false;
   writeShimFiles(dir);
   let changed = false;
+  // Electron/Chromium does not recognize the cookies manifest permission.
+  // Preserve Chrome's declaration for Rattle's bridge/shim, but keep the
+  // native manifest limited to permissions Chromium knows about.
+  const declaredPermissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+  if (declaredPermissions.includes('cookies')) {
+    const preservedPermissions = Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : [];
+    manifest.__rattle_permissions = [...new Set([...preservedPermissions, ...declaredPermissions])];
+    manifest.permissions = declaredPermissions.filter((permission) => permission !== 'cookies');
+    changed = true;
+  }
   const metadata = readMetadata(dir);
   // Heavy ad-block extensions bundle multi-megabyte static rulesets and build
   // large in-worker filter engines at startup. Electron executes every loaded

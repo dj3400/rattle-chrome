@@ -1308,7 +1308,7 @@ async function main() {
       name: 'Rattle DNR Smoke',
       version: '1.0',
       description: 'Declarative Net Request smoke fixture',
-      permissions: ['declarativeNetRequest', 'tabs'],
+      permissions: ['declarativeNetRequest', 'tabs', 'cookies'],
       host_permissions: ['<all_urls>'],
       background: { service_worker: 'sw.js' },
       declarative_net_request: {
@@ -1337,6 +1337,11 @@ async function main() {
     }).catch(() => {});
     const cookieUrl = 'http://127.0.0.1:${sitePort}/cookie-smoke';
     const cookieDetails = { url: cookieUrl, name: 'rattleSmokeCookie' };
+    chrome.cookies.onChanged.addListener((change) => {
+      if (change && change.cookie && change.cookie.name === 'rattleSmokeCookie') {
+        reportDownload({ type: 'extension-cookie-changed', change });
+      }
+    });
     Promise.resolve()
       .then(() => chrome.cookies.set({ ...cookieDetails, value: 'cookie-ok', path: '/' }))
       .then(() => chrome.cookies.get(cookieDetails))
@@ -1417,11 +1422,33 @@ async function main() {
         reportDownload({ type: 'extension-danger-accepted', id: dangerId, items: accepted });
       })
       .catch((error) => reportDownload({ type: 'extension-download-error', error: String(error) }));\n`);
+    const noCookieExtDir = path.join(PROFILE_DIR, 'extensions', 'no-cookie-smoke');
+    fs.mkdirSync(noCookieExtDir, { recursive: true });
+    fs.writeFileSync(path.join(noCookieExtDir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Rattle No Cookie Smoke',
+      version: '1.0',
+      permissions: ['tabs', 'declarativeNetRequest'],
+      host_permissions: ['<all_urls>'],
+      background: { service_worker: 'sw.js' },
+      declarative_net_request: {
+        rule_resources: [{ id: 'no_cookie_static', enabled: true, path: 'rules.json' }],
+      },
+    }, null, 2));
+    fs.writeFileSync(path.join(noCookieExtDir, 'rules.json'), '[]');
+    fs.writeFileSync(path.join(noCookieExtDir, 'sw.js'), '// Unauthorized cookie permission probe fixture.\n');
     profile.extensions = [{
       id: 'rattleSmokeDnrExtension0000000000',
       name: 'Rattle DNR Smoke',
       version: '1.0',
       path: dnrExtDir,
+      enabled: true,
+      loadedAt: Date.now(),
+    }, {
+      id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      name: 'Rattle No Cookie Smoke',
+      version: '1.0',
+      path: noCookieExtDir,
       enabled: true,
       loadedAt: Date.now(),
     }];
@@ -1533,6 +1560,34 @@ async function main() {
       assert(extensionCookieAll && Array.isArray(extensionCookieAll.cookies) && extensionCookieAll.cookies.some((cookie) => cookie.name === 'rattleSmokeCookie' && cookie.value === 'cookie-ok'), 'cookies.getAll applies the URL and name filter');
       assertEqual(extensionCookieResult.cookie, null, 'cookies.remove removes the stored cookie');
       ok('extension cookies API reads, filters, writes, and removes real cookies');
+
+      await waitFor(async () => extensionEvents.filter((event) => event.type === 'extension-cookie-changed').length >= 2, { label: 'extension cookie change events', timeout: 15000 });
+      const extensionCookieChanges = extensionEvents.filter((event) => event.type === 'extension-cookie-changed');
+      const cookieInserted = extensionCookieChanges.find((event) => !event.change.removed);
+      const cookieRemoved = extensionCookieChanges.find((event) => event.change.removed);
+      assert(cookieInserted && cookieInserted.change.cookie.value === 'cookie-ok', `cookie insertion event missing: ${JSON.stringify(extensionCookieChanges)}`);
+      assert(cookieRemoved && cookieRemoved.change.cookie.name === 'rattleSmokeCookie', `cookie removal event missing: ${JSON.stringify(extensionCookieChanges)}`);
+      for (const event of extensionCookieChanges) {
+        assert(['explicit', 'overwrite', 'expired', 'evicted'].includes(event.change.cause), `cookie change uses a Chrome cause: ${event.change.cause}`);
+      }
+      ok('extension cookie change events report inserted and removed cookies');
+
+      const noCookieRuntimeId = await waitFor(async () => {
+        const current = JSON.parse(fs.readFileSync(path.join(PROFILE_DIR, 'profile.json'), 'utf8'));
+        const ext = current.extensions.find((item) => item.name === 'Rattle No Cookie Smoke');
+        return ext && ext.runtimeId ? ext.runtimeId : null;
+      }, { label: 'unauthorized extension runtime ID' });
+      const noCookieTarget = await findTarget(cdpPort2, (item) => item.type === 'service_worker' && item.url.includes(noCookieRuntimeId), { label: 'unauthorized extension worker', timeout: 15000 });
+      const noCookieWorker = track(await connectTarget(noCookieTarget, 'unauthorized cookie extension'));
+      const unauthorizedCookie = await noCookieWorker.evaluate(`(async () => {
+        const result = { apiType: typeof chrome.cookies };
+        try { result.value = await globalThis.__rattleExtBridge.invoke('cookies.getAll', [{}]); }
+        catch (error) { result.error = String(error); }
+        return result;
+      })()`);
+      assertEqual(unauthorizedCookie.apiType, 'undefined', 'extensions without cookies permission do not receive the API');
+      assert(unauthorizedCookie.error && /cookies.*permission/i.test(unauthorizedCookie.error), `direct cookie bridge call is denied: ${JSON.stringify(unauthorizedCookie)}`);
+      ok('extension cookie API requires the cookies permission; filtered event delivery is unit-tested');
 
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.

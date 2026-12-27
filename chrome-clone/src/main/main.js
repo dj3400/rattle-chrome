@@ -366,6 +366,49 @@ function controllerAtScreenPoint(point, exclude) {
 }
 const configuredSessions = new WeakSet();
 let dnrEngineInstance = null;
+const extensionPermissionCache = new Map();
+
+function refreshExtensionPermissions(dir, ...ids) {
+  let manifest = null;
+  try { manifest = getExtensionCompat().readManifest(dir); } catch { /* unreadable manifest */ }
+  const permissionList = [
+    ...(manifest && Array.isArray(manifest.permissions) ? manifest.permissions : []),
+    ...(manifest && Array.isArray(manifest.__rattle_permissions) ? manifest.__rattle_permissions : []),
+  ];
+  const permissions = new Set(permissionList);
+  const resolvedDir = dir ? path.resolve(dir) : '';
+  for (const raw of ids) {
+    const id = String(raw || '');
+    if (id) extensionPermissionCache.set(id, { dir: resolvedDir, permissions });
+  }
+}
+
+function clearExtensionPermissions(...ids) {
+  for (const raw of ids) {
+    const id = String(raw || '');
+    if (id) extensionPermissionCache.delete(id);
+  }
+}
+
+function extensionHasPermission(runtimeId, permission) {
+  const id = String(runtimeId || '');
+  if (!id) return false;
+  const ext = store && Array.isArray(store.data.extensions)
+    ? store.data.extensions.find((item) => item && (item.id === id || item.runtimeId === id))
+    : null;
+  if (ext && ext.enabled === false) return false;
+  let cached = extensionPermissionCache.get(id);
+  if (cached && ext && typeof ext.path === 'string' && cached.dir !== path.resolve(ext.path)) cached = null;
+  if (!cached && ext && typeof ext.path === 'string') {
+    refreshExtensionPermissions(ext.path, id, ext.id, ext.runtimeId);
+    cached = extensionPermissionCache.get(id);
+  }
+  return Boolean(cached && cached.permissions.has(permission));
+}
+
+function requireExtensionCookiePermission(runtimeId) {
+  if (!extensionHasPermission(runtimeId, 'cookies')) throw new Error('Extension does not have the "cookies" permission');
+}
 
 function ensureDnrEngine() {
   if (!dnrEngineInstance) {
@@ -394,6 +437,7 @@ function dnrDisabledByEnv() {
 }
 
 function dnrRegisterExtension(dir, loaded, meta) {
+  refreshExtensionPermissions(dir, meta && meta.id, meta && meta.runtimeId, loaded && loaded.id);
   if (dnrDisabledByEnv()) return;
   try {
     const engine = ensureDnrEngine();
@@ -409,6 +453,7 @@ function dnrRegisterExtension(dir, loaded, meta) {
 }
 
 function dnrUnregisterExtension(...ids) {
+  clearExtensionPermissions(...ids);
   if (dnrDisabledByEnv()) return;
   try {
     const engine = ensureDnrEngine();
@@ -477,6 +522,49 @@ function broadcastExtensionEvent(channel, ...args) {
   if (!hasExtensionWorkerListeners()) return;
   try {
     extensionWorkerBridgeInstance.broadcast(channel, ...args);
+  } catch { /* no listeners yet */ }
+}
+
+const extensionCookieChangeCauses = {
+  inserted: 'explicit',
+  'inserted-no-change-overwrite': 'overwrite',
+  'inserted-no-value-change-overwrite': 'overwrite',
+  explicit: 'explicit',
+  overwrite: 'overwrite',
+  expired: 'expired',
+  evicted: 'evicted',
+  'expired-overwrite': 'expired',
+};
+
+function extensionCookieFor(cookie) {
+  if (!cookie) return null;
+  const result = {
+    name: String(cookie.name || ''),
+    value: String(cookie.value || ''),
+    domain: String(cookie.domain || ''),
+    path: String(cookie.path || '/'),
+    secure: Boolean(cookie.secure),
+    httpOnly: Boolean(cookie.httpOnly),
+    session: Boolean(cookie.session),
+  };
+  if (Number.isFinite(cookie.expirationDate)) result.expirationDate = cookie.expirationDate;
+  if (typeof cookie.hostOnly === 'boolean') result.hostOnly = cookie.hostOnly;
+  if (cookie.sameSite && cookie.sameSite !== 'unspecified') result.sameSite = cookie.sameSite;
+  return result;
+}
+
+function extensionCookieChangeCause(cause) {
+  return extensionCookieChangeCauses[cause] || 'explicit';
+}
+
+function broadcastExtensionCookieEvent(change) {
+  if (!hasExtensionWorkerListeners()) return;
+  try {
+    extensionWorkerBridgeInstance.broadcastFiltered(
+      'cookies.onChanged',
+      (runtimeId) => extensionHasPermission(runtimeId, 'cookies'),
+      change,
+    );
   } catch { /* no listeners yet */ }
 }
 
@@ -1179,6 +1267,7 @@ function clearExtensionRuntimeStateFor(runtimeIds) {
   for (const raw of runtimeIds || []) {
     const id = String(raw || '');
     if (!id) continue;
+    clearExtensionPermissions(id);
     extensionRegisteredScripts.delete(id);
     extensionDirRuntimeCache.delete(id);
     if (extensionWorkerBridgeInstance) {
@@ -1373,33 +1462,20 @@ function buildExtensionWorkerHandlers() {
     }
     return filter;
   };
-  const extensionCookieFor = (cookie) => {
-    if (!cookie) return null;
-    const result = {
-      name: String(cookie.name || ''),
-      value: String(cookie.value || ''),
-      domain: String(cookie.domain || ''),
-      path: String(cookie.path || '/'),
-      secure: Boolean(cookie.secure),
-      httpOnly: Boolean(cookie.httpOnly),
-      session: Boolean(cookie.session),
-    };
-    if (Number.isFinite(cookie.expirationDate)) result.expirationDate = cookie.expirationDate;
-    if (typeof cookie.hostOnly === 'boolean') result.hostOnly = cookie.hostOnly;
-    if (cookie.sameSite && cookie.sameSite !== 'unspecified') result.sameSite = cookie.sameSite;
-    return result;
-  };
   return {
     'cookies.get': async (_runtimeId, details = {}) => {
+      requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
       const cookies = await extensionCookieStore().get(extensionCookieFilter(details));
       return extensionCookieFor(cookies[0] || null);
     },
     'cookies.getAll': async (_runtimeId, details = {}) => {
+      requireExtensionCookiePermission(_runtimeId);
       const cookies = await extensionCookieStore().get(extensionCookieFilter(details));
       return cookies.map((cookie) => extensionCookieFor(cookie));
     },
     'cookies.set': async (_runtimeId, details = {}) => {
+      requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
       const input = details && typeof details === 'object' ? details : {};
       const setDetails = {
@@ -1424,6 +1500,7 @@ function buildExtensionWorkerHandlers() {
       return extensionCookieFor(cookie || { ...setDetails, session: setDetails.expirationDate == null });
     },
     'cookies.remove': async (_runtimeId, details = {}) => {
+      requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
       if (typeof details.name !== 'string') throw new Error('Invalid cookie name');
       const store = extensionCookieStore();
@@ -2406,7 +2483,12 @@ function ensureSession(partition) {
       if (cookieFlushTimer.unref) cookieFlushTimer.unref();
     };
     try {
-      ses.cookies.on('changed', (_event, cookie) => {
+      ses.cookies.on('changed', (_event, cookie, cause, removed) => {
+        broadcastExtensionCookieEvent({
+          cookie: extensionCookieFor(cookie),
+          cause: extensionCookieChangeCause(cause),
+          removed: Boolean(removed),
+        });
         // Session cookies are not persisted across restarts anyway; only
         // persistent login cookie rotations need an on-disk flush.
         if (cookie && cookie.session) return;

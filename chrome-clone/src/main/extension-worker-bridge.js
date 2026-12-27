@@ -166,9 +166,14 @@ class ExtensionWorkerBridge {
   }
 
   broadcast(channel, ...args) {
+    this.broadcastFiltered(channel, null, ...args);
+  }
+
+  broadcastFiltered(channel, predicate, ...args) {
     const seen = new Set();
     for (const state of this.workersByVersion.values()) {
       if (seen.has(state.worker)) continue;
+      if (typeof predicate === 'function' && !predicate(state.runtimeId)) continue;
       seen.add(state.worker);
       try { state.worker.send('rattle-ext-event', { channel, args }); } catch { /* worker gone */ }
     }

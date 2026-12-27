@@ -523,6 +523,48 @@ test('extension worker bridge: storage.session is isolated per extension', async
   assert.deepEqual(await bridge.handleSessionStorage('ext-a', 'storage.session.get', [null]), {});
 });
 
+test('extension worker bridge: filtered broadcasts only reach permitted runtimes', () => {
+  const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
+  const bridge = new ExtensionWorkerBridge({ handlers: {} });
+  const sent = [];
+  const makeState = (runtimeId) => ({
+    runtimeId,
+    worker: { send: (channel, payload) => sent.push({ runtimeId, channel, payload }) },
+  });
+  bridge.workersByVersion.set(1, makeState('ext-a'));
+  bridge.workersByVersion.set(2, makeState('ext-b'));
+  bridge.broadcastFiltered('cookies.onChanged', (runtimeId) => runtimeId === 'ext-a', { removed: false });
+  assert.equal(sent.length, 1, 'unpermitted runtimes receive no cookie event');
+  assert.equal(sent[0].runtimeId, 'ext-a');
+  assert.equal(sent[0].channel, 'rattle-ext-event');
+  assert.deepEqual(sent[0].payload.args, [{ removed: false }]);
+});
+
+test('extension compat: cookies permission is preserved without an unknown native permission', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-cookie-permission-'));
+  const dir = path.join(root, 'ext');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Cookie Permission Fixture',
+      version: '1.0',
+      permissions: ['tabs', 'cookies'],
+    }));
+    const { prepareExtension, readManifest } = require('../src/main/extension-compat');
+    assert.equal(prepareExtension(dir), true);
+    let manifest = readManifest(dir);
+    assert.deepEqual(manifest.permissions, ['tabs']);
+    assert(manifest.__rattle_permissions.includes('cookies'));
+    assert.equal(prepareExtension(dir), true, 'preparation is idempotent');
+    manifest = readManifest(dir);
+    assert.deepEqual(manifest.permissions, ['tabs']);
+    assert(manifest.__rattle_permissions.includes('cookies'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('extension worker bridge: clearing runtime detaches workers and drops late responses', async () => {
   const { EventEmitter } = require('node:events');
   const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
