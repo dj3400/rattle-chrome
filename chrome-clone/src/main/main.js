@@ -33,7 +33,7 @@ const safetyTools = require('./safety');
 const { PasswordVault } = require('./password-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
-const { registerDefaultProtocols, registerWebFileAssociations } = require('./default-browser');
+const { registerDefaultProtocols, registerWebFileAssociations, isWindowsDefaultBrowser } = require('./default-browser');
 const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
@@ -1615,7 +1615,9 @@ function isDefaultBrowser() {
   let value = false;
   const t0 = HITCH_DEBUG ? performance.now() : 0;
   try {
-    value = app.isDefaultProtocolClient('http') && app.isDefaultProtocolClient('https');
+    value = process.platform === 'win32'
+      ? isWindowsDefaultBrowser({ appRoot: APP_ROOT, executablePath: process.execPath, defaultApp: process.defaultApp })
+      : app.isDefaultProtocolClient('http') && app.isDefaultProtocolClient('https');
   } catch {
     value = false;
   }

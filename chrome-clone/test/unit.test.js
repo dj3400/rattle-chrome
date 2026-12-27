@@ -27,7 +27,7 @@ const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
 const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
-const { registerDefaultProtocols, registerWebFileAssociations, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
+const { registerDefaultProtocols, registerWebFileAssociations, isWindowsDefaultBrowser, commandTargetsApp, parseRegistryValue, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
 const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
 const { createLruCache } = require('../src/main/lru-cache');
 const { calculateTabDropTarget } = require('../src/shared/tab-drop');
@@ -1157,6 +1157,46 @@ test('default browser protocol registration handles development and packaged Win
   calls.length = 0;
   registerDefaultProtocols(app, { platform: 'linux', executablePath: '/opt/rattle' });
   assert.deepEqual(calls, [['http'], ['https']]);
+});
+
+test('Windows default browser parsing and command matching verify the actual app', () => {
+  const output = '\r\nHKEY_CURRENT_USER\\Software\\Test\r\n    ProgId    REG_SZ    RattleChromeWebDocument\r\n';
+  assert.equal(parseRegistryValue(output, 'ProgId'), 'RattleChromeWebDocument');
+  assert.equal(parseRegistryValue(output, 'Hash'), null);
+  const options = {
+    executablePath: 'C:\\Browser\\electron.exe', defaultApp: true, appRoot: 'C:\\Browser\\app',
+  };
+  assert.equal(commandTargetsApp('"C:\\Browser\\electron.exe" "C:\\Browser\\app" "%1"', options), true);
+  assert.equal(commandTargetsApp('"C:\\Browser\\electron.exe" "C:\\Browser\\other" "%1"', options), false);
+  assert.equal(commandTargetsApp('"C:\\Other\\electron.exe" "C:\\Browser\\app" "%1"', options), false);
+  assert.equal(commandTargetsApp('"C:\\Browser\\electron.exe" "C:\\Browser\\app-other" "%1"', options), false);
+  assert.equal(commandTargetsApp('"C:\\Browser\\Rattle Chrome.exe" "%1"', {
+    executablePath: 'C:\\Browser\\Rattle Chrome.exe', defaultApp: false,
+  }), true, 'packaged executable paths with spaces match');
+});
+
+test('Windows default browser status requires both explicit UserChoice commands to match Rattle', () => {
+  const choiceRoot = 'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations';
+  const options = {
+    platform: 'win32', executablePath: 'C:\\Browser\\electron.exe', defaultApp: true, appRoot: 'C:\\Browser\\app',
+  };
+  const values = new Map();
+  const read = (key, valueName) => values.get(`${key}|${valueName}`) || null;
+  for (const protocol of ['http', 'https']) {
+    values.set(`${choiceRoot}\\${protocol}\\UserChoice|ProgId`, 'RattleChromeWebDocument');
+  }
+  values.set('HKCU\\Software\\Classes\\RattleChromeWebDocument\\shell\\open\\command|(Default)', '"C:\\Browser\\electron.exe" "C:\\Browser\\app" "%1"');
+  assert.equal(isWindowsDefaultBrowser({ ...options, read }), true);
+
+  values.set(`${choiceRoot}\\https\\UserChoice|ProgId`, 'MSEdgeHTM');
+  values.set('HKCU\\Software\\Classes\\http\\shell\\open\\command|(Default)', '"C:\\Browser\\electron.exe" "C:\\Browser\\app" "%1"');
+  assert.equal(isWindowsDefaultBrowser({ ...options, read }), false, 'an explicit Edge choice is not overridden by protocol registration');
+  values.set(`${choiceRoot}\\https\\UserChoice|ProgId`, 'RattleChromeWebDocument');
+  values.set('HKCU\\Software\\Classes\\RattleChromeWebDocument\\shell\\open\\command|(Default)', '"C:\\Browser\\electron.exe" "C:\\Browser\\other" "%1"');
+  assert.equal(isWindowsDefaultBrowser({ ...options, read }), false, 'a different development app is rejected');
+  values.delete(`${choiceRoot}\\https\\UserChoice|ProgId`);
+  assert.equal(isWindowsDefaultBrowser({ ...options, read }), false, 'a missing explicit choice is not assumed');
+  assert.equal(isWindowsDefaultBrowser({ ...options, platform: 'linux', read: () => { throw new Error('must not query'); } }), false);
 });
 
 test('bounded image file reads reject oversized files before reading them', (t) => {
