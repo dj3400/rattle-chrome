@@ -582,6 +582,38 @@ test('dnr: worker wait timeout removes empty waiter state', async () => {
   assert.equal(engine.workerWaiters.size, 0);
 });
 
+test('dnr: stale refreshes cannot resume after extension replacement', async () => {
+  const { DnrEngine } = require('../src/main/dnr-engine');
+  const engine = new DnrEngine({ partition: 'persist:test', preloadPath: '' });
+  const oldExtension = {
+    runtimeId: 'ext-replaced',
+    manifest: { background: { service_worker: 'worker.js' } },
+    loadedAt: Date.now(),
+    workerBroken: false,
+    enabledRulesetIds: new Set(),
+    manifestRuleResources: new Map(),
+    staticRuleSets: new Map(),
+  };
+  engine.extensions.set(oldExtension.runtimeId, oldExtension);
+  let releaseWorker;
+  const workerReady = new Promise((resolve) => { releaseWorker = resolve; });
+  engine.waitForWorker = () => workerReady;
+  const oldRefresh = engine.refreshExtension(oldExtension);
+  assert.equal(oldExtension.refreshRunning, true, 'the in-flight refresh starts before replacement');
+  const newExtension = { runtimeId: oldExtension.runtimeId };
+  engine.extensions.set(oldExtension.runtimeId, newExtension);
+  let staleBridgeQueries = 0;
+  engine.queryExtensionState = async () => { staleBridgeQueries += 1; return null; };
+  releaseWorker(null);
+  assert.equal(await oldRefresh, undefined);
+  assert.equal(staleBridgeQueries, 0, 'a stale worker result cannot open or query the fallback bridge');
+  assert.equal(oldExtension.refreshRunning, false, 'the stale refresh settles without rescheduling');
+  assert.equal(newExtension.refreshRunning, undefined, 'the replacement is not mutated by the stale refresh');
+  assert.equal(await engine.queryWorkerState(oldExtension), null, 'a stale query cannot inspect the replacement worker');
+  engine.scheduleRefresh(oldExtension, 0);
+  assert.equal(oldExtension.refreshTimer, undefined, 'stale instances cannot schedule new refresh timers');
+});
+
 test('extension compat: periodic alarms fire repeatedly', async () => {
   const vm = require('node:vm');
   const { SHIM_FILES } = require('../src/main/extension-compat');

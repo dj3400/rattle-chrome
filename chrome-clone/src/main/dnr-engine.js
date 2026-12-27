@@ -521,10 +521,12 @@ class DnrEngine {
   }
 
   async queryWorkerState(ext, options) {
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return null;
     if (!ext.manifest || !ext.manifest.background || typeof ext.manifest.background.service_worker !== 'string') return null;
     if (ext.workerBroken) return null;
     const booting = Date.now() - (ext.loadedAt || 0) < DNR_WORKER_PENDING_WINDOW_MS;
     const state = await this.waitForWorker(ext, booting ? 1000 : 1500);
+    if (this.extensions.get(ext.runtimeId) !== ext) return null;
     if (!state) return booting ? DNR_WORKER_PENDING : null;
     // The shim registers its state provider as soon as the worker script runs.
     // Right after boot the worker's IPC channel may not be ready yet (heavy
@@ -532,14 +534,18 @@ class DnrEngine {
     // retry or defer rather than spinning up a hidden fallback bridge window.
     const maxAttempts = booting ? 2 : 5;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
       if (!this.workerStateByRuntime.has(ext.runtimeId)) return booting ? DNR_WORKER_PENDING : null;
       const result = await this.sendWorkerQuery(ext, 1200, options);
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
       this.stats.workerQueries += 1;
       debugLog('worker query', ext.id, 'attempt', attempt, result === undefined ? 'timeout' : result === null ? 'null' : result && result.error ? `error ${result.error}` : `enabled=${(result.enabled || []).length} dynamic=${Array.isArray(result.dynamicRules) ? result.dynamicRules.length : (result.dynamicCount || 0)} session=${Array.isArray(result.sessionRules) ? result.sessionRules.length : (result.sessionCount || 0)} meta=${Boolean(result.meta)}`);
       if (result && !result.error) return result;
       if (result !== undefined && result !== null && result.error) return null;
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
       if (!this.workerStateByRuntime.has(ext.runtimeId)) return booting ? DNR_WORKER_PENDING : null;
       await delay(attempt === 0 ? 180 : 320);
+      if (this.extensions.get(ext.runtimeId) !== ext) return null;
     }
     if (booting) return DNR_WORKER_PENDING;
     ext.workerBroken = true;
@@ -862,7 +868,7 @@ class DnrEngine {
   }
 
   scheduleRefresh(ext, delayMs = 120) {
-    if (!ext || !this.extensions.has(ext.runtimeId)) return;
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return;
     if (ext.refreshTimer) clearTimeout(ext.refreshTimer);
     const run = () => {
       ext.refreshTimer = null;
@@ -872,6 +878,9 @@ class DnrEngine {
       // page for the main thread. While any tab is loading, defer the
       // refresh in short steps (bounded, so rule updates are never lost);
       // already-active static rulesets keep enforcing meanwhile.
+      // The extension may have been unloaded and re-registered while this
+      // timer was waiting. Never refresh or reschedule a stale instance.
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       if (this.refreshGate && !this.refreshGate()) {
         const now = Date.now();
         if (!ext.refreshDeferUntil || ext.refreshDeferUntil < now) ext.refreshDeferUntil = now + 6000;
@@ -1188,7 +1197,7 @@ class DnrEngine {
   }
 
   async refreshExtension(ext) {
-    if (!ext || !this.extensions.has(ext.runtimeId)) return;
+    if (!ext || this.extensions.get(ext.runtimeId) !== ext) return;
     if (ext.refreshRunning) {
       ext.refreshAgain = true;
       return;
@@ -1201,7 +1210,7 @@ class DnrEngine {
       // Activate manifest-default static rulesets immediately; ads should not
       // slip through while the extension's service worker boots.
       await this.syncStaticRuleSets(ext);
-      if (!this.extensions.has(ext.runtimeId)) return;
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       let state;
       if (ext.deferSwStartup) {
         // Don't force-start heavy blocker workers at launch. If one is already
@@ -1226,12 +1235,14 @@ class DnrEngine {
         this.scheduleRefresh(ext, 1600);
         return;
       }
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       let usedBridge = false;
       if (!state) {
         debugLog('falling back to bridge window for', ext.id);
         usedBridge = true;
         state = await this.queryExtensionState(ext);
       }
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       if (!state || state.error) return;
       let enabledIds;
       if (ext.detailTracked) {
@@ -1256,7 +1267,7 @@ class DnrEngine {
         if (Array.isArray(ids) && ids.length) ext.disabledRulesetIds.set(id, new Set(ids));
       }
       await this.syncStaticRuleSets(ext);
-      if (!this.extensions.has(ext.runtimeId)) return;
+      if (this.extensions.get(ext.runtimeId) !== ext) return;
       const hasInlineRules = Array.isArray(state.dynamicRules) || Array.isArray(state.sessionRules);
       const metaDynamic = typeof state.dynamicFingerprint === 'string' ? state.dynamicFingerprint : null;
       const metaSession = typeof state.sessionFingerprint === 'string' ? state.sessionFingerprint : null;
@@ -1271,6 +1282,7 @@ class DnrEngine {
         if (!dynamicSame || !sessionSame) {
           const tFull = performance.now();
           const fullState = await this.queryWorkerState(ext, { full: true });
+          if (this.extensions.get(ext.runtimeId) !== ext) return;
           hitchLogDnr('dnrFullQuery', { id: ext.id, ms: Math.round(performance.now() - tFull), hasDynamic: Boolean(fullState && Array.isArray(fullState.dynamicRules)), hasSession: Boolean(fullState && Array.isArray(fullState.sessionRules)) });
           if (fullState === DNR_WORKER_PENDING) {
             this.scheduleRefresh(ext, 1600);
