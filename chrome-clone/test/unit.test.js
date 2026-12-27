@@ -31,6 +31,7 @@ const { registerDefaultProtocols, registerWebFileAssociations, WEB_FILE_EXTENSIO
 const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
 const { createLruCache } = require('../src/main/lru-cache');
 const { calculateTabDropTarget } = require('../src/shared/tab-drop');
+const { readBoundedResponseBuffer, readFileWithinLimit } = require('../src/main/image-utils');
 
 test('tab drop geometry uses actual tab rectangles and clamps pinned regions', () => {
   const geometry = {
@@ -1028,4 +1029,116 @@ test('default browser protocol registration handles development and packaged Win
   calls.length = 0;
   registerDefaultProtocols(app, { platform: 'linux', executablePath: '/opt/rattle' });
   assert.deepEqual(calls, [['http'], ['https']]);
+});
+
+test('bounded image file reads reject oversized files before reading them', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-image-file-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const small = path.join(dir, 'small.png');
+  const empty = path.join(dir, 'empty.png');
+  const large = path.join(dir, 'large.png');
+  fs.writeFileSync(small, Buffer.from([1, 2, 3]));
+  fs.writeFileSync(empty, Buffer.alloc(0));
+  fs.writeFileSync(large, Buffer.alloc(5, 1));
+  assert.deepEqual(readFileWithinLimit(small, 3), Buffer.from([1, 2, 3]));
+  assert.equal(readFileWithinLimit(empty, 3).length, 0);
+
+  const originalReadSync = fs.readSync;
+  let reads = 0;
+  fs.readSync = (...args) => {
+    reads += 1;
+    return originalReadSync.apply(fs, args);
+  };
+  try {
+    assert.equal(readFileWithinLimit(large, 4), null);
+    assert.equal(reads, 0, 'an oversized file must be rejected from its stat size');
+  } finally {
+    fs.readSync = originalReadSync;
+  }
+  assert.equal(readFileWithinLimit(dir, 4), null, 'directories are not image files');
+});
+
+test('bounded response reader streams image bytes without arrayBuffer', async () => {
+  const chunks = [Buffer.from('ab'), Buffer.from('cde')];
+  let index = 0;
+  let cancelled = false;
+  let released = false;
+  let arrayBufferCalled = false;
+  const response = {
+    headers: { get: (name) => name.toLowerCase() === 'content-length' ? '5' : null },
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true };
+            return { done: false, value: chunks[index++] };
+          },
+          async cancel() { cancelled = true; },
+          releaseLock() { released = true; },
+        };
+      },
+      async cancel() { cancelled = true; },
+    },
+    async arrayBuffer() {
+      arrayBufferCalled = true;
+      throw new Error('arrayBuffer must not be used');
+    },
+  };
+  const result = await readBoundedResponseBuffer(response, 5);
+  assert.deepEqual(result, Buffer.from('abcde'));
+  assert.equal(arrayBufferCalled, false);
+  assert.equal(cancelled, false);
+  assert.equal(released, true);
+});
+
+test('bounded response reader cancels oversized bodies and rejects non-streaming responses', async () => {
+  const chunks = [Buffer.from('ab'), Buffer.from('cdef')];
+  let index = 0;
+  let cancelled = false;
+  let arrayBufferCalled = false;
+  const response = {
+    headers: { get: () => null },
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true };
+            return { done: false, value: chunks[index++] };
+          },
+          async cancel() { cancelled = true; },
+          releaseLock() {},
+        };
+      },
+      async cancel() { cancelled = true; },
+    },
+    async arrayBuffer() {
+      arrayBufferCalled = true;
+      return new ArrayBuffer(100);
+    },
+  };
+  assert.equal(await readBoundedResponseBuffer(response, 4), null);
+  assert.equal(cancelled, true);
+  assert.equal(arrayBufferCalled, false);
+
+  let declaredReaderCalled = false;
+  const declared = {
+    headers: { get: () => '5' },
+    body: {
+      getReader() { declaredReaderCalled = true; throw new Error('should not read'); },
+      async cancel() { cancelled = true; },
+    },
+  };
+  assert.equal(await readBoundedResponseBuffer(declared, 4), null);
+  assert.equal(declaredReaderCalled, false);
+
+  const nonStreaming = {
+    headers: { get: () => null },
+    body: null,
+    async arrayBuffer() {
+      arrayBufferCalled = true;
+      return new ArrayBuffer(100);
+    },
+  };
+  assert.equal(await readBoundedResponseBuffer(nonStreaming, 4), null);
+  assert.equal(arrayBufferCalled, false);
 });

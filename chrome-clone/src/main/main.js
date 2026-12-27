@@ -38,6 +38,7 @@ const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
 const { googleSuggest: requestGoogleSuggest } = require('./google-suggest');
+const { readBoundedResponseBuffer, readFileWithinLimit } = require('./image-utils');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -2497,32 +2498,8 @@ async function fetchFaviconAsDataUrl(url) {
     if (!response.ok) return null;
     const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (!/^image\/(png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml)$/.test(type)) return null;
-    const declaredLength = Number(response.headers.get('content-length') || 0);
-    if (declaredLength > MAX_FAVICON_BYTES) return null;
-    let buffer;
-    if (response.body && typeof response.body.getReader === 'function') {
-      const reader = response.body.getReader();
-      const chunks = [];
-      let total = 0;
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          total += value.byteLength;
-          if (total > MAX_FAVICON_BYTES) {
-            try { await reader.cancel(); } catch { /* ignore */ }
-            return null;
-          }
-          chunks.push(Buffer.from(value));
-        }
-      } finally {
-        try { reader.releaseLock(); } catch { /* ignore */ }
-      }
-      buffer = Buffer.concat(chunks, total);
-    } else {
-      buffer = Buffer.from(await response.arrayBuffer());
-    }
-    if (!buffer.length || buffer.length > MAX_FAVICON_BYTES) return null;
+    const buffer = await readBoundedResponseBuffer(response, MAX_FAVICON_BYTES);
+    if (!buffer) return null;
     return `data:${type};base64,${buffer.toString('base64')}`;
   } catch {
     return null;
@@ -2813,8 +2790,8 @@ function extensionIconDataUrl(ext, manifest) {
     const base = path.resolve(ext.path);
     const file = path.resolve(base, String(rel).replace(/^\/+/, ''));
     if (!file.startsWith(base + path.sep) || !fs.existsSync(file)) return '';
-    const bytes = fs.readFileSync(file);
-    if (bytes.length > 512 * 1024) return '';
+    const bytes = readFileWithinLimit(file, 512 * 1024);
+    if (!bytes) return '';
     const extName = path.extname(file).toLowerCase();
     const mime = extName === '.svg' ? 'image/svg+xml' : extName === '.webp' ? 'image/webp' : 'image/png';
     return `data:${mime};base64,${bytes.toString('base64')}`;
