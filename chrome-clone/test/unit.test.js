@@ -902,6 +902,7 @@ test('store: download metadata survives persistence', () => {
       canResume: true,
       byExtensionId: 'extension-id',
       byExtensionName: 'Extension name',
+      dangerAccepted: true,
     });
     assert.equal(record.canResume, true);
     store.updateDownload(record.id, { canResume: false });
@@ -913,6 +914,7 @@ test('store: download metadata survives persistence', () => {
     assert.equal(saved.canResume, false);
     assert.equal(saved.byExtensionId, 'extension-id');
     assert.equal(saved.byExtensionName, 'Extension name');
+    assert.equal(saved.dangerAccepted, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

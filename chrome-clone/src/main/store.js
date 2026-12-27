@@ -845,6 +845,7 @@ class Store {
       endTime: 0,
       paused: false,
       danger: Boolean(entry.danger),
+      dangerAccepted: Boolean(entry.dangerAccepted),
     };
     this.data.downloads.unshift(record);
     if (this.data.downloads.length > 200) this.data.downloads.length = 200;

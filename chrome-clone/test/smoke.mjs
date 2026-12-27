@@ -1335,6 +1335,11 @@ async function main() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).catch(() => {});
+    chrome.downloads.onChanged.addListener((delta) => {
+      if (delta.danger && delta.danger.current === 'accepted') {
+        reportDownload({ type: 'extension-danger-changed', delta });
+      }
+    });
     const waitForDownloadState = async (id, state) => {
       for (let attempt = 0; attempt < 200; attempt += 1) {
         const items = await chrome.downloads.search({ id });
@@ -1486,8 +1491,16 @@ async function main() {
       const extensionDangerItem = (extensionDangerEvent.items || []).find((item) => item.id === extensionDangerEvent.id);
       assert(extensionDangerItem, 'accepted dangerous download remains searchable');
       assertEqual(extensionDangerItem.state, 'complete', 'acceptDanger completes the quarantined download');
+      assertEqual(extensionDangerItem.danger, 'accepted', 'accepted dangerous download exposes the accepted DangerType');
       assert(fs.existsSync(path.join(DOWNLOAD_DIR, 'extension-danger.exe')), 'acceptDanger moves the executable into Downloads');
       ok('extension downloads API accepts quarantined dangerous downloads');
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-danger-changed'), { label: 'accepted danger change event', timeout: 15000 });
+      const extensionDangerChange = extensionEvents.find((event) => event.type === 'extension-danger-changed');
+      assertEqual(extensionDangerChange.delta.id, extensionDangerEvent.id, 'accepted danger event identifies the download');
+      assertEqual(extensionDangerChange.delta.danger.previous, 'file', 'accepted danger delta starts at the suspicious file state');
+      assertEqual(extensionDangerChange.delta.danger.current, 'accepted', 'accepted danger delta uses the accepted DangerType');
+      ok('extension download change events report accepted danger');
 
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.

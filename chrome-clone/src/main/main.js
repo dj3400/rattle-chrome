@@ -916,6 +916,12 @@ function readExtensionDownloadMetadata(item) {
   return metadata;
 }
 
+function extensionDownloadDanger(record) {
+  if (!record) return 'safe';
+  if (record.dangerAccepted) return 'accepted';
+  return record.danger ? 'file' : 'safe';
+}
+
 function extensionDownloadItem(record) {
   if (!record) return undefined;
   let exists = false;
@@ -931,7 +937,7 @@ function extensionDownloadItem(record) {
     state: extensionDownloadChromeState(record.state),
     paused: Boolean(record.paused),
     canResume: Boolean(record.canResume),
-    danger: record.danger ? 'file' : 'safe',
+    danger: extensionDownloadDanger(record),
     startTime: record.startTime ? new Date(record.startTime).toISOString() : new Date().toISOString(),
     endTime: record.endTime ? new Date(record.endTime).toISOString() : undefined,
     exists,
@@ -1064,7 +1070,18 @@ function emitExtensionDownloadChanged(previous, patch) {
   if (!previous || !previous.id || !patch) return;
   const delta = { id: extensionDownloadId(previous.id) };
   let hasField = false;
+  const hasDangerPatch = Object.prototype.hasOwnProperty.call(patch, 'danger')
+    || Object.prototype.hasOwnProperty.call(patch, 'dangerAccepted');
+  if (hasDangerPatch) {
+    const previousDanger = extensionDownloadDanger(previous);
+    const nextDanger = extensionDownloadDanger({ ...previous, ...patch });
+    if (previousDanger !== nextDanger) {
+      delta.danger = { previous: previousDanger, current: nextDanger };
+      hasField = true;
+    }
+  }
   for (const [key, value] of Object.entries(patch)) {
+    if (key === 'danger' || key === 'dangerAccepted') continue;
     const chromeKey = extensionDownloadDeltaKey(key);
     if (!chromeKey) continue;
     let prevValue = previous[key];
@@ -1854,6 +1871,7 @@ function settleDangerousDownload(req, keep) {
       path: finalPath,
       filename: path.basename(finalPath),
       danger: true,
+      dangerAccepted: true,
       endTime: Date.now(),
     });
   } else {
@@ -1862,6 +1880,7 @@ function settleDangerousDownload(req, keep) {
       state: 'blocked',
       path: '',
       danger: true,
+      dangerAccepted: false,
       endTime: Date.now(),
     });
   }
@@ -5887,6 +5906,7 @@ class BrowserWindowController {
         endTime: 0,
         paused: false,
         danger: Boolean(base.danger),
+        dangerAccepted: Boolean(base.dangerAccepted),
       };
       this.incognitoDownloads.unshift(record);
       this.notifyState();
