@@ -312,13 +312,13 @@ const SHIM_FILES = {
     };
     try {
       scriptingApi.executeScript = function (details, callback) {
-        return invokeCall('scripting.executeScript', [serializeInjection(details)], callback, []);
+        return invokeCall('scripting.executeScript', [serializeInjection(details)], callback, [], true);
       };
       scriptingApi.insertCSS = function (details, callback) {
-        return invokeCall('scripting.insertCSS', [serializeInjection(details)], callback, undefined);
+        return invokeCall('scripting.insertCSS', [serializeInjection(details)], callback, undefined, true);
       };
       scriptingApi.removeCSS = function (details, callback) {
-        return invokeCall('scripting.removeCSS', [serializeInjection(details)], callback, undefined);
+        return invokeCall('scripting.removeCSS', [serializeInjection(details)], callback, undefined, true);
       };
       scriptingApi.getRegisteredContentScripts = function (filter, callback) {
         let f = filter;
@@ -684,6 +684,13 @@ const SHIM_FILES = {
     ...(cookieManifest && Array.isArray(cookieManifest.permissions) ? cookieManifest.permissions : []),
     ...rattleDeclaredPermissions,
   ]);
+  const scriptingPermissions = new Set([
+    ...(cookieManifest && Array.isArray(cookieManifest.permissions) ? cookieManifest.permissions : []),
+    ...rattleDeclaredPermissions,
+  ]);
+  if (extBridge && (!cookieManifest || !scriptingPermissions.has('scripting'))) {
+    try { chromeApi.scripting = undefined; } catch {}
+  }
   if (extBridge && (!cookieManifest || !downloadPermissions.has('downloads'))) {
     try { chromeApi.downloads = undefined; } catch {}
   }

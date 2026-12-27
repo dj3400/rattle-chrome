@@ -468,7 +468,7 @@ function clearExtensionActiveTabGrants(runtimeId) {
   }
 }
 
-function extensionHasCapturePermission(runtimeId, tab) {
+function extensionHasHostPermission(runtimeId, tab) {
   const state = extensionPermissionState(runtimeId);
   if (!state) return false;
   const hostPermissions = state.hostPermissions || new Set();
@@ -476,7 +476,12 @@ function extensionHasCapturePermission(runtimeId, tab) {
   for (const pattern of hostPermissions) {
     if (getExtensionCompat().hostPermissionMatches(pattern, url)) return true;
   }
-  return extensionHasActiveTabGrant(runtimeId, tab);
+  return false;
+}
+
+function extensionHasCapturePermission(runtimeId, tab) {
+  if (!extensionPermissionState(runtimeId)) return false;
+  return extensionHasHostPermission(runtimeId, tab) || extensionHasActiveTabGrant(runtimeId, tab);
 }
 
 function ensureDnrEngine() {
@@ -780,15 +785,9 @@ function extensionTabFor(controller, tab, runtimeId) {
 }
 
 function extensionHasTabMetadataPermission(runtimeId, tab) {
+  if (!extensionPermissionState(runtimeId)) return false;
   if (extensionHasPermission(runtimeId, 'tabs')) return true;
-  const state = extensionPermissionState(runtimeId);
-  if (!state) return false;
-  const url = extensionCaptureUrl(tab);
-  const hostPermissions = state.hostPermissions || new Set();
-  for (const pattern of hostPermissions) {
-    if (getExtensionCompat().hostPermissionMatches(pattern, url)) return true;
-  }
-  return extensionHasActiveTabGrant(runtimeId, tab);
+  return extensionHasHostPermission(runtimeId, tab) || extensionHasActiveTabGrant(runtimeId, tab);
 }
 
 function extensionWindowFor(controller, populate = false, runtimeId) {
@@ -1494,6 +1493,7 @@ async function injectRegisteredContentScripts(controller, tab, url, trigger = 'i
   };
   if (!isCurrentDocument()) return;
   for (const [runtimeId, scripts] of extensionRegisteredScripts) {
+    if (!extensionHasPermission(runtimeId, 'scripting') || !extensionHasHostPermission(runtimeId, tab)) continue;
     for (const script of scripts) {
       if (!registeredScriptMatchesUrl(script, url)) continue;
       const wantsStart = script.runAt === 'document_start';
@@ -2092,6 +2092,25 @@ function buildExtensionWorkerHandlers() {
     if (!method.startsWith('downloads.') || typeof handler !== 'function') continue;
     handlers[method] = (runtimeId, ...args) => {
       requireExtensionPermission(runtimeId, 'downloads');
+      return handler(runtimeId, ...args);
+    };
+  }
+  const scriptingInjectionMethods = new Set([
+    'scripting.executeScript',
+    'scripting.insertCSS',
+    'scripting.removeCSS',
+  ]);
+  for (const [method, handler] of Object.entries(handlers)) {
+    if (!method.startsWith('scripting.') || typeof handler !== 'function') continue;
+    handlers[method] = (runtimeId, ...args) => {
+      requireExtensionPermission(runtimeId, 'scripting');
+      if (scriptingInjectionMethods.has(method)) {
+        const target = args[0] && args[0].target;
+        const hit = findExtensionTab(target && target.tabId);
+        if (hit && !extensionHasCapturePermission(runtimeId, hit.tab)) {
+          throw new Error('Extension does not have permission to access this tab');
+        }
+      }
       return handler(runtimeId, ...args);
     };
   }
