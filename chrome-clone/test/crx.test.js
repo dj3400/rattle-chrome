@@ -522,16 +522,8 @@ test('installCrxBuffer validates its arguments', (t) => {
 // ---------------------------------------------------------------------------
 
 function crxResponse(crx, { ok = true, status = 200, url = 'https://redirector.gvt1.com/edgedl/chrome/crx/final.crx' } = {}) {
-  return {
-    ok,
-    status,
-    url,
-    async arrayBuffer() {
-      const copy = new ArrayBuffer(crx.length);
-      new Uint8Array(copy).set(crx);
-      return copy;
-    },
-  };
+  const { response } = streamingCrxResponse([crx], { ok, status, url, contentLength: crx.length });
+  return response;
 }
 
 test('downloadCrx fetches the store URL, validates the CRX and returns the buffer', async () => {
@@ -612,10 +604,63 @@ test('downloadCrx rejects HTTP errors, network failures and non-CRX responses', 
   // A body read failure is reported clearly.
   await assert.rejects(
     downloadCrx(ID, {
-      fetchImpl: async () => ({ ok: true, status: 200, url: '', async arrayBuffer() { throw new Error('socket hang up'); } }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        url: '',
+        headers: { get: () => null },
+        body: {
+          getReader() {
+            return {
+              async read() { throw new Error('socket hang up'); },
+              async cancel() {},
+              releaseLock() {},
+            };
+          },
+        },
+      }),
     }),
     /Could not read the Chrome Web Store response: socket hang up/,
   );
+});
+
+test('downloadCrx uses bounded streaming and never falls back to arrayBuffer', async () => {
+  const crx = buildCrx3(buildStoredZip({ 'manifest.json': SAMPLE_MANIFEST }));
+  const valid = streamingCrxResponse([crx.subarray(0, 11), crx.subarray(11)], { contentLength: crx.length });
+  const result = await downloadCrx(ID, { fetchImpl: async () => valid.response, maxBytes: crx.length });
+  assert.equal(result.version, 3);
+  assert.ok(result.buffer.equals(crx));
+  assert.equal(valid.state.arrayBufferCalled, false);
+  assert.equal(valid.state.released, true);
+
+  const declared = streamingCrxResponse([crx], { contentLength: crx.length });
+  await assert.rejects(
+    downloadCrx(ID, { fetchImpl: async () => declared.response, maxBytes: crx.length - 1 }),
+    /exceeds the .*byte limit/,
+  );
+  assert.equal(declared.state.cancelled, true);
+  assert.equal(declared.state.arrayBufferCalled, false);
+
+  const streamed = streamingCrxResponse([crx.subarray(0, 20), crx.subarray(20)]);
+  await assert.rejects(
+    downloadCrx(ID, { fetchImpl: async () => streamed.response, maxBytes: 32 }),
+    /exceeds the 32-byte limit/,
+  );
+  assert.equal(streamed.state.cancelled, true);
+  assert.equal(streamed.state.arrayBufferCalled, false);
+
+  let legacyRead = false;
+  await assert.rejects(
+    downloadCrx(ID, {
+      fetchImpl: async () => ({
+        ok: true,
+        body: null,
+        async arrayBuffer() { legacyRead = true; return new ArrayBuffer(crx.length); },
+      }),
+    }),
+    /streaming response body is required/,
+  );
+  assert.equal(legacyRead, false);
 });
 
 // ---------------------------------------------------------------------------

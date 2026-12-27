@@ -381,6 +381,71 @@ function installCrxFile(crxPath, destDir, options = {}) {
 // Download
 // ---------------------------------------------------------------------------
 
+async function readCrxResponseBuffer(response, maxBytes) {
+  const declaredLength = response.headers && typeof response.headers.get === 'function'
+    ? Number(response.headers.get('content-length') || 0)
+    : 0;
+  if (declaredLength > maxBytes) {
+    if (response.body && typeof response.body.cancel === 'function') {
+      try { await response.body.cancel(); } catch { /* best effort */ }
+    }
+    throw new Error(`Chrome Web Store download exceeds the ${maxBytes}-byte limit`);
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    throw new Error('Could not read the Chrome Web Store response: a streaming response body is required');
+  }
+
+  const chunks = [];
+  let total = 0;
+  let reader = null;
+  let readerActive = false;
+  const cancelReader = async () => {
+    if (!reader || !readerActive || typeof reader.cancel !== 'function') return;
+    readerActive = false;
+    try { await reader.cancel(); } catch { /* best effort */ }
+  };
+  try {
+    reader = response.body.getReader();
+    readerActive = true;
+    for (;;) {
+      let item;
+      try {
+        item = await reader.read();
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        throw new Error(`Could not read the Chrome Web Store response: ${detail}`);
+      }
+      if (!item || typeof item.done !== 'boolean') {
+        throw new Error('Could not read the Chrome Web Store response: invalid response chunk');
+      }
+      if (item.done) {
+        readerActive = false;
+        break;
+      }
+      const value = item.value;
+      if (!value || !Number.isSafeInteger(value.byteLength) || value.byteLength < 0) {
+        throw new Error('Could not read the Chrome Web Store response: invalid response chunk');
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await cancelReader();
+        throw new Error(`Chrome Web Store download exceeds the ${maxBytes}-byte limit`);
+      }
+      if (value instanceof ArrayBuffer) chunks.push(Buffer.from(value));
+      else if (ArrayBuffer.isView(value)) chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      else throw new Error('Could not read the Chrome Web Store response: invalid response chunk');
+    }
+    return Buffer.concat(chunks, total);
+  } catch (error) {
+    await cancelReader();
+    throw error;
+  } finally {
+    if (reader && typeof reader.releaseLock === 'function') {
+      try { reader.releaseLock(); } catch { /* best effort */ }
+    }
+  }
+}
+
 /**
  * Download a CRX package for an extension ID or Chrome Web Store URL.
  * Returns { buffer, version, finalUrl }. Rejects on network errors, non-2xx
@@ -388,6 +453,8 @@ function installCrxFile(crxPath, destDir, options = {}) {
  */
 async function downloadCrx(id, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
+  const maxBytes = opts.maxBytes == null ? 512 * 1024 * 1024 : Number(opts.maxBytes);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive safe integer');
   const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
   if (typeof fetchImpl !== 'function') {
     throw new Error('No fetch implementation is available to download extensions');
@@ -407,18 +474,15 @@ async function downloadCrx(id, options = {}) {
   }
   if (!response || !response.ok) {
     const status = response && response.status;
+    if (response && response.body && typeof response.body.cancel === 'function') {
+      try { await response.body.cancel(); } catch { /* best effort */ }
+    }
     throw new Error(status
       ? `Chrome Web Store download failed with HTTP ${status}`
       : 'Chrome Web Store download failed');
   }
 
-  let buffer;
-  try {
-    buffer = Buffer.from(await response.arrayBuffer());
-  } catch (error) {
-    const detail = error && error.message ? error.message : String(error);
-    throw new Error(`Could not read the Chrome Web Store response: ${detail}`);
-  }
+  const buffer = await readCrxResponseBuffer(response, maxBytes);
 
   let header;
   try {
