@@ -1456,7 +1456,8 @@ async function main() {
       manifest_version: 3,
       name: 'Rattle Active Tab Smoke',
       version: '1.0',
-      permissions: ['tabs', 'activeTab', 'scripting'],
+      permissions: ['tabs', 'activeTab', 'scripting', 'cookies'],
+      host_permissions: ['https://example.com/*'],
       background: { service_worker: 'sw.js' },
       action: { default_title: 'Active Tab Capture', default_icon: 'icon.png' },
     }, null, 2));
@@ -1716,6 +1717,83 @@ async function main() {
       }, { label: 'activeTab extension runtime ID' });
       const activeTabTarget = await findTarget(cdpPort2, (item) => item.type === 'service_worker' && item.url.includes(activeTabRuntimeId), { label: 'activeTab extension worker', timeout: 15000 });
       const activeTabWorker = track(await connectTarget(activeTabTarget, 'activeTab extension'));
+
+      // The cookies API needs both its own permission and host access. Use the
+      // active-tab fixture with only an example.com host grant; a local cookie
+      // seeded by the all-urls extension must not leak through any cookie API.
+      const cookieHostUrl = `http://127.0.0.1:${sitePort}/cookie-smoke`;
+      const cookieHostPermittedUrl = 'https://example.com/cookie-smoke';
+      const cookieHostSeed = await captureWorker.evaluate(`(async () => {
+        const url = ${JSON.stringify(cookieHostUrl)};
+        await chrome.cookies.set({ url, name: 'rattleCrossHostCookie', value: 'cross-host', path: '/' });
+        return chrome.cookies.get({ url, name: 'rattleCrossHostCookie' });
+      })()`);
+      assert(cookieHostSeed && cookieHostSeed.value === 'cross-host', `could not seed cross-host cookie: ${JSON.stringify(cookieHostSeed)}`);
+      const cookieHostResult = await activeTabWorker.evaluate(`(async () => {
+        const call = (method, details) => globalThis.__rattleExtBridge.invoke(method, details);
+        const attempt = async (method, details) => {
+          try { return { value: await call(method, details) }; }
+          catch (error) { return { error: String(error) }; }
+        };
+        const deniedUrl = ${JSON.stringify(cookieHostUrl)};
+        const permittedUrl = ${JSON.stringify(cookieHostPermittedUrl)};
+        const result = {
+          apiType: typeof chrome.cookies,
+          allBefore: await call('cookies.getAll', {}),
+          allDeniedUrl: await call('cookies.getAll', { url: deniedUrl }),
+          getDenied: await attempt('cookies.get', { url: deniedUrl, name: 'rattleCrossHostCookie' }),
+          setDenied: await attempt('cookies.set', { url: deniedUrl, name: 'rattleDeniedWrite', value: 'bad', path: '/' }),
+          removeDenied: await attempt('cookies.remove', { url: deniedUrl, name: 'rattleCrossHostCookie' }),
+        };
+        result.permittedSet = await attempt('cookies.set', { url: permittedUrl, name: 'rattleHostCookie', value: 'host-ok', path: '/', secure: true });
+        result.permittedGet = await attempt('cookies.get', { url: permittedUrl, name: 'rattleHostCookie' });
+        result.permittedAll = await attempt('cookies.getAll', { url: permittedUrl });
+        result.permittedRemove = await attempt('cookies.remove', { url: permittedUrl, name: 'rattleHostCookie' });
+        result.permittedAfter = await attempt('cookies.get', { url: permittedUrl, name: 'rattleHostCookie' });
+        return result;
+      })()`);
+      assertEqual(cookieHostResult.apiType, 'object', 'cookies permission still exposes the API with a narrow host grant');
+      assert(Array.isArray(cookieHostResult.allBefore) && Array.isArray(cookieHostResult.allDeniedUrl), `cookie getAll did not return arrays: ${JSON.stringify(cookieHostResult)}`);
+      assert(!cookieHostResult.allBefore.some((cookie) => cookie && cookie.name === 'rattleCrossHostCookie'), `unfiltered getAll leaked a cross-host cookie: ${JSON.stringify(cookieHostResult.allBefore)}`);
+      assertEqual(cookieHostResult.allDeniedUrl.length, 0, 'getAll with a cross-host URL returned a cookie without host access');
+      for (const key of ['getDenied', 'setDenied', 'removeDenied']) {
+        assert(cookieHostResult[key].error && /permission/i.test(cookieHostResult[key].error), `cross-host ${key} was not denied: ${JSON.stringify(cookieHostResult[key])}`);
+      }
+      assert(cookieHostResult.permittedSet.value && cookieHostResult.permittedSet.value.value === 'host-ok', `permitted cookie set failed: ${JSON.stringify(cookieHostResult.permittedSet)}`);
+      assert(cookieHostResult.permittedGet.value && cookieHostResult.permittedGet.value.value === 'host-ok', `permitted cookie get failed: ${JSON.stringify(cookieHostResult.permittedGet)}`);
+      assert(cookieHostResult.permittedAll.value.some((cookie) => cookie.name === 'rattleHostCookie'), `permitted getAll failed: ${JSON.stringify(cookieHostResult.permittedAll)}`);
+      assert(!cookieHostResult.permittedRemove.error && cookieHostResult.permittedAfter.value === null, `permitted cookie remove failed: ${JSON.stringify(cookieHostResult)}`);
+      const cookieHostState = await captureWorker.evaluate(`(async () => {
+        const url = ${JSON.stringify(cookieHostUrl)};
+        return {
+          crossHost: await chrome.cookies.get({ url, name: 'rattleCrossHostCookie' }),
+          deniedWrite: await chrome.cookies.get({ url, name: 'rattleDeniedWrite' }),
+        };
+      })()`);
+      assert(cookieHostState.crossHost && cookieHostState.crossHost.value === 'cross-host', 'denied cookie remove mutated the cross-host cookie');
+      assertEqual(cookieHostState.deniedWrite, null, 'denied cookie set created a cross-host cookie');
+      ok('extension cookie API enforces host access for get, getAll, set, and remove');
+
+      await activeTabWorker.evaluate(`(() => {
+        globalThis.__cookieHostEvents = [];
+        globalThis.__rattleExtBridge.on('cookies.onChanged', (change) => {
+          if (change && change.cookie && ['rattleCrossHostEvent', 'rattleHostEvent'].includes(change.cookie.name)) {
+            globalThis.__cookieHostEvents.push(change);
+          }
+        });
+        return true;
+      })()`);
+      await captureWorker.evaluate(`(async () => {
+        await chrome.cookies.set({ url: ${JSON.stringify(cookieHostUrl)}, name: 'rattleCrossHostEvent', value: 'cross-event', path: '/' });
+        await chrome.cookies.set({ url: ${JSON.stringify(cookieHostPermittedUrl)}, name: 'rattleHostEvent', value: 'host-event', path: '/', secure: true });
+        return true;
+      })()`);
+      await delay(1000);
+      const cookieHostEvents = await activeTabWorker.evaluate(`globalThis.__cookieHostEvents.splice(0)`);
+      assert(!cookieHostEvents.some((event) => event.cookie && event.cookie.name === 'rattleCrossHostEvent'), `cross-host cookie event leaked: ${JSON.stringify(cookieHostEvents)}`);
+      assert(cookieHostEvents.some((event) => event.cookie && event.cookie.name === 'rattleHostEvent'), `permitted cookie event was filtered out: ${JSON.stringify(cookieHostEvents)}`);
+      ok('extension cookie change events are filtered by cookie-domain host permission');
+
       await activeTabWorker.evaluate(`(async () => {
         const tabs = await chrome.tabs.query({});
         const target = tabs.find((tab) => /^https?:/i.test(tab.url || ''));

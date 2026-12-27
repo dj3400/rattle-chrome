@@ -573,7 +573,7 @@ test('extension compat: cookies permission is preserved without an unknown nativ
 });
 
 test('extension host permissions match Chrome URL patterns, subdomains, paths, and ports', () => {
-  const { hostPermissionMatches } = require('../src/main/extension-compat');
+  const { hostPermissionMatches, cookieDomainUrl, cookieHasHostPermission } = require('../src/main/extension-compat');
   assert.equal(hostPermissionMatches('<all_urls>', 'https://example.com/path'), true);
   assert.equal(hostPermissionMatches('<all_urls>', 'chrome://settings/'), false);
   assert.equal(hostPermissionMatches('https://*.example.com/*', 'https://example.com/'), true);
@@ -583,6 +583,12 @@ test('extension host permissions match Chrome URL patterns, subdomains, paths, a
   assert.equal(hostPermissionMatches('https://example.com/*', 'http://example.com/path'), false);
   assert.equal(hostPermissionMatches('https://example.com/private/*', 'https://example.com/public/'), false);
   assert.equal(hostPermissionMatches('', 'https://example.com/'), false);
+  assert.equal(cookieDomainUrl({ domain: '.example.com', secure: true }), 'https://example.com/');
+  assert.equal(cookieDomainUrl({ domain: 'example.com', secure: false }), 'http://example.com/');
+  assert.equal(cookieHasHostPermission(['https://*.example.com/*'], { domain: '.example.com', secure: true }), true);
+  assert.equal(cookieHasHostPermission(['https://*.example.com/*'], { domain: '.example.com', secure: false }), false);
+  assert.equal(cookieHasHostPermission(['https://example.com/private/*'], { domain: 'example.com', secure: true }), false);
+  assert.equal(cookieHasHostPermission([], { domain: 'example.com', secure: true }), false);
 });
 
 test('extension compat: legacy wrappers retain the original worker while adding permission declarations', () => {

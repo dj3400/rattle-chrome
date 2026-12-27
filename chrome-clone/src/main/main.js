@@ -414,8 +414,18 @@ function requireExtensionPermission(runtimeId, permission) {
   }
 }
 
-function requireExtensionCookiePermission(runtimeId) {
+function extensionHasHostPermissionForUrl(runtimeId, url) {
+  const state = extensionPermissionState(runtimeId);
+  if (!state) return false;
+  const hostPermissions = state.hostPermissions || new Set();
+  return [...hostPermissions].some((pattern) => getExtensionCompat().hostPermissionMatches(pattern, url));
+}
+
+function requireExtensionCookiePermission(runtimeId, url) {
   requireExtensionPermission(runtimeId, 'cookies');
+  if (url !== undefined && !extensionHasHostPermissionForUrl(runtimeId, url)) {
+    throw new Error(`Extension does not have host permission for the "${url}" URL`);
+  }
 }
 
 function extensionCaptureUrl(tab) {
@@ -469,14 +479,7 @@ function clearExtensionActiveTabGrants(runtimeId) {
 }
 
 function extensionHasHostPermission(runtimeId, tab) {
-  const state = extensionPermissionState(runtimeId);
-  if (!state) return false;
-  const hostPermissions = state.hostPermissions || new Set();
-  const url = extensionCaptureUrl(tab);
-  for (const pattern of hostPermissions) {
-    if (getExtensionCompat().hostPermissionMatches(pattern, url)) return true;
-  }
-  return false;
+  return extensionHasHostPermissionForUrl(runtimeId, extensionCaptureUrl(tab));
 }
 
 function extensionHasCapturePermission(runtimeId, tab) {
@@ -631,12 +634,18 @@ function extensionCookieChangeCause(cause) {
   return extensionCookieChangeCauses[cause] || 'explicit';
 }
 
+function extensionCookieVisibleToExtension(runtimeId, cookie) {
+  const state = extensionPermissionState(runtimeId);
+  return Boolean(state && state.permissions && state.permissions.has('cookies')
+    && getExtensionCompat().cookieHasHostPermission(state.hostPermissions, cookie));
+}
+
 function broadcastExtensionCookieEvent(change) {
   if (!hasExtensionWorkerListeners()) return;
   try {
     extensionWorkerBridgeInstance.broadcastFiltered(
       'cookies.onChanged',
-      (runtimeId) => extensionHasPermission(runtimeId, 'cookies'),
+      (runtimeId) => extensionCookieVisibleToExtension(runtimeId, change && change.cookie),
       change,
     );
   } catch { /* no listeners yet */ }
@@ -1602,17 +1611,21 @@ function buildExtensionWorkerHandlers() {
     'cookies.get': async (_runtimeId, details = {}) => {
       requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
+      requireExtensionCookiePermission(_runtimeId, details.url);
       const cookies = await extensionCookieStore().get(extensionCookieFilter(details));
       return extensionCookieFor(cookies[0] || null);
     },
     'cookies.getAll': async (_runtimeId, details = {}) => {
       requireExtensionCookiePermission(_runtimeId);
       const cookies = await extensionCookieStore().get(extensionCookieFilter(details));
-      return cookies.map((cookie) => extensionCookieFor(cookie));
+      return cookies
+        .filter((cookie) => extensionCookieVisibleToExtension(_runtimeId, cookie))
+        .map((cookie) => extensionCookieFor(cookie));
     },
     'cookies.set': async (_runtimeId, details = {}) => {
       requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
+      requireExtensionCookiePermission(_runtimeId, details.url);
       const input = details && typeof details === 'object' ? details : {};
       const setDetails = {
         url: input.url,
@@ -1639,6 +1652,7 @@ function buildExtensionWorkerHandlers() {
       requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
       if (typeof details.name !== 'string') throw new Error('Invalid cookie name');
+      requireExtensionCookiePermission(_runtimeId, details.url);
       const store = extensionCookieStore();
       const cookies = await store.get(extensionCookieFilter(details));
       await store.remove(details.url, details.name);

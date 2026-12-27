@@ -1597,6 +1597,19 @@ function hostPermissionMatches (pattern, url) {
   } catch { return false; }
 }
 
+function cookieDomainUrl (cookie) {
+  if (!cookie || typeof cookie.domain !== 'string' || !cookie.domain) return '';
+  const domain = cookie.domain.replace(/^\./, '');
+  const scheme = cookie.secure ? 'https' : 'http';
+  try { return new URL(`${scheme}://${domain}/`).href; } catch { return ''; }
+}
+
+function cookieHasHostPermission (hostPermissions, cookie) {
+  const url = cookieDomainUrl(cookie);
+  if (!url) return false;
+  return Array.from(hostPermissions || []).some((pattern) => hostPermissionMatches(pattern, url));
+}
+
 function writeDeclaredPermissions (dir, permissions) {
   const source = `/* Rattle extension permission declarations. */\nglobalThis.${PERMISSIONS_GLOBAL} = ${JSON.stringify(permissions)};\n`;
   const file = path.join(dir, PERMISSIONS_FILE);
@@ -1891,5 +1904,7 @@ module.exports = {
   readDeclaredPermissions,
   readPermissionDetails,
   hostPermissionMatches,
+  cookieDomainUrl,
+  cookieHasHostPermission,
   SHIM_FILES,
 };
