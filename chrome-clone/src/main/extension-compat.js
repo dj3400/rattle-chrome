@@ -731,6 +731,9 @@ const SHIM_FILES = {
       onButtonClicked: makeEvent(),
     };
   }
+  if (extBridge && (!cookieManifest || !cookiePermissions.has('notifications'))) {
+    try { chromeApi.notifications = undefined; } catch {}
+  }
 
   if (!chromeApi.sidePanel) {
     chromeApi.sidePanel = {
