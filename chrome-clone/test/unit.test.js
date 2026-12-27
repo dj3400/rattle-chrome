@@ -22,7 +22,7 @@ const {
   normalizeTypedUrl,
 } = require('../src/shared/url');
 const { Store } = require('../src/main/store');
-const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-protocol');
+const { parseCoreOutput, unescapeCoreField, CORE_INPUT_MAX_LENGTH, isCoreInputCacheable } = require('../src/shared/core-protocol');
 const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
@@ -221,6 +221,15 @@ function makeStore() {
   const file = path.join(dir, 'profile.json');
   return { store: new Store(file), dir, file };
 }
+
+test('core helper cache accepts bounded input and skips oversized Windows command lines', () => {
+  assert.equal(CORE_INPUT_MAX_LENGTH, 8192);
+  assert.equal(isCoreInputCacheable('example.com'), true);
+  assert.equal(isCoreInputCacheable('x'.repeat(CORE_INPUT_MAX_LENGTH)), true);
+  assert.equal(isCoreInputCacheable('x'.repeat(CORE_INPUT_MAX_LENGTH + 1)), false);
+  assert.equal(isCoreInputCacheable(null), false);
+  assert.equal(isCoreInputCacheable(42), false);
+});
 
 test('core protocol parser keeps trailing empty fields and unescapes TSV values', () => {
   assert.deepEqual(parseCoreOutput('url\t\thttps://example.com/a\texample.com/a\t\n'), {

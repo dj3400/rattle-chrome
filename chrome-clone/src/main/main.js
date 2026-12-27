@@ -27,7 +27,7 @@ const { Store } = require('./store');
 const urlTools = require('../shared/url');
 const calculator = require('../shared/calculator');
 const { rankLocalSuggestions } = require('../shared/omnibox');
-const { parseCoreOutput } = require('../shared/core-protocol');
+const { parseCoreOutput, isCoreInputCacheable } = require('../shared/core-protocol');
 const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
 const { PasswordVault } = require('./password-vault');
@@ -1666,7 +1666,7 @@ function warnCoreMismatch(text, js, core) {
 // twin is parity-tested against the core, so it answers immediately while the
 // core result fills the cache and any divergence is logged.
 function verifyInputWithCore(text) {
-  if (!coreExecutable || coreResolveCache.has(text) || coreVerifyInFlight.has(text)) return;
+  if (!isCoreInputCacheable(text) || !coreExecutable || coreResolveCache.has(text) || coreVerifyInFlight.has(text)) return;
   if (coreVerifyInFlight.size >= 64) return;
   const executable = coreExecutable;
   coreVerifyInFlight.add(text);
@@ -1729,7 +1729,8 @@ function resolveInput(input) {
     }
   } catch { /* fall through to the shared resolver */ }
   let result = urlTools.resolveInput(text);
-  if (coreResolveCache.has(text)) {
+  const cacheable = isCoreInputCacheable(text);
+  if (cacheable && coreResolveCache.has(text)) {
     const fromCore = coreResolveCache.get(text);
     if (fromCore) {
       try { warnCoreMismatch(text, result, fromCore); } catch { /* parity check is best effort */ }
