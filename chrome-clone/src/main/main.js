@@ -8121,9 +8121,9 @@ function broadcastInternalDataNow() {
       }
       const theme = currentTheme(controller);
       const signature = `${theme}:${internalPageSignature(kind, data, controller)}`;
+      liveIds.add(wc.id);
       if (internalPageSignatures.get(wc.id) === signature) continue;
       internalPageSignatures.set(wc.id, signature);
-      liveIds.add(wc.id);
       wc.send(IPC.INTERNAL_DATA, {
         theme,
         incognito: controller.incognito,
@@ -8132,7 +8132,7 @@ function broadcastInternalDataNow() {
     } catch { /* tab is gone */ }
   }
   for (const id of internalPageSignatures.keys()) {
-    if (!tabRegistry.has(id)) internalPageSignatures.delete(id);
+    if (!liveIds.has(id)) internalPageSignatures.delete(id);
   }
 }
 
