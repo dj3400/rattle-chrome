@@ -13,7 +13,9 @@ const {
   extractZip,
   isSafeZipEntryName,
   installCrxBuffer,
+  installCrxFile,
   downloadCrx,
+  downloadCrxToFile,
 } = require('../src/main/crx');
 
 // Real-world shaped IDs (32 characters, each in a-p).
@@ -614,4 +616,174 @@ test('downloadCrx rejects HTTP errors, network failures and non-CRX responses', 
     }),
     /Could not read the Chrome Web Store response: socket hang up/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// File-based streaming CRX installation
+// ---------------------------------------------------------------------------
+
+test('installCrxFile installs CRX2 and CRX3 files using bounded ZIP copy chunks', (t) => {
+  const root = makeTempRoot(t);
+  const largePayload = Buffer.alloc(1024 * 1024 + 17, 0x5a);
+  const crx3 = buildCrx3(buildStoredZip({
+    'manifest.json': SAMPLE_MANIFEST,
+    'payload.bin': largePayload,
+  }), Buffer.alloc(1024, 0x2a));
+  const crx2 = buildCrx2(buildStoredZip({
+    'manifest.json': JSON.stringify({ manifest_version: 2, name: 'Legacy file install', version: '0.1' }),
+    'script.js': 'var legacyFile = true;\n',
+  }));
+
+  for (const [version, crx] of [[3, crx3], [2, crx2]]) {
+    const source = path.join(root, `extension-crx${version}.crx`);
+    const dest = path.join(root, `installed-crx${version}`);
+    fs.writeFileSync(source, crx);
+    const result = installCrxFile(source, dest);
+    assert.equal(result.version, version);
+    assert.equal(result.destDir, path.resolve(dest));
+    assert.ok(fs.existsSync(path.join(dest, 'manifest.json')));
+  }
+
+  assert.deepEqual(fs.readFileSync(path.join(root, 'installed-crx3', 'payload.bin')), largePayload);
+  assert.equal(fs.readFileSync(path.join(root, 'installed-crx2', 'script.js'), 'utf8'), 'var legacyFile = true;\n');
+  assert.deepEqual(fs.readdirSync(root).filter((name) => name.startsWith('.crx-extract-')), []);
+});
+
+test('installCrxFile rejects invalid input without damaging an existing install and cleans failed extraction', (t) => {
+  const root = makeTempRoot(t);
+  const dest = path.join(root, 'existing-extension');
+  const goodPath = path.join(root, 'good.crx');
+  fs.writeFileSync(goodPath, buildCrx3(buildStoredZip({ 'manifest.json': SAMPLE_MANIFEST })));
+  installCrxFile(goodPath, dest);
+
+  const invalidPath = path.join(root, 'invalid.crx');
+  fs.writeFileSync(invalidPath, Buffer.from('not a CRX package'));
+  assert.throws(() => installCrxFile(invalidPath, dest), /Cr24/);
+  assert.equal(fs.readFileSync(path.join(dest, 'manifest.json'), 'utf8'), SAMPLE_MANIFEST);
+
+  const noManifestPath = path.join(root, 'no-manifest.crx');
+  const noManifestDest = path.join(root, 'no-manifest-extension');
+  fs.writeFileSync(noManifestPath, buildCrx3(buildStoredZip({ 'readme.txt': 'missing manifest' })));
+  assert.throws(() => installCrxFile(noManifestPath, noManifestDest), /manifest\.json/);
+  assert.equal(fs.existsSync(noManifestDest), false);
+  assert.deepEqual(fs.readdirSync(root).filter((name) => name.startsWith('.crx-extract-')), []);
+});
+
+function streamingCrxResponse(chunks, { ok = true, status = 200, url = 'https://redirector.gvt1.com/final.crx', contentLength = null } = {}) {
+  const state = { index: 0, cancelled: false, released: false, arrayBufferCalled: false };
+  const body = {
+    getReader() {
+      return {
+        async read() {
+          if (state.index >= chunks.length) return { done: true };
+          const chunk = chunks[state.index++];
+          return { done: false, value: new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) };
+        },
+        async cancel() { state.cancelled = true; },
+        releaseLock() { state.released = true; },
+      };
+    },
+    async cancel() { state.cancelled = true; },
+  };
+  const response = {
+    ok,
+    status,
+    url,
+    headers: {
+      get(name) {
+        return name.toLowerCase() === 'content-length' && contentLength !== null ? String(contentLength) : null;
+      },
+    },
+    body,
+    async arrayBuffer() {
+      state.arrayBufferCalled = true;
+      throw new Error('arrayBuffer must not be used for streamed CRX downloads');
+    },
+  };
+  return { response, state };
+}
+
+test('downloadCrxToFile streams a valid CRX to disk and can install it without arrayBuffer', async (t) => {
+  const root = makeTempRoot(t);
+  const crx = buildCrx3(buildStoredZip({ 'manifest.json': SAMPLE_MANIFEST, 'background.js': '// streamed\n' }));
+  const chunks = [];
+  for (let offset = 0; offset < crx.length; offset += 7) chunks.push(crx.subarray(offset, offset + 7));
+  const { response, state } = streamingCrxResponse(chunks, { contentLength: crx.length });
+  const crxPath = path.join(root, 'download.crx');
+
+  const result = await downloadCrxToFile(ID, crxPath, { fetchImpl: async () => response });
+  assert.equal(result.crxPath, path.resolve(crxPath));
+  assert.equal(result.version, 3);
+  assert.equal(result.bytes, crx.length);
+  assert.equal(result.finalUrl, 'https://redirector.gvt1.com/final.crx');
+  assert.ok(fs.readFileSync(crxPath).equals(crx));
+  assert.equal(state.arrayBufferCalled, false);
+  assert.equal(state.cancelled, false);
+  assert.equal(state.released, true);
+
+  const dest = path.join(root, 'installed');
+  assert.equal(installCrxFile(crxPath, dest).version, 3);
+  assert.equal(fs.readFileSync(path.join(dest, 'manifest.json'), 'utf8'), SAMPLE_MANIFEST);
+  assert.deepEqual(fs.readdirSync(root).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('downloadCrxToFile enforces declared and streamed byte caps without replacing existing files', async (t) => {
+  const root = makeTempRoot(t);
+  const crx = buildCrx3(buildStoredZip({ 'manifest.json': SAMPLE_MANIFEST }));
+  const destination = path.join(root, 'existing.crx');
+  fs.writeFileSync(destination, 'keep-existing-file');
+
+  const declared = streamingCrxResponse([crx], { contentLength: crx.length });
+  await assert.rejects(
+    downloadCrxToFile(ID, destination, { fetchImpl: async () => declared.response, maxBytes: crx.length - 1 }),
+    /exceeds the .*byte limit/,
+  );
+  assert.equal(declared.state.cancelled, true);
+  assert.equal(declared.state.arrayBufferCalled, false);
+  assert.equal(fs.readFileSync(destination, 'utf8'), 'keep-existing-file');
+
+  const streamed = streamingCrxResponse([crx.subarray(0, 20), crx.subarray(20)]);
+  const streamedDestination = path.join(root, 'streamed.crx');
+  await assert.rejects(
+    downloadCrxToFile(ID, streamedDestination, { fetchImpl: async () => streamed.response, maxBytes: 32 }),
+    /exceeds the 32-byte limit/,
+  );
+  assert.equal(streamed.state.cancelled, true);
+  assert.equal(streamed.state.arrayBufferCalled, false);
+  assert.equal(fs.existsSync(streamedDestination), false);
+  assert.deepEqual(fs.readdirSync(root), ['existing.crx']);
+});
+
+test('downloadCrxToFile cleans up invalid responses and reports stream read failures', async (t) => {
+  const root = makeTempRoot(t);
+  const html = Buffer.from('<!doctype html><title>Error</title>');
+  const invalid = streamingCrxResponse([html]);
+  const invalidPath = path.join(root, 'invalid.crx');
+  await assert.rejects(
+    downloadCrxToFile(ID, invalidPath, { fetchImpl: async () => invalid.response }),
+    /Chrome Web Store returned an invalid CRX package/,
+  );
+  assert.equal(fs.existsSync(invalidPath), false);
+
+  let reads = 0;
+  const failedBody = {
+    getReader() {
+      return {
+        async read() { reads += 1; throw new Error('socket hang up'); },
+        async cancel() {},
+        releaseLock() {},
+      };
+    },
+    async cancel() {},
+  };
+  const failedPath = path.join(root, 'failed.crx');
+  await assert.rejects(
+    downloadCrxToFile(ID, failedPath, {
+      fetchImpl: async () => ({ ok: true, status: 200, url: '', headers: { get: () => null }, body: failedBody }),
+    }),
+    /Could not read the Chrome Web Store response: socket hang up/,
+  );
+  assert.equal(reads, 1);
+  assert.equal(fs.existsSync(failedPath), false);
+  assert.deepEqual(fs.readdirSync(root), []);
 });

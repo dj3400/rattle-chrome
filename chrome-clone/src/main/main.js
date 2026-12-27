@@ -7295,8 +7295,8 @@ class BrowserWindowController {
         break;
       }
       case 'extensions.install-store': {
-        // Download a Chrome Web Store CRX, strip its header, unpack it into the
-        // profile and load it through Electron's extension runtime.
+        // Stream a Chrome Web Store CRX to a temporary file, strip its header,
+        // unpack it into the profile and load it through Electron's runtime.
         const extensionId = getCrxTools().parseExtensionId(payload.input);
         if (!extensionId) {
           actionError = 'Enter a valid Chrome Web Store link or 32-character extension ID.';
@@ -7305,9 +7305,12 @@ class BrowserWindowController {
         const ses = session.fromPartition(PERSIST_PARTITION);
         const existing = store.data.extensions.find((ext) => ext.id === extensionId);
         const destDir = path.join(app.getPath('userData'), 'extensions', extensionId);
+        let temporaryDirectory = '';
         try {
-          const { buffer } = await getCrxTools().downloadCrx(extensionId, { prodVersion: process.versions.chrome });
-          getCrxTools().installCrxBuffer(buffer, destDir);
+          temporaryDirectory = fs.mkdtempSync(path.join(app.getPath('userData'), '.crx-store-'));
+          const crxPath = path.join(temporaryDirectory, 'extension.crx');
+          await getCrxTools().downloadCrxToFile(extensionId, crxPath, { prodVersion: process.versions.chrome });
+          getCrxTools().installCrxFile(crxPath, destDir);
           const manifest = JSON.parse(fs.readFileSync(path.join(destDir, 'manifest.json'), 'utf8'));
           if (existing) {
             try { ses.removeExtension(existing.runtimeId || extensionId); } catch { /* not loaded yet */ }
@@ -7336,6 +7339,10 @@ class BrowserWindowController {
             try { fs.rmSync(destDir, { recursive: true, force: true }); } catch { /* ignore */ }
           }
           actionError = `Could not install extension: ${error && error.message ? error.message : error}`;
+        } finally {
+          if (temporaryDirectory) {
+            try { fs.rmSync(temporaryDirectory, { recursive: true, force: true }); } catch { /* ignore */ }
+          }
         }
         break;
       }

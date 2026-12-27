@@ -114,14 +114,19 @@ function looksLikeZip(buffer, offset) {
   return false;
 }
 
-/**
- * Validate a CRX2/CRX3 header and return the embedded ZIP payload.
- * Returns { version: 2 | 3, zipOffset, zip: Buffer } where `zip` is a view
- * into the input buffer starting at the ZIP local file header.
- * Throws an Error for truncated, malformed or non-CRX data.
- */
-function parseCrxHeader(buffer) {
-  const buf = toBuffer(buffer);
+function readAtMost(fd, buffer, position, length) {
+  let total = 0;
+  while (total < length) {
+    const count = fs.readSync(fd, buffer, total, length - total, position + total);
+    if (count === 0) break;
+    total += count;
+  }
+  return total;
+}
+
+// Validate only the fixed-size prefix. `fileSize` can be larger than `buf`
+// when the caller is parsing a CRX directly from disk.
+function parseCrxHeaderMetadata(buf, fileSize) {
   if (buf.length < 12) {
     throw new Error('Truncated CRX file: header is shorter than 12 bytes');
   }
@@ -137,7 +142,7 @@ function parseCrxHeader(buffer) {
   if (version === 3) {
     const headerSize = buf.readUInt32LE(8);
     zipOffset = 12 + headerSize;
-    if (zipOffset > buf.length) {
+    if (zipOffset > fileSize) {
       throw new Error('Truncated CRX3 file: header extends past the end of the data');
     }
   } else {
@@ -147,16 +152,53 @@ function parseCrxHeader(buffer) {
     const publicKeyLength = buf.readUInt32LE(8);
     const signatureLength = buf.readUInt32LE(12);
     zipOffset = 16 + publicKeyLength + signatureLength;
-    if (zipOffset > buf.length) {
+    if (zipOffset > fileSize) {
       throw new Error('Truncated CRX2 file: public key and signature extend past the end of the data');
     }
   }
 
-  if (zipOffset >= buf.length || !looksLikeZip(buf, zipOffset)) {
+  if (zipOffset >= fileSize) {
     throw new Error('Invalid CRX file: ZIP archive payload is missing or not a ZIP');
   }
+  return { version, zipOffset };
+}
 
-  return { version, zipOffset, zip: buf.subarray(zipOffset) };
+/**
+ * Validate a CRX2/CRX3 header and return the embedded ZIP payload.
+ * Returns { version: 2 | 3, zipOffset, zip: Buffer } where `zip` is a view
+ * into the input buffer starting at the ZIP local file header.
+ * Throws an Error for truncated, malformed or non-CRX data.
+ */
+function parseCrxHeader(buffer) {
+  const buf = toBuffer(buffer);
+  const header = parseCrxHeaderMetadata(buf, buf.length);
+  if (!looksLikeZip(buf, header.zipOffset)) {
+    throw new Error('Invalid CRX file: ZIP archive payload is missing or not a ZIP');
+  }
+  return { ...header, zip: buf.subarray(header.zipOffset) };
+}
+
+function parseCrxFileHeader(crxPath) {
+  const fd = fs.openSync(crxPath, 'r');
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    const prefix = Buffer.alloc(16);
+    const prefixLength = readAtMost(fd, prefix, 0, Math.min(prefix.length, fileSize));
+    const header = parseCrxHeaderMetadata(prefix.subarray(0, prefixLength), fileSize);
+    const signature = Buffer.alloc(30);
+    const signatureLength = readAtMost(
+      fd,
+      signature,
+      header.zipOffset,
+      Math.min(signature.length, fileSize - header.zipOffset),
+    );
+    if (!looksLikeZip(signature.subarray(0, signatureLength), 0)) {
+      throw new Error('Invalid CRX file: ZIP archive payload is missing or not a ZIP');
+    }
+    return { ...header, fileSize };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +311,72 @@ function installCrxBuffer(buffer, destDir, options = {}) {
   return { version: header.version, destDir: dest };
 }
 
+function copyCrxZipToFile(source, destination, header) {
+  const input = fs.openSync(source, 'r');
+  let output;
+  try {
+    output = fs.openSync(destination, 'w');
+    const remainingBytes = header.fileSize - header.zipOffset;
+    const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, remainingBytes));
+    let position = header.zipOffset;
+    let remaining = remainingBytes;
+    while (remaining > 0) {
+      const count = fs.readSync(input, buffer, 0, Math.min(buffer.length, remaining), position);
+      if (count === 0) throw new Error('CRX file changed while it was being installed');
+      let written = 0;
+      while (written < count) {
+        written += fs.writeSync(output, buffer, written, count - written);
+      }
+      position += count;
+      remaining -= count;
+    }
+  } finally {
+    if (output !== undefined) fs.closeSync(output);
+    fs.closeSync(input);
+  }
+}
+
+/**
+ * Install a CRX file without loading the package or ZIP into memory. The ZIP
+ * payload is copied in 1 MiB chunks to a temporary file before extraction.
+ * Invalid input is rejected before an existing destination is touched.
+ */
+function installCrxFile(crxPath, destDir, options = {}) {
+  if (typeof crxPath !== 'string' || !crxPath.trim()) throw new Error('installCrxFile requires a CRX file path');
+  if (typeof destDir !== 'string' || !destDir.trim()) throw new Error('installCrxFile requires a destination directory');
+  const source = path.resolve(crxPath);
+  // Validate before touching the destination so a bad download cannot wipe a
+  // working installation.
+  const header = parseCrxFileHeader(source);
+  const dest = path.resolve(destDir);
+  const parent = path.dirname(dest);
+  fs.mkdirSync(parent, { recursive: true });
+
+  const tmpZip = path.join(
+    parent,
+    `.crx-extract-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`,
+  );
+  let destinationTouched = false;
+  try {
+    copyCrxZipToFile(source, tmpZip, header);
+    destinationTouched = true;
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.mkdirSync(dest, { recursive: true });
+    extractZip(tmpZip, dest, options);
+    if (!fs.existsSync(path.join(dest, 'manifest.json'))) {
+      throw new Error('Extension archive does not contain a manifest.json at its root');
+    }
+  } catch (error) {
+    if (destinationTouched) {
+      try { fs.rmSync(dest, { recursive: true, force: true }); } catch { /* best effort cleanup */ }
+    }
+    throw error instanceof Error ? error : new Error(String(error));
+  } finally {
+    fs.rmSync(tmpZip, { force: true });
+  }
+  return { version: header.version, destDir: dest };
+}
+
 // ---------------------------------------------------------------------------
 // Download
 // ---------------------------------------------------------------------------
@@ -323,6 +431,123 @@ async function downloadCrx(id, options = {}) {
   return { buffer, version: header.version, finalUrl };
 }
 
+/**
+ * Download a CRX directly to disk using a fixed-size streaming path. The
+ * destination is replaced only after the complete body passes the byte cap and
+ * CRX validation. Returns { crxPath, version, finalUrl, bytes }.
+ */
+async function downloadCrxToFile(id, destPath, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof destPath !== 'string' || !destPath.trim()) throw new Error('downloadCrxToFile requires a destination file path');
+  const maxBytes = opts.maxBytes == null ? 512 * 1024 * 1024 : Number(opts.maxBytes);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive safe integer');
+  const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('No fetch implementation is available to download extensions');
+  }
+  const extensionId = parseExtensionId(id);
+  if (!extensionId) {
+    throw new Error('Invalid Chrome Web Store link or extension ID');
+  }
+  const url = storeDownloadUrl(extensionId, opts.prodVersion);
+
+  let response;
+  try {
+    response = await fetchImpl(url, { redirect: 'follow' });
+  } catch (error) {
+    const detail = error && error.message ? error.message : String(error);
+    throw new Error(`Could not reach the Chrome Web Store: ${detail}`);
+  }
+  if (!response || !response.ok) {
+    const status = response && response.status;
+    if (response && response.body && typeof response.body.cancel === 'function') {
+      try { await response.body.cancel(); } catch { /* best effort */ }
+    }
+    throw new Error(status
+      ? `Chrome Web Store download failed with HTTP ${status}`
+      : 'Chrome Web Store download failed');
+  }
+
+  const declaredLength = response.headers && typeof response.headers.get === 'function'
+    ? Number(response.headers.get('content-length') || 0)
+    : 0;
+  if (declaredLength > maxBytes) {
+    if (response.body && typeof response.body.cancel === 'function') {
+      try { await response.body.cancel(); } catch { /* best effort */ }
+    }
+    throw new Error(`Chrome Web Store download exceeds the ${maxBytes}-byte limit`);
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    throw new Error('Could not read the Chrome Web Store response: a streaming response body is required');
+  }
+
+  const destination = path.resolve(destPath);
+  const parent = path.dirname(destination);
+  fs.mkdirSync(parent, { recursive: true });
+  const temporary = path.join(
+    parent,
+    `.${path.basename(destination)}.${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  let reader = null;
+  let fd = null;
+  let total = 0;
+  let completed = false;
+  let readerActive = true;
+  try {
+    reader = response.body.getReader();
+    fd = fs.openSync(temporary, 'w');
+    for (;;) {
+      let item;
+      try {
+        item = await reader.read();
+      } catch (error) {
+        const detail = error && error.message ? error.message : String(error);
+        throw new Error(`Could not read the Chrome Web Store response: ${detail}`);
+      }
+      if (item.done) {
+        readerActive = false;
+        break;
+      }
+      if (!item.value || typeof item.value.byteLength !== 'number') {
+        throw new Error('Could not read the Chrome Web Store response: invalid response chunk');
+      }
+      total += item.value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* best effort */ }
+        readerActive = false;
+        throw new Error(`Chrome Web Store download exceeds the ${maxBytes}-byte limit`);
+      }
+      fs.writeFileSync(fd, toBuffer(item.value));
+    }
+    fs.closeSync(fd);
+    fd = null;
+
+    let header;
+    try {
+      header = parseCrxFileHeader(temporary);
+    } catch (error) {
+      throw new Error(`Chrome Web Store returned an invalid CRX package: ${error.message}`);
+    }
+    fs.renameSync(temporary, destination);
+    completed = true;
+    const finalUrl = typeof response.url === 'string' && response.url ? response.url : url;
+    return { crxPath: destination, version: header.version, finalUrl, bytes: total };
+  } finally {
+    if (reader) {
+      if (readerActive) {
+        try { await reader.cancel(); } catch { /* best effort */ }
+      }
+      try { reader.releaseLock(); } catch { /* best effort */ }
+    }
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* best effort */ }
+    }
+    if (!completed) {
+      try { fs.rmSync(temporary, { force: true }); } catch { /* best effort */ }
+    }
+  }
+}
+
 module.exports = {
   parseExtensionId,
   storeDownloadUrl,
@@ -330,5 +555,7 @@ module.exports = {
   extractZip,
   isSafeZipEntryName,
   installCrxBuffer,
+  installCrxFile,
   downloadCrx,
+  downloadCrxToFile,
 };
