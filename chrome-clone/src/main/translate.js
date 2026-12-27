@@ -21,6 +21,9 @@ const LANGUAGES = [
 ];
 
 const DEFAULT_ENDPOINT = 'https://translate.googleapis.com/translate_a/single';
+const { readBoundedResponseBuffer } = require('./image-utils');
+
+const DEFAULT_TRANSLATE_MAX_BYTES = 4 * 1024 * 1024;
 
 function languageName(code) {
   const match = LANGUAGES.find((item) => item.code === String(code || '').toLowerCase()
@@ -64,6 +67,7 @@ function parseTranslateResponse(raw) {
 }
 
 async function translateText(text, target, options = {}) {
+  const maxBytes = options.maxBytes === undefined ? DEFAULT_TRANSLATE_MAX_BYTES : options.maxBytes;
   const source = String(text == null ? '' : text);
   if (!source.trim()) return { text: source, detected: '' };
   if (!isSupportedLanguage(target)) throw new Error(`Unsupported language: ${target}`);
@@ -75,7 +79,10 @@ async function translateText(text, target, options = {}) {
     headers: { 'User-Agent': options.userAgent || undefined },
   });
   if (!response.ok) throw new Error(`Translate request failed (${response.status})`);
-  const data = await response.json();
+  const buffer = await readBoundedResponseBuffer(response, maxBytes);
+  if (!buffer) throw new Error('Translate response was too large or could not be read.');
+  let data;
+  try { data = JSON.parse(buffer.toString('utf8')); } catch { throw new Error('Translate service returned invalid JSON'); }
   return parseTranslateResponse(data);
 }
 

@@ -52,7 +52,7 @@ test('sendChat posts the request and parses the response', async () => {
   let captured = null;
   const fetchImpl = async (url, init) => {
     captured = { url, init };
-    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'Local reply' } }] }) };
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'Local reply' } }] }), { status: 200 });
   };
   const answer = await ai.sendChat(
     { provider: 'openai', endpoint: 'http://127.0.0.1:9/v1/chat/completions', model: 'mock' },
@@ -66,8 +66,34 @@ test('sendChat posts the request and parses the response', async () => {
   assert.equal(JSON.parse(captured.init.body).messages.at(-1).content, 'ping');
 });
 
+test('sendChat streams with a byte cap and never uses response.json() for oversized bodies', async () => {
+  let jsonCalled = false;
+  let cancelled = false;
+  const payload = JSON.stringify({ choices: [{ message: { content: 'x'.repeat(100) } }] });
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(Buffer.from(payload)); },
+    cancel() { cancelled = true; },
+  });
+  const response = new Response(body, { status: 200 });
+  response.json = async () => {
+    jsonCalled = true;
+    return { choices: [{ message: { content: 'must not be returned' } }] };
+  };
+  await assert.rejects(
+    () => ai.sendChat(
+      { provider: 'openai', endpoint: 'http://127.0.0.1:9/v1/chat/completions', model: 'mock' },
+      [{ role: 'user', content: 'ping' }],
+      'test-key',
+      { fetchImpl: async () => response, maxBytes: 64 },
+    ),
+    /too large|could not be read/i,
+  );
+  assert.equal(jsonCalled, false, 'response.json() must not allocate an unbounded body');
+  assert.equal(cancelled, true, 'the oversized response body is cancelled');
+});
+
 test('sendChat reports HTTP and network failures', async () => {
-  const failing = async () => ({ ok: false, status: 401, json: async () => ({ error: { message: 'invalid api key' } }) });
+  const failing = async () => new Response(JSON.stringify({ error: { message: 'invalid api key' } }), { status: 401 });
   await assert.rejects(
     () => ai.sendChat({ provider: 'gemini' }, [{ role: 'user', content: 'x' }], 'k', { fetchImpl: failing }),
     /invalid api key/

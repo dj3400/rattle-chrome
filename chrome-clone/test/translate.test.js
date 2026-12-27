@@ -37,13 +37,13 @@ test('translateText uses injected fetch and validates response', async () => {
   let requested = '';
   const fetchImpl = async (url) => {
     requested = url;
-    return { ok: true, status: 200, json: async () => [[['Bonjour', 'Hello', null]], null, 'en'] };
+    return new Response(JSON.stringify([[['Bonjour', 'Hello', null]], null, 'en']), { status: 200 });
   };
   const result = await translate.translateText('Hello', 'fr', { fetchImpl, endpoint: 'http://mock/translate' });
   assert.equal(result.text, 'Bonjour');
   assert.match(requested, /tl=fr/);
   await assert.rejects(() => translate.translateText('Hello', 'zz', { fetchImpl }), /Unsupported language/);
-  const failing = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  const failing = async () => new Response('{}', { status: 503 });
   await assert.rejects(() => translate.translateText('Hello', 'fr', { fetchImpl: failing }), /failed \(503\)/);
 });
 
@@ -58,7 +58,7 @@ test('translateTexts preserves order and limits concurrency', async () => {
     const q = new URL(url).searchParams.get('q');
     await new Promise((resolve) => setTimeout(resolve, 5));
     active -= 1;
-    return { ok: true, status: 200, json: async () => [[[`[${q}]`, q, null]]] };
+    return new Response(JSON.stringify([[[`[${q}]`, q, null]]]), { status: 200 });
   };
   const out = await translate.translateTexts(['a', 'b', 'c', 'd', 'e'], 'es', {
     fetchImpl,
@@ -70,7 +70,32 @@ test('translateTexts preserves order and limits concurrency', async () => {
   assert.ok(peak <= 2);
 });
 
+test('translateText streams with a byte cap and never uses response.json() for oversized bodies', async () => {
+  let jsonCalled = false;
+  let cancelled = false;
+  const payload = JSON.stringify([[[['x'.repeat(100), 'x', null]]]]);
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(Buffer.from(payload)); },
+    cancel() { cancelled = true; },
+  });
+  const response = new Response(body, { status: 200 });
+  response.json = async () => {
+    jsonCalled = true;
+    return [[['must not be returned', 'x', null]]];
+  };
+  await assert.rejects(
+    () => translate.translateText('Hello', 'fr', {
+      fetchImpl: async () => response,
+      endpoint: 'http://mock/translate',
+      maxBytes: 64,
+    }),
+    /too large|could not be read/i,
+  );
+  assert.equal(jsonCalled, false, 'response.json() must not allocate an unbounded body');
+  assert.equal(cancelled, true, 'the oversized response body is cancelled');
+});
+
 test('translateTexts fails cleanly when a request fails', async () => {
-  const fetchImpl = async () => ({ ok: false, status: 500, json: async () => ({}) });
+  const fetchImpl = async () => new Response('{}', { status: 500 });
   await assert.rejects(() => translate.translateTexts(['a', 'b'], 'es', { fetchImpl, endpoint: 'http://mock/t' }), /500/);
 });

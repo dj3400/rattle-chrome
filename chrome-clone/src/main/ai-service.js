@@ -8,6 +8,9 @@ const GEMINI_DEFAULT_MODEL = 'gemini-2.5-flash';
 const OPENAI_DEFAULT_MODEL = 'gpt-4o-mini';
 const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 const OPENAI_ENDPOINT = 'https://api.openai.com/v1/chat/completions';
+const { readBoundedResponseBuffer } = require('./image-utils');
+
+const DEFAULT_AI_MAX_BYTES = 4 * 1024 * 1024;
 
 const DEFAULT_CONFIG = {
   provider: 'gemini',
@@ -121,6 +124,7 @@ function parseAiResponse(provider, data) {
 }
 
 async function sendChat(config, messages, apiKey, options = {}) {
+  const maxBytes = options.maxBytes === undefined ? DEFAULT_AI_MAX_BYTES : options.maxBytes;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const request = buildChatRequest(config, messages, apiKey, options);
   const response = await fetchImpl(request.url, {
@@ -129,12 +133,16 @@ async function sendChat(config, messages, apiKey, options = {}) {
     body: JSON.stringify(request.body),
     signal: AbortSignal.timeout(options.timeoutMs || 60000),
   });
+  const buffer = await readBoundedResponseBuffer(response, maxBytes);
   let data = null;
-  try { data = await response.json(); } catch { data = null; }
+  if (buffer) {
+    try { data = JSON.parse(buffer.toString('utf8')); } catch { data = null; }
+  }
   if (!response.ok) {
     const detail = data && data.error && (data.error.message || data.error.status);
     throw new Error(detail || `AI request failed (${response.status})`);
   }
+  if (!buffer) throw new Error('AI response was too large or could not be read.');
   return parseAiResponse(request.provider, data);
 }
 
