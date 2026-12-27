@@ -1428,14 +1428,28 @@ async function main() {
       manifest_version: 3,
       name: 'Rattle No Cookie Smoke',
       version: '1.0',
-      permissions: ['tabs', 'declarativeNetRequest'],
+      permissions: ['declarativeNetRequest'],
       background: { service_worker: 'sw.js' },
       declarative_net_request: {
         rule_resources: [{ id: 'no_cookie_static', enabled: true, path: 'rules.json' }],
       },
     }, null, 2));
     fs.writeFileSync(path.join(noCookieExtDir, 'rules.json'), '[]');
-    fs.writeFileSync(path.join(noCookieExtDir, 'sw.js'), '// Unauthorized cookie permission probe fixture.\n');
+    fs.writeFileSync(path.join(noCookieExtDir, 'sw.js'), `
+      const unauthorizedUpdates = [];
+      chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        if (unauthorizedUpdates.length < 20) {
+          unauthorizedUpdates.push({
+            tabId,
+            changeKeys: Object.keys(changeInfo).sort(),
+            tabKeys: Object.keys(tab).sort(),
+            changeInfo,
+            tab,
+          });
+        }
+      });
+      globalThis.__unauthorizedTabUpdates = () => unauthorizedUpdates.splice(0);
+    `);
     const activeTabExtDir = path.join(PROFILE_DIR, 'extensions', 'active-tab-smoke');
     fs.mkdirSync(activeTabExtDir, { recursive: true });
     fs.writeFileSync(path.join(activeTabExtDir, 'manifest.json'), JSON.stringify({
@@ -1617,9 +1631,28 @@ async function main() {
       assert(unauthorizedDownloads.error && /downloads.*permission/i.test(unauthorizedDownloads.error), `direct downloads bridge call is denied: ${JSON.stringify(unauthorizedDownloads)}`);
       ok('extension downloads API requires the downloads permission; filtered event delivery is unit-tested');
 
+      const unauthorizedTabs = await noCookieWorker.evaluate(`(async () => {
+        const tabs = await chrome.tabs.query({});
+        if (!tabs.length) throw new Error('No tab available');
+        const target = tabs[0];
+        const unauthorizedQueries = [target];
+        globalThis.__unauthorizedTabUpdates();
+        await chrome.tabs.update(target.id, { url: 'about:blank' });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const updates = globalThis.__unauthorizedTabUpdates();
+        const filteredUrlCount = (await chrome.tabs.query({ url: 'https://example.com/*' })).length;
+        return { tabs: unauthorizedQueries, updates, filteredUrlCount };
+      })()`);
+      const sensitiveTabKeys = ['title', 'url', 'pendingUrl', 'favIconUrl'];
+      assert(!unauthorizedTabs.error && unauthorizedTabs.tabs.length === 1 && unauthorizedTabs.filteredUrlCount === 0, `tab query did not run correctly: ${JSON.stringify(unauthorizedTabs)}`);
+      assert(sensitiveTabKeys.every((key) => !Object.prototype.hasOwnProperty.call(unauthorizedTabs.tabs[0], key)), `sensitive tab metadata was exposed: ${JSON.stringify(unauthorizedTabs.tabs[0])}`);
+      assert(unauthorizedTabs.updates.some((event) => event.tabId === unauthorizedTabs.tabs[0].id), 'targeted navigation update event was not observed');
+      assert(unauthorizedTabs.updates.every((event) => sensitiveTabKeys.every((key) => !Object.prototype.hasOwnProperty.call(event.changeInfo, key) && !Object.prototype.hasOwnProperty.call(event.tab, key))), `sensitive tab update metadata was exposed: ${JSON.stringify(unauthorizedTabs.updates)}`);
+      ok('extension tab queries and update events omit sensitive metadata without tabs, host, or activeTab permission');
+
       const unauthorizedCapture = await noCookieWorker.evaluate(`(async () => {
         const tabs = await chrome.tabs.query({});
-        const target = tabs.find((tab) => /^https?:/i.test(tab.url || ''));
+        const target = tabs.find((tab) => /^https?:/i.test(tab.url || '')) || tabs[0];
         if (target) await chrome.tabs.update(target.id, { active: true });
         await new Promise((resolve) => setTimeout(resolve, 500));
         try {
