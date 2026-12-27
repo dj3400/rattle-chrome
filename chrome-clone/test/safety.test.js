@@ -61,6 +61,9 @@ test('threat list persists, reloads and survives corrupt files', () => {
     assert.ok(safety.classifyUrl('http://phish.example/login', loaded.index));
     fs.writeFileSync(file, '{corrupt', 'utf8');
     assert.equal(safety.loadThreatList(file).urls.length, 0);
+    const oversized = path.join(dir, 'oversized.json');
+    fs.writeFileSync(oversized, JSON.stringify({ urls: ['http://a.example/x'] }), 'utf8');
+    assert.equal(safety.loadThreatList(oversized, 16).urls.length, 0, 'oversized cache files are rejected before reading');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -75,8 +78,27 @@ test('shouldRefresh enforces max age and handles clock skew', () => {
 });
 
 test('fetchThreatFeed parses a feed response and rejects HTTP errors', async () => {
-  const okFetch = async () => ({ ok: true, status: 200, text: async () => 'http://a.example/x\nhttps://b.example/y\n' });
+  const okFetch = async () => new Response('http://a.example/x\nhttps://b.example/y\n', { status: 200 });
   assert.deepEqual(await safety.fetchThreatFeed({ fetchImpl: okFetch }), ['http://a.example/x', 'https://b.example/y']);
   const badFetch = async () => ({ ok: false, status: 503, text: async () => '' });
   await assert.rejects(() => safety.fetchThreatFeed({ fetchImpl: badFetch }), /failed \(503\)/);
+});
+
+test('fetchThreatFeed streams with a byte cap and never buffers the whole response', async () => {
+  let textCalled = false;
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from('http://a.example/'.padEnd(64, 'x')));
+    },
+    cancel() { cancelled = true; },
+  });
+  const response = new Response(body, { status: 200 });
+  response.text = async () => { textCalled = true; return 'http://a.example/x'; };
+  await assert.rejects(
+    () => safety.fetchThreatFeed({ fetchImpl: async () => response, maxBytes: 32 }),
+    /too large|could not be read/i,
+  );
+  assert.equal(textCalled, false, 'response.text() must not allocate an unbounded body');
+  assert.equal(cancelled, true, 'the oversized response body is cancelled');
 });

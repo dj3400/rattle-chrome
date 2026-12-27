@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { readBoundedResponseBuffer } = require('./image-utils');
 
 function normalizeVersion(value) {
   return String(value || '').trim().replace(/^v/i, '');
@@ -62,7 +63,9 @@ function parseFeed(json) {
   };
 }
 
-async function checkForUpdate({ feedUrl, currentVersion, fetchImpl = globalThis.fetch, timeoutMs = 10000 }) {
+const DEFAULT_UPDATE_FEED_MAX_BYTES = 1024 * 1024;
+
+async function checkForUpdate({ feedUrl, currentVersion, fetchImpl = globalThis.fetch, timeoutMs = 10000, maxBytes = DEFAULT_UPDATE_FEED_MAX_BYTES }) {
   if (!feedUrl) {
     return { configured: false, available: false, currentVersion: normalizeVersion(currentVersion), version: '', url: '', sha256: '', notes: '' };
   }
@@ -71,8 +74,10 @@ async function checkForUpdate({ feedUrl, currentVersion, fetchImpl = globalThis.
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) throw new Error(`Update server returned HTTP ${response.status}.`);
+  const buffer = await readBoundedResponseBuffer(response, maxBytes);
+  if (!buffer) throw new Error('Update feed was too large or could not be read.');
   let data;
-  try { data = await response.json(); } catch { throw new Error('Update feed is not valid JSON.'); }
+  try { data = JSON.parse(buffer.toString('utf8')); } catch { throw new Error('Update feed is not valid JSON.'); }
   const feed = parseFeed(data);
   const current = normalizeVersion(currentVersion);
   const available = compareVersions(feed.version, current) > 0;

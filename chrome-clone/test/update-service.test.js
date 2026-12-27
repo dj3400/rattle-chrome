@@ -136,6 +136,30 @@ test('downloadUpdate streams with a hard byte cap and cleans temporary files', a
 test('checkForUpdate surfaces HTTP and JSON errors', async () => {
   const badStatus = async () => ({ ok: false, status: 500, json: async () => ({}) });
   await assert.rejects(() => update.checkForUpdate({ feedUrl: 'http://x/feed', currentVersion: '0.1.0', fetchImpl: badStatus }), /HTTP 500/);
-  const badJson = async () => ({ ok: true, status: 200, json: async () => { throw new Error('bad'); } });
+  const badJson = async () => new Response('{bad', { status: 200 });
   await assert.rejects(() => update.checkForUpdate({ feedUrl: 'http://x/feed', currentVersion: '0.1.0', fetchImpl: badJson }), /not valid JSON/);
+});
+
+test('checkForUpdate streams feeds with a byte cap and never uses response.json()', async () => {
+  let jsonCalled = false;
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from(JSON.stringify({ version: '0.1.0' }).padEnd(64, ' ')));
+    },
+    cancel() { cancelled = true; },
+  });
+  const response = new Response(body, { status: 200 });
+  response.json = async () => { jsonCalled = true; return { version: '0.1.0' }; };
+  await assert.rejects(
+    () => update.checkForUpdate({
+      feedUrl: 'http://x/feed',
+      currentVersion: '0.1.0',
+      fetchImpl: async () => response,
+      maxBytes: 32,
+    }),
+    /too large|could not be read/i,
+  );
+  assert.equal(jsonCalled, false, 'response.json() must not allocate an unbounded body');
+  assert.equal(cancelled, true, 'the oversized response body is cancelled');
 });

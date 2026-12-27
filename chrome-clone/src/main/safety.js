@@ -9,6 +9,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { readBoundedResponseBuffer, readFileWithinLimit } = require('./image-utils');
 
 const FEED_URL = 'https://openphish.com/feed.txt';
 const FEED_MAX_AGE_MS = 12 * 60 * 60 * 1000;
@@ -83,11 +84,13 @@ function emptyThreatList() {
   return { updatedAt: 0, source: '', urls: [], index: buildThreatIndex([]) };
 }
 
-function loadThreatList(filePath) {
+function loadThreatList(filePath, maxBytes = MAX_FEED_BYTES) {
   const empty = emptyThreatList();
   try {
     if (!filePath || !fs.existsSync(filePath)) return empty;
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const raw = readFileWithinLimit(filePath, maxBytes);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw.toString('utf8'));
     const urls = Array.isArray(parsed.urls)
       ? parsed.urls.map(normalizeMatchUrl).filter(Boolean).slice(0, MAX_FEED_ENTRIES)
       : [];
@@ -135,16 +138,15 @@ function shouldRefresh(meta, now = Date.now(), maxAgeMs = FEED_MAX_AGE_MS) {
 async function fetchThreatFeed(options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const url = options.url || FEED_URL;
+  const maxBytes = options.maxBytes === undefined ? MAX_FEED_BYTES : options.maxBytes;
   const response = await fetchImpl(url, {
     signal: AbortSignal.timeout(options.timeoutMs || 10000),
     headers: { 'User-Agent': options.userAgent || undefined },
   });
   if (!response.ok) throw new Error(`Safe Browsing feed request failed (${response.status})`);
-  const text = await response.text();
-  if (typeof text === 'string' && text.length > MAX_FEED_BYTES) {
-    throw new Error('Safe Browsing feed was too large');
-  }
-  return parseThreatFeed(text);
+  const buffer = await readBoundedResponseBuffer(response, maxBytes);
+  if (!buffer) throw new Error('Safe Browsing feed was too large or could not be read.');
+  return parseThreatFeed(buffer.toString('utf8'));
 }
 
 module.exports = {
