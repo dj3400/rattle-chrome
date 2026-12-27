@@ -1352,6 +1352,29 @@ async function main() {
         reportDownload({ type: 'extension-download', id, items });
         const icon = await chrome.downloads.getFileIcon(id, { size: 'small' });
         reportDownload({ type: 'extension-file-icon', id, icon });
+        const safeItem = items[0];
+        const filenameMatches = await chrome.downloads.search({ filename: safeItem.filename });
+        const urlMatches = await chrome.downloads.search({ url: safeItem.url });
+        const termMatches = await chrome.downloads.search({ query: ['EXTENSION-SMOKE', '-extension-danger'] });
+        const allMatches = await chrome.downloads.search({ limit: 0 });
+        const sortedMatches = await chrome.downloads.search({ orderBy: ['-startTime'], limit: 1 });
+        reportDownload({
+          type: 'extension-download-query',
+          id,
+          filenameIds: filenameMatches.map((item) => item.id),
+          urlIds: urlMatches.map((item) => item.id),
+          termIds: termMatches.map((item) => item.id),
+          allCount: allMatches.length,
+          sortedIds: sortedMatches.map((item) => item.id),
+        });
+        const erased = await chrome.downloads.erase({ state: 'complete', orderBy: ['-startTime'], limit: 1 });
+        const remainingAfterErase = await chrome.downloads.search({ filename: safeItem.filename, limit: 0 });
+        reportDownload({
+          type: 'extension-download-erased',
+          id,
+          erased,
+          remaining: remainingAfterErase.map((item) => item.id),
+        });
         const dangerId = await chrome.downloads.download({
           url: 'http://127.0.0.1:${sitePort}/dangerous',
           filename: 'extension-danger.exe',
@@ -1428,6 +1451,22 @@ async function main() {
       const extensionIconEvent = extensionEvents.find((event) => event.type === 'extension-file-icon');
       assert(typeof extensionIconEvent.icon === 'string' && extensionIconEvent.icon.startsWith('data:image/'), 'getFileIcon returns a native image data URL');
       ok('extension downloads API returns file icons');
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-download-query'), { label: 'extension download query results', timeout: 15000 });
+      const extensionQueryEvent = extensionEvents.find((event) => event.type === 'extension-download-query');
+      assertEqual(JSON.stringify(extensionQueryEvent.filenameIds), JSON.stringify([extensionDownloadEvent.id]), 'filename query filters to the absolute path');
+      assertEqual(JSON.stringify(extensionQueryEvent.urlIds), JSON.stringify([extensionDownloadEvent.id]), 'URL query filters to the original URL');
+      assertEqual(JSON.stringify(extensionQueryEvent.termIds), JSON.stringify([extensionDownloadEvent.id]), 'term query applies positive and negative terms');
+      assert(extensionQueryEvent.allCount >= 2, 'limit zero returns all matching downloads');
+      assertEqual(JSON.stringify(extensionQueryEvent.sortedIds), JSON.stringify([extensionDownloadEvent.id]), 'descending startTime ordering and limit are applied');
+      ok('extension downloads search supports path, URL, terms, ordering, and unlimited pagination');
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-download-erased'), { label: 'extension download erase results', timeout: 15000 });
+      const extensionEraseEvent = extensionEvents.find((event) => event.type === 'extension-download-erased');
+      assertEqual(JSON.stringify(extensionEraseEvent.erased), JSON.stringify([extensionDownloadEvent.id]), 'erase applies query ordering and limit');
+      assertEqual(JSON.stringify(extensionEraseEvent.remaining), JSON.stringify([]), 'erased download is removed from subsequent searches');
+      assert(fs.existsSync(extensionDownloadPath), 'erase retains the downloaded file');
+      ok('extension downloads erase uses the full ordered query without deleting files');
 
       await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-danger-accepted' || event.type === 'extension-download-error'), { label: 'extension dangerous download decision', timeout: 15000 });
       const extensionDangerEvent = extensionEvents.find((event) => event.type === 'extension-danger-accepted' || event.type === 'extension-download-error');

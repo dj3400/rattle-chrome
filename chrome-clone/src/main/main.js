@@ -919,6 +919,114 @@ function extensionDownloadItem(record) {
   };
 }
 
+function extensionDownloadPathKey(value) {
+  const normalized = path.normalize(String(value || ''));
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function extensionDownloadTime(value) {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extensionDownloadMatchesQuery(item, query = {}, record = null) {
+  const q = query && typeof query === 'object' ? query : {};
+  if (q.id != null) {
+    const numeric = Number(q.id);
+    const matches = Number.isFinite(numeric) ? item.id === numeric : false;
+    if (!matches && !(record && String(record.id) === String(q.id))) return false;
+  }
+  if (q.filename != null && extensionDownloadPathKey(item.filename) !== extensionDownloadPathKey(q.filename)) return false;
+  if (q.url != null && item.url !== String(q.url)) return false;
+  if (q.finalUrl != null && item.finalUrl !== String(q.finalUrl)) return false;
+  if (q.state != null && item.state !== q.state) return false;
+  if (q.danger != null && item.danger !== q.danger) return false;
+  if (q.mime != null && item.mime !== String(q.mime)) return false;
+  if (q.byExtensionId != null && item.byExtensionId !== String(q.byExtensionId)) return false;
+  if (q.byExtensionName != null && item.byExtensionName !== String(q.byExtensionName)) return false;
+  if (q.exists != null && item.exists !== Boolean(q.exists)) return false;
+  if (q.startTime != null) {
+    const actual = extensionDownloadTime(item.startTime);
+    const expected = extensionDownloadTime(q.startTime);
+    if (actual == null || expected == null || actual !== expected) return false;
+  }
+  if (q.endTime != null) {
+    const actual = extensionDownloadTime(item.endTime);
+    const expected = extensionDownloadTime(q.endTime);
+    if (actual == null || expected == null || actual !== expected) return false;
+  }
+  const inRange = (actualValue, boundValue, direction) => {
+    if (boundValue == null) return true;
+    const actual = extensionDownloadTime(actualValue);
+    const bound = extensionDownloadTime(boundValue);
+    if (actual == null || bound == null) return false;
+    return direction === 'after' ? actual > bound : actual < bound;
+  };
+  if (!inRange(item.startTime, q.startedAfter, 'after')
+    || !inRange(item.startTime, q.startedBefore, 'before')
+    || !inRange(item.endTime, q.endedAfter, 'after')
+    || !inRange(item.endTime, q.endedBefore, 'before')) return false;
+  if (q.totalBytes != null && Number(item.totalBytes) !== Number(q.totalBytes)) return false;
+  if (q.totalBytesGreater != null && !(Number(item.totalBytes) > Number(q.totalBytesGreater))) return false;
+  if (q.totalBytesLess != null && !(Number(item.totalBytes) < Number(q.totalBytesLess))) return false;
+  if (q.bytesReceived != null && Number(item.receivedBytes) !== Number(q.bytesReceived)) return false;
+  const regexMatches = (pattern, value) => {
+    if (pattern == null) return true;
+    try { return new RegExp(String(pattern)).test(String(value || '')); } catch { return false; }
+  };
+  if (!regexMatches(q.filenameRegex, item.filename)
+    || !regexMatches(q.urlRegex, item.url)
+    || !regexMatches(q.finalUrlRegex, item.finalUrl)) return false;
+  if (Array.isArray(q.query)) {
+    const haystack = [item.filename, item.url, item.finalUrl].filter(Boolean).join('\n').toLowerCase();
+    for (const rawTerm of q.query) {
+      const term = String(rawTerm).toLowerCase();
+      if (!term) continue;
+      const negative = term[0] === '-';
+      const needle = negative ? term.slice(1) : term;
+      if (!needle) continue;
+      const found = haystack.includes(needle);
+      if (negative ? found : !found) return false;
+    }
+  }
+  return true;
+}
+
+function sortExtensionDownloadItems(items, orderBy) {
+  if (!Array.isArray(orderBy) || !orderBy.length) return items;
+  const specs = orderBy.map((value) => String(value)).filter(Boolean).map((value) => ({
+    key: value[0] === '-' ? value.slice(1) : value,
+    descending: value[0] === '-',
+  }));
+  return items.map((item, index) => ({ item, index })).sort((a, b) => {
+    for (const spec of specs) {
+      const left = a.item[spec.key];
+      const right = b.item[spec.key];
+      let comparison = 0;
+      if (left == null && right != null) comparison = 1;
+      else if (left != null && right == null) comparison = -1;
+      else if (left != null && right != null) {
+        comparison = typeof left === 'number' && typeof right === 'number'
+          ? left - right
+          : String(left).localeCompare(String(right), undefined, { numeric: true, sensitivity: 'base' });
+      }
+      if (comparison) return spec.descending ? -comparison : comparison;
+    }
+    return a.index - b.index;
+  }).map((entry) => entry.item);
+}
+
+function queryExtensionDownloads(data, query = {}) {
+  const q = query && typeof query === 'object' ? query : {};
+  const entries = data.map((record) => ({ record, item: extensionDownloadItem(record) }));
+  let items = entries.filter((entry) => extensionDownloadMatchesQuery(entry.item, q, entry.record)).map((entry) => entry.item);
+  items = sortExtensionDownloadItems(items, q.orderBy);
+  const rawLimit = q.limit == null ? 1000 : Number(q.limit);
+  if (!Number.isFinite(rawLimit) || rawLimit < 0) throw new Error('Invalid download query limit');
+  const limit = Math.trunc(rawLimit);
+  return limit > 0 ? items.slice(0, limit) : items;
+}
+
 function extensionDownloadDeltaKey(key) {
   if (key === 'receivedBytes') return 'bytesReceived';
   if (key === 'filename' || key === 'path') return 'file';
@@ -1580,14 +1688,7 @@ function buildExtensionWorkerHandlers() {
     'downloads.download': (runtimeId, options = {}) => startExtensionDownload(runtimeId, options),
     'downloads.search': (_runtimeId, query = {}) => {
       const data = store && store.data && store.data.downloads ? store.data.downloads : [];
-      let list = data.slice();
-      if (query && query.id != null) {
-        const recordId = resolveExtensionDownloadRecordId(query.id);
-        list = list.filter((entry) => entry.id === recordId);
-      }
-      if (query && query.state) list = list.filter((entry) => extensionDownloadChromeState(entry.state) === query.state);
-      if (query && typeof query.limit === 'number') list = list.slice(0, Math.max(0, query.limit));
-      return list.map(extensionDownloadItem);
+      return queryExtensionDownloads(data, query);
     },
     'downloads.cancel': (_runtimeId, id) => {
       const record = findRecord(id);
@@ -1623,16 +1724,14 @@ function buildExtensionWorkerHandlers() {
     },
     'downloads.erase': (_runtimeId, query = {}) => {
       const data = store && store.data && store.data.downloads ? store.data.downloads : [];
+      const items = queryExtensionDownloads(data, query);
       const erased = [];
-      for (const entry of data.slice()) {
-        if (query && query.id != null) {
-          const recordId = resolveExtensionDownloadRecordId(query.id);
-          if (entry.id !== recordId) continue;
-        }
-        if (query && query.state && extensionDownloadChromeState(entry.state) !== query.state) continue;
-        if (entry.state === 'progressing') continue;
+      for (const item of items) {
+        const recordId = resolveExtensionDownloadRecordId(item.id);
+        const entry = data.find((candidate) => String(candidate.id) === String(recordId));
+        if (!entry || entry.state === 'progressing') continue;
         emitExtensionDownloadErased(entry);
-        erased.push(extensionDownloadId(entry.id));
+        erased.push(item.id);
         if (store) store.removeDownload(entry.id);
       }
       return erased;
