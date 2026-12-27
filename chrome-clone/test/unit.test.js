@@ -27,6 +27,7 @@ const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
 const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
+const { registerDefaultProtocols } = require('../src/main/default-browser');
 
 test('evaluateExpression powers the omnibox calculator entity', () => {
   assert.equal(evaluateExpression('2+2'), '4');
@@ -715,4 +716,27 @@ test('store: corrupt profile files fall back to defaults', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('default browser protocol registration handles development and packaged Windows apps', () => {
+  const calls = [];
+  const app = { setAsDefaultProtocolClient: (...args) => { calls.push(args); return true; } };
+  registerDefaultProtocols(app, {
+    platform: 'win32', executablePath: 'C:\\Browser\\electron.exe', defaultApp: true, appRoot: 'C:\\Browser\\app',
+  });
+  assert.deepEqual(calls, [
+    ['http', 'C:\\Browser\\electron.exe', ['C:\\Browser\\app']],
+    ['https', 'C:\\Browser\\electron.exe', ['C:\\Browser\\app']],
+  ]);
+  calls.length = 0;
+  registerDefaultProtocols(app, {
+    platform: 'win32', executablePath: 'C:\\Browser\\Rattle Chrome.exe', defaultApp: false, appRoot: 'C:\\Browser\\app',
+  });
+  assert.deepEqual(calls, [
+    ['http', 'C:\\Browser\\Rattle Chrome.exe', []],
+    ['https', 'C:\\Browser\\Rattle Chrome.exe', []],
+  ]);
+  calls.length = 0;
+  registerDefaultProtocols(app, { platform: 'linux', executablePath: '/opt/rattle' });
+  assert.deepEqual(calls, [['http'], ['https']]);
 });

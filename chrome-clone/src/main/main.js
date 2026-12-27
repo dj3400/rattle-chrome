@@ -33,6 +33,7 @@ const safetyTools = require('./safety');
 const { PasswordVault } = require('./password-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
+const { registerDefaultProtocols } = require('./default-browser');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -6988,8 +6989,10 @@ class BrowserWindowController {
       }
       case 'system.make-default': {
         try {
-          app.setAsDefaultProtocolClient('http');
-          app.setAsDefaultProtocolClient('https');
+          registerDefaultProtocols(app, { appRoot: APP_ROOT });
+          // Registration can change the OS result immediately; do not return
+          // the previous cached "not default" status to the Settings page.
+          defaultBrowserCheckedAt = 0;
           if (process.platform === 'win32') {
             await shell.openExternal('ms-settings:defaultapps');
           }
