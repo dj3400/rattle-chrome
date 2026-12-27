@@ -40,6 +40,7 @@
     title.type = 'button';
     title.title = entry.url;
     title.dataset.historyUrl = entry.url;
+    P.bindMiddleClick(title, entry.url);
     main.appendChild(title);
     let hostPath;
     try { const u = new URL(entry.url); hostPath = u.hostname + (u.pathname && u.pathname !== '/' ? u.pathname : ''); } catch { hostPath = entry.url; }

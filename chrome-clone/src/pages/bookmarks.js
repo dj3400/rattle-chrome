@@ -185,6 +185,7 @@
     title.type = 'button';
     title.title = bookmark.url;
     title.addEventListener('click', () => bridge.openUrl(bookmark.url));
+    P.bindMiddleClick(title, bookmark.url);
     main.appendChild(title);
     const subtitle = q ? `${folderPath} · ${bookmark.url}` : bookmark.url;
     main.appendChild(P.el('div', 'row-sub', subtitle));

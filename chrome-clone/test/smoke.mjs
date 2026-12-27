@@ -356,6 +356,35 @@ async function navigateViaOmnibox(shell, text) {
   await pressEnterInOmnibox(shell);
 }
 
+async function verifyMiddleClickBackground(shell, page, selector, expectedUrl, label) {
+  const before = await shell.evaluate(`(() => ({
+    count: document.querySelectorAll('.tab').length,
+    ids: [...document.querySelectorAll('.tab')].map((node) => node.dataset.id),
+    active: document.querySelector('.tab.active')?.dataset.id,
+  }))()`);
+  const dispatched = await page.evaluate(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    if (!element) return false;
+    element.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  assert(dispatched, `${label}: target exists`);
+  await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === before.count + 1, { label: `${label}: new tab`, timeout: 5000 });
+  const after = await shell.evaluate(`(() => ({
+    ids: [...document.querySelectorAll('.tab')].map((node) => node.dataset.id),
+    active: document.querySelector('.tab.active')?.dataset.id,
+  }))()`);
+  assertEqual(after.active, before.active, `${label}: original tab remains active`);
+  const id = after.ids.find((tabId) => !before.ids.includes(tabId));
+  assert(id, `${label}: distinct tab created`);
+  const tabSelector = `.tab[data-id=${JSON.stringify(id)}]`;
+  await waitFor(async () => (await shell.evaluate(`document.querySelector(${JSON.stringify(tabSelector)})?.dataset.url`)) === expectedUrl, { label: `${label}: URL`, timeout: 5000 });
+  await shell.evaluate(`window.browserAPI.command({ type: 'tab:close', id: ${JSON.stringify(id)} }); true`);
+  await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === before.count, { label: `${label}: cleanup`, timeout: 5000 });
+  assertEqual(await shell.evaluate(`document.querySelector('.tab.active')?.dataset.id`), before.active, `${label}: original tab active after cleanup`);
+  ok(label);
+}
+
 async function shellTabTitles(shell) {
   return shell.evaluate(`[...document.querySelectorAll('.tab')].map((tab) => ({
     title: tab.querySelector('.tab-title')?.textContent || '',
@@ -525,6 +554,10 @@ async function main() {
     await waitFor(async () => (await shell.evaluate(`document.querySelectorAll('.tab').length`)) === 1, { label: 'temporary background tab closed' });
     assertEqual(await shell.evaluate(`document.querySelector('.tab.active')?.dataset.id`), beforeMiddleClick.active, 'original New Tab remains active after cleanup');
     ok('Middle-click opens a New Tab shortcut in a background tab');
+    await verifyMiddleClickBackground(shell, tab, '#linkGmail', 'https://mail.google.com/', 'New Tab Gmail middle-click opens a background tab');
+    await verifyMiddleClickBackground(shell, tab, '#linkImages', 'https://images.google.com/', 'New Tab Images middle-click opens a background tab');
+    await tab.evaluate(`document.querySelector('#appsBtn').click(); true`);
+    await verifyMiddleClickBackground(shell, tab, '.app-tile[data-url="https://maps.google.com/"]', 'https://maps.google.com/', 'New Tab app tile middle-click opens a background tab');
 
     // Add-shortcut dialog validation (page-level fix from the audit).
     await tab.evaluate(`(() => {
@@ -613,6 +646,7 @@ async function main() {
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#omniboxInput').value`)) === 'chrome://history/', { label: 'omnibox shows chrome://history/' });
     ok('Ctrl+H shortcut', historyTitles.join(', '));
     await screenshot(history, 'smoke-history.png');
+    await verifyMiddleClickBackground(shell, history, `[data-history-url=${JSON.stringify(siteUrl)}]`, siteUrl, 'History middle-click opens a background tab');
 
     // ------------------------------------------------------------------
     console.log('5. Omnibox resolution of a bare host:port URL, then Back/Forward buttons');
@@ -656,6 +690,7 @@ async function main() {
     const bookmarks = track(await connectTarget(bookmarksTarget, 'bookmarks'));
     await waitFor(async () => (await bookmarks.evaluate(`[...document.querySelectorAll('.row-title')].some((node) => node.textContent === 'Smoke Second')`)) === true, { label: 'bookmark listed' });
     ok('bookmark added and listed on chrome://bookmarks');
+    await verifyMiddleClickBackground(shell, bookmarks, '.row-title', `${siteUrl}second`, 'Bookmark middle-click opens a background tab');
     // Add a distinct bookmark through the real manager action. The bookmarked
     // current page also has a history row, so a second URL makes this test
     // exercise mixed-source ranking rather than duplicate-URL precedence.
@@ -696,7 +731,7 @@ async function main() {
     const downloadUrl = `http://127.0.0.1:${sitePort}/download`;
     await focusOmniboxViaShortcut(shell, bookmarks);
     await navigateViaOmnibox(shell, downloadUrl);
-    await waitFor(async () => fs.existsSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt')), { label: 'download file written', timeout: 15000 });
+    await waitFor(async () => fs.existsSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt')) && fs.statSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt')).size === 24576, { label: 'download file fully written', timeout: 15000 });
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#downloadsBtn').hidden`)) === false, { label: 'downloads button appears' });
     const saved = fs.readFileSync(path.join(DOWNLOAD_DIR, 'rattle-smoke.txt'), 'utf8');
     assert(saved.startsWith('rattle download payload'), 'downloaded payload matches');
@@ -725,7 +760,14 @@ async function main() {
     await savePage.evaluate(`document.querySelector('#needle').textContent = 'rendered save marker'; true`);
     await shell.evaluate(`window.browserAPI.command({ type: 'window:save-page' }); true`);
     const savedPagePath = path.join(DOWNLOAD_DIR, 'smoke-page.html');
-    await waitFor(async () => fs.existsSync(savedPagePath), { label: 'rendered page saved', timeout: 15000 });
+    await waitFor(async () => {
+      try {
+        const text = fs.readFileSync(savedPagePath, 'utf8');
+        return text.includes('<title>Smoke Home</title>') && text.includes('rendered save marker');
+      } catch {
+        return false;
+      }
+    }, { label: 'rendered page fully saved', timeout: 15000 });
     const savedPage = fs.readFileSync(savedPagePath, 'utf8');
     assert(savedPage.includes('<title>Smoke Home</title>'), 'saved page retains its title');
     assert(savedPage.includes('rendered save marker'), 'saved page contains the modified DOM');

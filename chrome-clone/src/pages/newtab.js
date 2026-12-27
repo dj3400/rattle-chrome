@@ -118,12 +118,7 @@
       label.textContent = shortcut.title || shortcut.url;
       tile.appendChild(label);
       tile.addEventListener('click', () => openUrl(shortcut.url));
-      tile.addEventListener('auxclick', (event) => {
-        if (event.button === 1) {
-          event.preventDefault();
-          bridge.action('new-tab', { url: shortcut.url, background: true }).catch(() => {});
-        }
-      });
+      P.bindMiddleClick(tile, shortcut.url);
       shortcuts.appendChild(tile);
     }
 
@@ -170,6 +165,8 @@
 
   linkGmail.addEventListener('click', () => openUrl('https://mail.google.com/'));
   linkImages.addEventListener('click', () => openUrl('https://images.google.com/'));
+  P.bindMiddleClick(linkGmail, 'https://mail.google.com/');
+  P.bindMiddleClick(linkImages, 'https://images.google.com/');
 
   appsBtn.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -182,6 +179,15 @@
       setAppsOpen(false);
       openUrl(tile.dataset.url);
     }
+  });
+
+  appsPanel.addEventListener('auxclick', (event) => {
+    if (event.button !== 1) return;
+    const tile = event.target.closest('.app-tile');
+    if (!tile || !tile.dataset.url) return;
+    event.preventDefault();
+    setAppsOpen(false);
+    P.openLink(tile.dataset.url, true);
   });
 
   document.addEventListener('click', (event) => {

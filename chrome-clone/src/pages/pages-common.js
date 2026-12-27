@@ -204,6 +204,23 @@
     };
   }
 
+  function openLink(url, background = false) {
+    const bridge = window.chromeClone;
+    if (!background) {
+      bridge.openUrl(url);
+      return;
+    }
+    bridge.action('new-tab', { url, background: true }).catch(() => {});
+  }
+
+  function bindMiddleClick(element, url) {
+    element.addEventListener('auxclick', (event) => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      openLink(url, true);
+    });
+  }
+
   window.Pages = {
     icon,
     el,
@@ -220,5 +237,7 @@
     dayLabel,
     dayKey,
     debounce,
+    openLink,
+    bindMiddleClick,
   };
 })();
