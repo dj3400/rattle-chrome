@@ -1330,6 +1330,14 @@ async function main() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).catch(() => {});
+    const waitForDownloadState = async (id, state) => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const items = await chrome.downloads.search({ id });
+        if (items[0] && items[0].state === state) return items;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Download ' + id + ' did not reach ' + state);
+    };
     Promise.resolve()
       .then(() => chrome.downloads.download({
         url: 'http://127.0.0.1:${sitePort}/extension-download',
@@ -1341,6 +1349,16 @@ async function main() {
       .then(async (id) => {
         const items = await chrome.downloads.search({ id });
         reportDownload({ type: 'extension-download', id, items });
+        const dangerId = await chrome.downloads.download({
+          url: 'http://127.0.0.1:${sitePort}/dangerous',
+          filename: 'extension-danger.exe',
+          directory: ${JSON.stringify(DOWNLOAD_DIR)},
+          conflictAction: 'uniquify',
+        });
+        await waitForDownloadState(dangerId, 'interrupted');
+        await chrome.downloads.acceptDanger(dangerId);
+        const accepted = await chrome.downloads.search({ id: dangerId });
+        reportDownload({ type: 'extension-danger-accepted', id: dangerId, items: accepted });
       })
       .catch((error) => reportDownload({ type: 'extension-download-error', error: String(error) }));\n`);
     profile.extensions = [{
@@ -1402,6 +1420,15 @@ async function main() {
       }, { label: 'extension download file and headers', timeout: 15000 });
       assert((extensionDownloadEvent.items || []).some((item) => item.id === extensionDownloadEvent.id && String(item.url).includes('/extension-download')), 'returned ID is searchable through chrome.downloads.search');
       ok('extension downloads API starts a real download and returns a searchable ID');
+
+      await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-danger-accepted' || event.type === 'extension-download-error'), { label: 'extension dangerous download decision', timeout: 15000 });
+      const extensionDangerEvent = extensionEvents.find((event) => event.type === 'extension-danger-accepted' || event.type === 'extension-download-error');
+      assertEqual(extensionDangerEvent.type, 'extension-danger-accepted', 'extension acceptDanger API resolves');
+      const extensionDangerItem = (extensionDangerEvent.items || []).find((item) => item.id === extensionDangerEvent.id);
+      assert(extensionDangerItem, 'accepted dangerous download remains searchable');
+      assertEqual(extensionDangerItem.state, 'complete', 'acceptDanger completes the quarantined download');
+      assert(fs.existsSync(path.join(DOWNLOAD_DIR, 'extension-danger.exe')), 'acceptDanger moves the executable into Downloads');
+      ok('extension downloads API accepts quarantined dangerous downloads');
 
       // Declarative Net Request enforcement: the seeded extension's static and
       // dynamic block rules must stop the two blocked scripts while /dnr-ok.js loads.

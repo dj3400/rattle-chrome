@@ -1614,6 +1614,13 @@ function buildExtensionWorkerHandlers() {
       if (record && record.path) { try { await fs.promises.unlink(record.path); } catch { /* ignore */ } }
       return undefined;
     },
+    'downloads.acceptDanger': (_runtimeId, id) => {
+      const record = findRecord(id);
+      if (!record) return undefined;
+      const request = [...pendingDangerousDownloads.values()].find((entry) => entry.record && entry.record.id === record.id);
+      if (request) settleDangerousDownload(request, true);
+      return undefined;
+    },
     'downloads.erase': (_runtimeId, query = {}) => {
       const data = store && store.data && store.data.downloads ? store.data.downloads : [];
       const erased = [];
