@@ -303,6 +303,18 @@ class DnrEngine {
     } catch (error) {
       console.warn('[adblock] could not install request hook:', error && error.message ? error.message : error);
     }
+    try {
+      const completionFilter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] };
+      const clear = (details) => this.clearRequestContext(details);
+      if (typeof session.webRequest.onCompleted === 'function') {
+        session.webRequest.onCompleted(completionFilter, clear);
+      }
+      if (typeof session.webRequest.onErrorOccurred === 'function') {
+        session.webRequest.onErrorOccurred(completionFilter, clear);
+      }
+    } catch (error) {
+      console.warn('[adblock] could not install request cleanup hooks:', error && error.message ? error.message : error);
+    }
   }
 
   scanRunningWorkers() {
@@ -575,6 +587,11 @@ class DnrEngine {
 
   hasModifyRequestRules() { return this.hasModifyRequest; }
   hasModifyResponseRules() { return this.hasModifyResponse; }
+
+  clearRequestContext(details) {
+    const id = details && details.id;
+    if (id != null && id !== '') this.requestContexts.delete(id);
+  }
 
   // Apply declarativeNetRequest modifyHeaders actions to Electron's header
   // objects. Returns true when any operation touched the headers so callers can

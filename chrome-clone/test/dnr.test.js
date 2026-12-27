@@ -13,6 +13,7 @@ const {
   resolveUpgrade,
   ACTION_RANK,
 } = require('../src/main/dnr-filter');
+const { DnrEngine } = require('../src/main/dnr-engine');
 
 function ctx(url, options = {}) {
   return createContext({
@@ -258,6 +259,33 @@ test('modifyHeaders rules compile into a dedicated list and match without affect
   assert.equal(compileRule({ id: 9, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'X-A', operation: 'bogus', value: '1' }] }, condition: { urlFilter: '*' } }), null);
   assert.equal(compileRule({ id: 10, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'X-A', operation: 'set' }] }, condition: { urlFilter: '*' } }), null);
   assert.equal(compileRule({ id: 11, action: { type: 'modifyHeaders', requestHeaders: [{ header: 'X-A', operation: 'remove' }] }, condition: { urlFilter: '*' } }).action, 'modifyHeaders');
+});
+
+test('DNR request contexts are released on completion and errors', () => {
+  const listeners = {};
+  const session = {
+    webRequest: {
+      onBeforeRequest(_filter, callback) { listeners.before = callback; },
+      onCompleted(_filter, callback) { listeners.completed = callback; },
+      onErrorOccurred(_filter, callback) { listeners.error = callback; },
+    },
+    serviceWorkers: { on() {}, getAllRunning() { return {}; } },
+    registerPreloadScript() {},
+  };
+  const engine = new DnrEngine({});
+  engine.install(session);
+  assert.equal(typeof listeners.before, 'function');
+  assert.equal(typeof listeners.completed, 'function');
+  assert.equal(typeof listeners.error, 'function');
+  const first = engine.contextForRequest({ id: 41, url: 'https://example.com/first', resourceType: 'script' });
+  assert.equal(engine.contextForRequest({ id: 41, url: 'https://example.com/first', resourceType: 'script' }), first);
+  assert.equal(engine.requestContexts.size, 1);
+  listeners.completed({ id: 41 });
+  assert.equal(engine.requestContexts.size, 0);
+  engine.contextForRequest({ id: 42, url: 'https://example.com/failed', resourceType: 'script' });
+  assert.equal(engine.requestContexts.size, 1);
+  listeners.error({ id: 42 });
+  assert.equal(engine.requestContexts.size, 0);
 });
 
 test('action precedence ranks allow above redirect and block at equal priority', () => {
