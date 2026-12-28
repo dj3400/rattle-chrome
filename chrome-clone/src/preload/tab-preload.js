@@ -273,10 +273,14 @@ if (/^https?:$/.test(window.location.protocol)) {
   // User-Agent and Client Hints headers) so page-visible and HTTP identities
   // never contradict each other.
   const uaVersionMatch = /Chrome\/([\d.]+)/.exec(navigator.userAgent || '');
-  const chromeFullVersion = (process.versions && process.versions.chrome)
-    || (uaVersionMatch && uaVersionMatch[1])
+  // navigator.userAgent is the spoofed source of truth (main may override the
+  // version); keep every page-visible hint consistent with it.
+  const chromeFullVersion = (uaVersionMatch && uaVersionMatch[1])
+    || (process.versions && process.versions.chrome)
     || '156.0.8078.109';
   const chromeMajorVersion = String(chromeFullVersion).split('.')[0] || '156';
+  // GREASE brand rotates per Chromium major; keep in sync with main.js.
+  const chromeGreaseBrand = Number(chromeMajorVersion) >= 159 ? 'Not/A)Brand' : 'Not:A-Brand';
   let chromePlatformVersion = '15.0.0';
   try {
     const passed = (process.argv || []).find((arg) => /^--rattle-platform-version=/.test(String(arg)));
@@ -296,18 +300,18 @@ if (/^https?:$/.test(window.location.protocol)) {
   } catch { /* ignore */ }
   try {
     contextBridge.executeInMainWorld({
-      func: (uaFullVersion, uaMajorVersion, platformVersion, amazonHost) => {
+      func: (uaFullVersion, uaMajorVersion, platformVersion, amazonHost, greaseBrand) => {
         try {
           // Keep in sync with CHROME_COMPAT_BRANDS in main.js and the GREASE
           // brand the bundled Chromium runtime emits natively ("Not:A-Brand";v="8").
           const brands = [
             { brand: 'Google Chrome', version: uaMajorVersion },
-            { brand: 'Not:A-Brand', version: '8' },
+            { brand: greaseBrand, version: '8' },
             { brand: 'Chromium', version: uaMajorVersion },
           ];
           const fullVersionList = [
             { brand: 'Google Chrome', version: uaFullVersion },
-            { brand: 'Not:A-Brand', version: '8.0.0.0' },
+            { brand: greaseBrand, version: '8.0.0.0' },
             { brand: 'Chromium', version: uaFullVersion },
           ];
           const platform = 'Windows';
@@ -456,7 +460,7 @@ if (/^https?:$/.test(window.location.protocol)) {
           window.chrome = chrome;
         } catch { /* page may have frozen navigator */ }
       },
-      args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion, isAmazonHost],
+      args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion, isAmazonHost, chromeGreaseBrand],
     });
   } catch {
     // executeInMainWorld unavailable: let main.js fall back to injecting on
@@ -693,6 +697,138 @@ function installAmazonCodeSigninHelper () {
   } catch { /* never break page preload */ }
 }
 try { installAmazonCodeSigninHelper(); } catch { /* ignore */ }
+
+// Chrome Web Store install support. The Store's backend serves a
+// "Switch to Chrome to install extensions and themes" banner with "Add to
+// Chrome" disabled because its server-side classification does not recognize
+// the browser as desktop Chrome (measured: UA, Client Hints and headers are
+// byte-identical to real Chrome yet the restriction stays). Rattle installs
+// extensions through its own CRX pipeline, so the page patch re-enables the
+// real flow: hide the banner, enable the button and route the click through
+// the store installer.
+if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\.com$/.test(String(window.location.hostname || ''))) {
+  contextBridge.exposeInMainWorld('__rattleWebStore', {
+    install: (id) => ipcRenderer.invoke('internal:action', { action: 'extensions.install-store', payload: { input: id } }),
+    remove: (id) => ipcRenderer.invoke('internal:action', { action: 'extensions.remove', payload: { id } }),
+    installedIds: () => ipcRenderer.invoke('extensions:installed-ids'),
+  });
+  // Page patch in the main world: hide the "Switch to Chrome" banner, enable
+  // "Add to Chrome" and route clicks through Rattle's CRX installer.
+  try {
+    contextBridge.executeInMainWorld({
+      func: () => {
+        if (window.__rattleStorePatchInstalled) return;
+        window.__rattleStorePatchInstalled = true;
+        const installer = window.__rattleWebStore;
+        if (!installer) return;
+        const detectId = () => {
+          const m = /\/detail\/(?:[^/?#]+\/)?([a-p]{32})(?:[/?#]|$)/i.exec(String(location.pathname || ''));
+          return m ? m[1].toLowerCase() : '';
+        };
+        const BANNER_TEXT = 'Switch to Chrome to install';
+        const hideBanner = () => {
+          if (!document.body) return;
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+          let node;
+          let hidden = 0;
+          while ((node = walker.nextNode())) {
+            const own = [...node.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('');
+            if (!own.includes(BANNER_TEXT)) continue;
+            const bar = node.closest('.xX710b') || node.closest('.Ojy58b') || node.parentElement;
+            if (bar && bar.style.display !== 'none') {
+              bar.style.display = 'none';
+              hidden += 1;
+            }
+            if (hidden >= 3) break;
+          }
+        };
+        const buttonLabel = (button) => String(button.textContent || '').trim();
+        const onClick = (event) => {
+          const button = event.currentTarget;
+          const id = detectId();
+          if (!id) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+          if (button.__rattleBusy) return;
+          if (/^Remove from Chrome$/i.test(buttonLabel(button))) {
+            button.__rattleBusy = true;
+            button.textContent = 'Removing…';
+            Promise.resolve(installer.remove(id)).catch(() => {}).then(() => {
+              button.textContent = 'Add to Chrome';
+              button.__rattleBusy = false;
+            });
+            return;
+          }
+          button.__rattleBusy = true;
+          const previous = button.textContent;
+          button.textContent = 'Installing…';
+          Promise.resolve(installer.install(id)).then((updated) => {
+            if (updated && updated.actionError) {
+              button.textContent = previous;
+              button.title = String(updated.actionError);
+            } else {
+              button.textContent = 'Remove from Chrome';
+              button.title = '';
+            }
+          }).catch(() => {
+            button.textContent = previous;
+          }).then(() => {
+            button.__rattleBusy = false;
+          });
+        };
+        const patchButtons = () => {
+          const buttons = document.querySelectorAll('button, a[role=button]');
+          for (const button of buttons) {
+            const label = buttonLabel(button);
+            if (label !== 'Add to Chrome' && label !== 'Install Chrome') continue;
+            if (button.disabled) button.disabled = false;
+            if (button.getAttribute('aria-disabled')) button.removeAttribute('aria-disabled');
+            if (!button.__rattleStorePatched) {
+              button.__rattleStorePatched = true;
+              button.addEventListener('click', onClick, { capture: true });
+            }
+          }
+        };
+        const syncInstalled = () => {
+          const id = detectId();
+          if (!id) return;
+          Promise.resolve(installer.installedIds()).then((state) => {
+            const ids = (state && state.ids) || [];
+            if (!ids.includes(id)) return;
+            const buttons = document.querySelectorAll('button, a[role=button]');
+            for (const button of buttons) {
+              if (/^Add to Chrome$/i.test(buttonLabel(button))) button.textContent = 'Remove from Chrome';
+            }
+          }).catch(() => {});
+        };
+        const scan = () => {
+          try {
+            hideBanner();
+            patchButtons();
+          } catch { /* keep page working */ }
+        };
+        scan();
+        try {
+          const observer = new MutationObserver(() => scan());
+          const startObserving = () => {
+            try { observer.observe(document.body || document.documentElement, { childList: true, subtree: true }); } catch { /* retry next tick */ }
+          };
+          startObserving();
+        } catch { /* fall back to timer */ }
+        let scans = 0;
+        const timer = setInterval(() => {
+          scans += 1;
+          scan();
+          if (scans === 3) syncInstalled();
+          if (scans > 60) clearInterval(timer);
+        }, 500);
+        syncInstalled();
+      },
+      args: [],
+    });
+  } catch { /* never break the page preload */ }
+}
 
 if (window.location.protocol === 'rattle:') {
   contextBridge.exposeInMainWorld('chromeClone', {

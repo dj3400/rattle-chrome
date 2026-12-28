@@ -96,9 +96,13 @@ const PERSIST_PARTITION = 'persist:rattle-chrome';
 // navigator.userAgentData and the small window.chrome surface normal web pages
 // expect. Use the runtime's real Chromium version so the UA, Client Hints,
 // high-entropy hints and JavaScript APIs all agree (the UI itself is modelled
-// on Chrome 159).
-const CHROME_COMPAT_FULL = String(process.versions.chrome || '156.0.8078.109');
+// on Chrome 159). RATTLE_CHROME_COMPAT_VERSION overrides the full version
+// (used to verify the Web Store banner against the newest stable Chrome).
+const CHROME_COMPAT_FULL = String(process.env.RATTLE_CHROME_COMPAT_VERSION || process.versions.chrome || '156.0.8078.109');
 const CHROME_COMPAT_MAJOR = CHROME_COMPAT_FULL.split('.')[0] || '156';
+// The GREASE brand string rotates per Chromium major; match the value real
+// Chrome emits for the claimed major so Client Hints stay self-consistent.
+const CHROME_COMPAT_GREASE = Number(CHROME_COMPAT_MAJOR) >= 159 ? 'Not/A)Brand' : 'Not:A-Brand';
 function detectWindowsPlatformVersion() {
   if (process.platform !== 'win32') return '15.0.0';
   try {
@@ -126,12 +130,12 @@ const CHROME_COMPAT_DEVICE_MEMORY = (() => {
 // Amazon sign-in) can detect.
 const CHROME_COMPAT_BRANDS = [
   { brand: 'Google Chrome', version: CHROME_COMPAT_MAJOR },
-  { brand: 'Not:A-Brand', version: '8' },
+  { brand: CHROME_COMPAT_GREASE, version: '8' },
   { brand: 'Chromium', version: CHROME_COMPAT_MAJOR },
 ];
 const CHROME_COMPAT_FULL_BRANDS = [
   { brand: 'Google Chrome', version: CHROME_COMPAT_FULL },
-  { brand: 'Not:A-Brand', version: '8.0.0.0' },
+  { brand: CHROME_COMPAT_GREASE, version: '8.0.0.0' },
   { brand: 'Chromium', version: CHROME_COMPAT_FULL },
 ];
 const CHROME_COMPAT_SEC_CH_UA = CHROME_COMPAT_BRANDS.map((item) => `"${item.brand}";v="${item.version}"`).join(', ');
@@ -2734,6 +2738,7 @@ function ensureSession(partition) {
     ['sec-ch-ua-form-factors', '"Desktop"'],
     ['sec-ch-device-memory', CHROME_COMPAT_DEVICE_MEMORY],
   ];
+  const highEntropyHintNames = new Set(highEntropyIdentityHeaders.map(([name]) => name));
   // Electron's network stack does not persist Accept-CH opt-ins and therefore
   // never sends high-entropy Client Hints, unlike Chrome. Track Accept-CH per
   // origin and attach the requested values on subsequent requests so sites that
@@ -2795,6 +2800,23 @@ function ensureSession(partition) {
     return origin.toLowerCase();
   };
   const hasOwn = Object.prototype.hasOwnProperty;
+  // Google first-party properties receive the full high-entropy Client Hints
+  // set from Chrome itself (built-in critical-CH handling for Google), even on
+  // a fresh profile with no Accept-CH opt-in stored. Without these the Web
+  // Store backend classifies the browser as non-Chrome and serves the
+  // "Switch to Chrome to install extensions and themes" banner with "Add to
+  // Chrome" disabled (measured against a real Chrome capture).
+  const GOOGLE_FIRST_PARTY_SUFFIXES = [
+    '.google.com', '.youtube.com', '.gstatic.com', '.googleapis.com',
+    '.googleusercontent.com', '.ytimg.com', '.ggpht.com', '.googlevideo.com',
+    '.gvt1.com', '.gvt2.com', '.doubleclick.net', '.googlesyndication.com',
+    '.googleadservices.com', '.googletagservices.com', '.withgoogle.com',
+    '.google-analytics.com', '.googletagmanager.com', '.recaptcha.net',
+    '.blogger.com', '.blogspot.com', '.g.co', '.goo.gl', '.google.com.br', '.google.co.uk',
+  ];
+  const isGoogleFirstPartyOrigin = (origin) => {
+    try { return GOOGLE_FIRST_PARTY_SUFFIXES.some((suffix) => new URL(origin).hostname.endsWith(suffix)); } catch { return false; }
+  };
   const buildLowerHeaderKeys = (headers) => {
     const map = Object.create(null);
     for (const key in headers) map[key.toLowerCase()] = key;
@@ -2817,9 +2839,12 @@ function ensureSession(partition) {
       if (headers[key] !== value) headers[key] = value;
     }
     let requestHints = null;
-    if (clientHintOrigins.size > 0) {
-      const requestOrigin = fastOrigin(details.url);
-      if (requestOrigin) requestHints = clientHintOrigins.get(requestOrigin) || null;
+    const requestOrigin = fastOrigin(details.url);
+    if (requestOrigin) {
+      if (clientHintOrigins.size > 0) requestHints = clientHintOrigins.get(requestOrigin) || null;
+      if (!requestHints && isGoogleFirstPartyOrigin(requestOrigin)) {
+        requestHints = highEntropyHintNames;
+      }
     }
     if (requestHints) {
       if (!lowerKeys) lowerKeys = buildLowerHeaderKeys(headers);
@@ -8984,6 +9009,14 @@ function registerIpc() {
     const entry = tabRegistry.get(event.sender.id);
     if (!entry) return null;
     return entry.controller.handleInternalAction(message.action, message.payload || {}, entry.tab);
+  });
+
+  // Installed extension IDs for the Chrome Web Store page patch (Add to
+  // Chrome shows "Remove from Chrome" for items that are already installed).
+  ipcMain.handle('extensions:installed-ids', (event) => {
+    const entry = tabRegistry.get(event.sender.id);
+    if (!entry) return { ids: [] };
+    return { ids: (store ? store.data.extensions : []).map((ext) => String(ext && ext.id || '').toLowerCase()) };
   });
 
   ipcMain.on(IPC.INTERNAL_OPEN, (event, targetUrl) => {
