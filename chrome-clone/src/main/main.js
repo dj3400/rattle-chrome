@@ -3571,6 +3571,7 @@ function extensionIconDataUrl(ext, manifest) {
 // internal page data, so extensions must be included explicitly.
 let extensionShellCacheSignature = '';
 let extensionShellCacheList = [];
+const extensionEntryCache = new Map();
 let currentExtensionShellSignature = '';
 
 function extensionShellList() {
@@ -3584,6 +3585,9 @@ function extensionShellList() {
   if (signature === extensionShellCacheSignature) return extensionShellCacheList;
   const list = extensions.map((ext) => {
     if (!ext) return ext;
+    const entryKey = `${ext.id || ''}|${ext.path || ''}|${ext.enabled ? 1 : 0}|${ext.runtimeId || ''}|${ext.updatedAt || 0}|${ext.name || ''}`;
+    let entry = extensionEntryCache.get(entryKey);
+    if (entry) return entry;
     let manifest = null;
     try { manifest = getExtensionCompat().readManifest(ext.path); } catch { /* ignore */ }
     const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
@@ -3592,7 +3596,7 @@ function extensionShellList() {
     // name instead of the raw placeholder in toolbar tooltips.
     const actionTitle = rawActionTitle && !/^__MSG_/i.test(rawActionTitle) ? rawActionTitle : (ext.name || '');
     const actionPopup = manifest && manifest.action && manifest.action.default_popup ? manifest.action.default_popup : '';
-    return {
+    entry = {
       ...ext,
       optionsPage: optionsPage || '',
       actionTitle,
@@ -3600,6 +3604,8 @@ function extensionShellList() {
       actionIcon: extensionIconDataUrl(ext, manifest),
       hasAction: Boolean(manifest && manifest.action),
     };
+    extensionEntryCache.set(entryKey, entry);
+    return entry;
   });
   extensionShellCacheSignature = signature;
   extensionShellCacheList = list;
