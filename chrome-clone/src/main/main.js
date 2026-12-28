@@ -5474,6 +5474,9 @@ class BrowserWindowController {
     if (!tab || !this.tabs.has(tab.id) || tab.id === this.activeTabId) return false;
     if (!tab.wc || !tab.view) return false;
     if (tab.isAudible || tab.error || tab.showingSafety) return false;
+    // Live-connection sites (Discord, Meet, Slack...) must never be discarded:
+    // a discarded tab drops its socket, which is the "disconnects when I switch tabs" bug.
+    if (tab.hasLiveConnections || isLiveConnectionTabUrl(tab.actualUrl || tab.url)) return false;
     if (this.findOpen) return false;
     const wc = tab.wc;
     try {
@@ -5556,7 +5559,7 @@ class BrowserWindowController {
     const activeId = this.activeTabId;
     const candidates = [...this.tabs.values()]
       .filter((tab) => tab && tab.id !== activeId && tab.wc && !tab.isAudible && !tab.error && !tab.showingSafety)
-      .filter((tab) => !isLiveConnectionTabUrl(tab.actualUrl || tab.url))
+      .filter((tab) => !tab.hasLiveConnections && !isLiveConnectionTabUrl(tab.actualUrl || tab.url))
       .sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
     if (!candidates.length) return;
     let discarded = 0;
@@ -9121,6 +9124,12 @@ function registerIpc() {
     event.returnValue = { engaged, active, blockUntilGesture };
   });
 
+  ipcMain.on('tab:live-connections', (event, live) => {
+    // The tab preload reports whether the page holds an open WebSocket or
+    // peer connection. Such tabs are never discarded (that drops the socket).
+    const entry = tabRegistry.get(event.sender.id);
+    if (entry && entry.tab) entry.tab.hasLiveConnections = Boolean(live);
+  });
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {
     // The tab preload reports real pointer/key input so a pending Ctrl+T focus
     // reclaim stops once the user starts interacting with the page.

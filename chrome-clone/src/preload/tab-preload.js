@@ -95,6 +95,62 @@ try {
   });
 } catch { /* ignore */ }
 
+// Live-connection tracker: counts open WebSockets and RTCPeerConnections in the
+// page's main world and tells main when the count crosses zero. Main never
+// discards a tab with a live socket, so chat/meeting sites keep their
+// connection while another tab is in use, whatever their domain.
+try {
+  const reportLive = (live) => {
+    try { ipcRenderer.send('tab:live-connections', live); } catch { /* ignore */ }
+  };
+  contextBridge.executeInMainWorld({
+    func: (report) => {
+      if (window.__rattleLiveTrackerInstalled) return;
+      window.__rattleLiveTrackerInstalled = true;
+      let open = 0;
+      let reported = false;
+      const sync = () => {
+        const live = open > 0;
+        if (live === reported) return;
+        reported = live;
+        try { report(live); } catch { /* ignore */ }
+      };
+      const NativeWS = window.WebSocket;
+      if (typeof NativeWS === 'function') {
+        const Tracked = new Proxy(NativeWS, {
+          construct(Target, args) {
+            const socket = new Target(...args);
+            // A socket counts from creation until it closes or fails.
+            open += 1;
+            sync();
+            socket.addEventListener('close', () => { open = Math.max(0, open - 1); sync(); }, { once: true });
+            return socket;
+          },
+        });
+        try { window.WebSocket = Tracked; } catch { /* keep native */ }
+      }
+      const NativeRTC = window.RTCPeerConnection;
+      if (typeof NativeRTC === 'function') {
+        const TrackedRTC = new Proxy(NativeRTC, {
+          construct(Target, args) {
+            const pc = new Target(...args);
+            open += 1;
+            sync();
+            pc.addEventListener('connectionstatechange', () => {
+              if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+                open = Math.max(0, open - 1); sync();
+              }
+            });
+            return pc;
+          },
+        });
+        try { window.RTCPeerConnection = TrackedRTC; } catch { /* keep native */ }
+      }
+    },
+    args: [reportLive],
+  });
+} catch { /* never break the page preload */ }
+
 // Chrome's audible-autoplay policy: muted media may always autoplay; audible
 // media is allowed after the user interacts with the page, or on sites the
 // user has engaged with repeatedly (for example YouTube). Chromium's own gate

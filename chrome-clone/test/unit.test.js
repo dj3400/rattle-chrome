@@ -1696,3 +1696,11 @@ test('bounded response reader cancels oversized bodies and rejects non-streaming
   assert.equal(await readBoundedResponseBuffer(nonStreaming, 4), null);
   assert.equal(arrayBufferCalled, false);
 });
+
+test('discardTabView guards live-connection sites in the main discard path', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const start = src.indexOf('  discardTabView(tab, reason');
+  assert.ok(start > 0, 'discardTabView exists');
+  const body = src.slice(start, start + 800);
+  assert.match(body, /isLiveConnectionTabUrl\(tab\.actualUrl \|\| tab\.url\)\) return false;/);
+});
