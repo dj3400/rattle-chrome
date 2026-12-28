@@ -511,9 +511,12 @@ class Store {
     }
   }
 
-  clearHistory() {
+  clearHistory(sinceMs = 0) {
     if (!this.data.history.length) return;
-    this.data.history = [];
+    const since = Number(sinceMs) || 0;
+    this.data.history = since > 0
+      ? this.data.history.filter((entry) => (Number(entry.lastVisitTime) || 0) < since)
+      : [];
     this._invalidateHistory();
     this._mediaEngagementCounts = null;
     this._historyNewest = 0;

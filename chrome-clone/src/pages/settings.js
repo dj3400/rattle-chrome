@@ -463,12 +463,9 @@
   $('customizeBtn').addEventListener('click', () => bridge.openUrl('rattle://newtab/'));
 
   $('clearDataBtn').addEventListener('click', async () => {
-    const updated = await act('clear-browsing-data', {});
-    if (updated) {
-      privacyNote.textContent = 'Browsing data cleared: history, cookies, cached files and site data were removed.';
-      privacyNote.hidden = false;
-      invalidateFilterCache();
-    }
+    // The shell owns the confirmation dialog and performs the clear.
+    bridge.openUrl('rattle://settings/#privacy');
+    bridge.action('clear-browsing-data', {});
   });
 
   makeDefaultBtn.addEventListener('click', async () => {

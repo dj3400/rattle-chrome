@@ -885,8 +885,10 @@ async function main() {
     ok('settings persisted to profile.json');
     await screenshot(settings, 'smoke-settings-dark.png');
     await chord(settings, 'delete', { ctrl: true, shift: true });
-    await waitFor(async () => (await settings.evaluate(`document.querySelector('.settings-nav-item.active')?.dataset.target === 'privacy' && document.getElementById('privacy').getBoundingClientRect().top < 140`)) === true, { label: 'Settings scrolled to Privacy section', timeout: 4000 });
-    ok('Ctrl+Shift+Delete opens Settings scrolled to the Privacy section');
+    await waitFor(async () => (await shell.evaluate(`!document.getElementById('clearDataPrompt').hidden`)) === true, { label: 'Ctrl+Shift+Delete opens the clear browsing data dialog', timeout: 4000 });
+    await shell.evaluate(`document.getElementById('clearDataCancel').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.getElementById('clearDataPrompt').hidden`)) === true, { label: 'clear browsing data dialog closes on cancel', timeout: 4000 });
+    ok('Ctrl+Shift+Delete opens the clear browsing data dialog and Cancel closes it');
 
     const settingsDeepLink = 'chrome://settings/privacy?from=smoke#privacy';
     await navigateViaOmnibox(shell, settingsDeepLink);

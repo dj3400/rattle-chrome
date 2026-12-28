@@ -243,6 +243,32 @@
       </div>
     </div>
 
+    <div id="clearDataPrompt" class="clear-data-prompt" role="dialog" aria-modal="false" aria-labelledby="clearDataTitle" hidden>
+      <div class="clear-data-head">
+        <div id="clearDataTitle" class="clear-data-title">Clear browsing data</div>
+        <button id="clearDataClose" class="restore-prompt-close" type="button" title="Close" aria-label="Close">
+          <svg class="icon icon-16"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <label class="clear-data-row">
+        <span>Time range</span>
+        <select id="clearDataRange" class="clear-data-select">
+          <option value="hour">Last hour</option>
+          <option value="day">Last 24 hours</option>
+          <option value="week">Last 7 days</option>
+          <option value="four-weeks">Last 4 weeks</option>
+          <option value="all" selected>All time</option>
+        </select>
+      </label>
+      <label class="clear-data-check"><input id="clearDataHistory" type="checkbox" checked> Browsing history</label>
+      <label class="clear-data-check"><input id="clearDataCookies" type="checkbox" checked> Cookies and site data</label>
+      <label class="clear-data-check"><input id="clearDataCache" type="checkbox" checked> Cached images and files</label>
+      <div class="clear-data-actions">
+        <button id="clearDataCancel" class="permission-btn" type="button">Cancel</button>
+        <button id="clearDataConfirm" class="permission-btn primary" type="button">Clear data</button>
+      </div>
+    </div>
+
     <div id="tabSearchPanel" class="tab-search-panel" hidden>
       <div class="tab-search-header">
         <svg class="icon icon-18"><use href="#i-search"/></svg>

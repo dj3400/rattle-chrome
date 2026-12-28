@@ -74,6 +74,11 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const permissionBlock = $('permissionBlock');
   const permissionAllow = $('permissionAllow');
   const dangerPrompt = $('dangerPrompt');
+  const clearDataPrompt = $('clearDataPrompt');
+  const clearDataRange = $('clearDataRange');
+  const clearDataHistory = $('clearDataHistory');
+  const clearDataCookies = $('clearDataCookies');
+  const clearDataCache = $('clearDataCache');
   const dangerDetail = $('dangerDetail');
   const dangerDiscard = $('dangerDiscard');
   const dangerKeep = $('dangerKeep');
@@ -302,7 +307,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
       || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !siteInfoPanel.hidden || !permissionPrompt.hidden
-      || !dangerPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
+      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
       || Boolean(restorePrompt && !restorePrompt.hidden);
   }
 
@@ -355,6 +360,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     pageSnapshot.style.top = `${top}px`;
     if (permissionPrompt) permissionPrompt.style.top = `${top + 8}px`;
     if (dangerPrompt) dangerPrompt.style.top = `${top + 8}px`;
+    if (clearDataPrompt) clearDataPrompt.style.top = `${top + 8}px`;
     if (restorePrompt) restorePrompt.style.top = `${top + 8}px`;
   }
 
@@ -1660,6 +1666,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   permissionAllow.addEventListener('click', () => { answerPermission(true); });
   dangerDiscard.addEventListener('click', () => { answerDanger(false); });
   dangerKeep.addEventListener('click', () => { answerDanger(true); });
+  $('clearDataClose').addEventListener('click', () => closeClearDataPrompt());
+  $('clearDataCancel').addEventListener('click', () => closeClearDataPrompt());
+  $('clearDataConfirm').addEventListener('click', () => confirmClearData());
   translateBtn.addEventListener('mousedown', (event) => event.preventDefault());
   translateBtn.addEventListener('click', () => toggleTranslateBubble());
   translateGo.addEventListener('click', () => {
@@ -1917,6 +1926,30 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // ---------------------------------------------------------------------
   // Popup management
   // ---------------------------------------------------------------------
+  function openClearDataPrompt() {
+    if (!clearDataPrompt) return;
+    closePopups('clear-data');
+    closeDropdown();
+    updateSnapshotPosition();
+    clearDataPrompt.hidden = false;
+    clearDataRange.focus();
+  }
+
+  function closeClearDataPrompt() {
+    if (clearDataPrompt) clearDataPrompt.hidden = true;
+  }
+
+  function confirmClearData() {
+    const options = {
+      range: clearDataRange.value,
+      history: clearDataHistory.checked,
+      cookies: clearDataCookies.checked,
+      cache: clearDataCache.checked,
+    };
+    closeClearDataPrompt();
+    api.command({ type: 'clear-browsing-data:confirm', ...options });
+  }
+
   function closePopups(except = '') {
     if (except !== 'menu' && menuOpen) {
       menuOpen = false;
@@ -2716,6 +2749,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (restorePrompt && !restorePrompt.hidden && !restorePrompt.contains(target)) {
       dismissRestorePrompt();
     }
+    if (clearDataPrompt && !clearDataPrompt.hidden && !clearDataPrompt.contains(target)) {
+      closeClearDataPrompt();
+    }
   }, true);
 
   let resizeFrame = 0;
@@ -2869,7 +2905,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
     if (node) popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
@@ -2921,6 +2957,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       showPermissionPrompt(message.prompt || null);
     } else if (message.type === 'ui:danger-prompt') {
       showDangerPrompt(message.prompt || null);
+    } else if (message.type === 'ui:clear-data-open') {
+      openClearDataPrompt();
     } else if (message.type === 'ui:translate-state') {
       const info = message.state || {};
       translateResetSignature = null;
@@ -2954,6 +2992,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       event.preventDefault();
       event.stopPropagation();
       dismissRestorePrompt();
+      return;
+    }
+    if (clearDataPrompt && !clearDataPrompt.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeClearDataPrompt();
       return;
     }
     if (dangerRequest && !dangerPrompt.hidden) {

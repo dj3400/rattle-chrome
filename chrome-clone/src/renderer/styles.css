@@ -245,6 +245,73 @@ html[data-theme="dark"] .app {
   letter-spacing: 0.1px;
 }
 
+.clear-data-prompt {
+  position: absolute;
+  top: 94px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 600;
+  width: 360px;
+  max-width: calc(100vw - 16px);
+  padding: 16px 16px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--surface-border);
+  background: var(--menu-bg);
+  color: var(--text);
+  box-shadow: var(--shadow-menu);
+  font: 13px/1.4 var(--font);
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+.clear-data-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.clear-data-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.clear-data-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0 10px;
+}
+
+.clear-data-select {
+  height: 30px;
+  min-width: 150px;
+  padding: 0 8px;
+  border: 1px solid var(--surface-border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: 13px var(--font);
+}
+
+.clear-data-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  cursor: pointer;
+}
+
+.clear-data-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 10px;
+}
+
 .restore-prompt-close {
   width: 28px;
   height: 28px;

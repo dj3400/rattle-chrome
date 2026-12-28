@@ -7,9 +7,6 @@
   const summaryEl = document.getElementById('historySummary');
   const searchInput = document.getElementById('historySearch');
   const clearDataBtn = document.getElementById('clearDataBtn');
-  const clearModal = document.getElementById('clearModal');
-  const clearCancel = document.getElementById('clearCancel');
-  const clearConfirm = document.getElementById('clearConfirm');
 
   let data = { history: [] };
   let query = '';
@@ -154,26 +151,9 @@
     render();
   }, 50));
 
+  // The shell owns the clear-data confirmation dialog for every entry point.
   clearDataBtn.addEventListener('click', () => {
-    clearModal.hidden = false;
-  });
-  clearCancel.addEventListener('click', () => {
-    clearModal.hidden = true;
-  });
-  clearModal.addEventListener('mousedown', (event) => {
-    if (event.target === clearModal) clearModal.hidden = true;
-  });
-  clearConfirm.addEventListener('click', async () => {
-    clearModal.hidden = true;
-    const updated = await bridge.action('clear-browsing-data', {});
-    if (updated) {
-      data = updated;
-      render();
-    }
-  });
-
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !clearModal.hidden) clearModal.hidden = true;
+    bridge.action('clear-browsing-data', {});
   });
 
   bridge.onData((message) => {

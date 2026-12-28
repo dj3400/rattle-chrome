@@ -7169,13 +7169,25 @@ class BrowserWindowController {
     }
   }
 
-  async clearBrowsingData() {
+  openClearDataDialog() {
     if (this.incognito) return;
-    store.clearHistory();
+    this.sendToShell({ type: 'ui:clear-data-open' });
+  }
+
+  // options: { range: 'hour'|'day'|'week'|'four-weeks'|'all', history, cookies, cache }
+  async clearBrowsingData(options = {}) {
+    if (this.incognito) return;
+    const opts = {
+      range: 'all', history: true, cookies: true, cache: true,
+      ...(options && typeof options === 'object' ? options : {}),
+    };
+    const RANGE_MS = { hour: 3600e3, day: 86400e3, week: 7 * 86400e3, 'four-weeks': 28 * 86400e3 };
+    const windowMs = RANGE_MS[opts.range];
+    if (opts.history) store.clearHistory(windowMs ? Date.now() - windowMs : 0);
     try {
       const ses = session.fromPartition(PERSIST_PARTITION);
-      await ses.clearCache();
-      await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage'] });
+      if (opts.cache) await ses.clearCache();
+      if (opts.cookies) await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage'] });
     } catch (error) {
       console.warn('[privacy] clearing site data failed:', error.message);
     }
@@ -8070,7 +8082,7 @@ class BrowserWindowController {
         await this.downloadAction(action.split('.')[1], payload || {});
         break;
       case 'clear-browsing-data':
-        await this.clearBrowsingData();
+        this.openClearDataDialog();
         break;
       case 'reset-settings':
         this.updateSettings({ ...require('./store').DEFAULT_SETTINGS });
@@ -8504,8 +8516,7 @@ class BrowserWindowController {
       if (once()) {
         // resolveInput() normalises internal pages to rattle://settings/ and
         // drops fragments, so open the privacy section directly here.
-        if (active) this.navigateTab(active, 'rattle://settings/#privacy', 'chrome://settings/');
-        else this.createTab({ url: 'rattle://settings/#privacy', activate: true });
+        this.openClearDataDialog();
       }
       return;
     }
@@ -8777,7 +8788,10 @@ class BrowserWindowController {
         await this.downloadAction(type.split(':')[1], payload);
         break;
       case 'page:clear-data':
-        await this.clearBrowsingData();
+        this.openClearDataDialog();
+        break;
+      case 'clear-browsing-data:confirm':
+        await this.clearBrowsingData(payload);
         break;
       case 'ui:find-close':
         this.closeFind();
