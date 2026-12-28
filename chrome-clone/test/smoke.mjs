@@ -749,6 +749,17 @@ async function main() {
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.bookmark-chip')].every((node) => !node.textContent.includes('Smoke Second'))`)) === true, { label: 'bookmark bar chip removed' });
     ok('deleting bookmark from manager updates the bookmarks bar');
 
+    await navigateViaOmnibox(shell, 'chrome://reading-list/');
+    const readingTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://reading-list'), 'reading list target');
+    const reading = track(await connectTarget(readingTarget, 'reading-list'));
+    await reading.evaluate(`window.chromeClone.action('reading-list.add', { title: 'Smoke Reading', url: ${JSON.stringify(`${siteUrl}reading`)} })`);
+    await waitFor(async () => (await reading.evaluate(`[...document.querySelectorAll('.row-title')].some((node) => node.textContent === 'Smoke Reading')`)) === true, { label: 'reading list item listed' });
+    await reading.evaluate(`[...document.querySelectorAll('.row')].find((node) => node.querySelector('.row-title')?.textContent === 'Smoke Reading').querySelector('.row-actions .btn').click()`);
+    await waitFor(async () => (await reading.evaluate(`[...document.querySelectorAll('.row.rl-read')].some((node) => node.querySelector('.row-title')?.textContent === 'Smoke Reading')`)) === true, { label: 'reading list item marked read' });
+    await reading.evaluate(`[...document.querySelectorAll('.row')].find((node) => node.querySelector('.row-title')?.textContent === 'Smoke Reading').querySelector('.btn.icon.danger').click()`);
+    await waitFor(async () => (await reading.evaluate(`[...document.querySelectorAll('.row-title')].some((node) => node.textContent === 'Smoke Reading')`)) === false, { label: 'reading list item removed' });
+    ok('chrome://reading-list adds, marks read and removes items');
+
     // ------------------------------------------------------------------
     console.log('7. Download handling');
     const downloadUrl = `http://127.0.0.1:${sitePort}/download`;

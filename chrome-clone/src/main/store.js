@@ -95,6 +95,7 @@ function defaultState() {
     version: 1,
     settings: { ...DEFAULT_SETTINGS },
     bookmarks: [],
+    readingList: [],
     history: [],
     downloads: [],
     extensions: [],
@@ -254,6 +255,7 @@ class Store {
         ...parsed,
         settings,
         bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+        readingList: Array.isArray(parsed.readingList) ? parsed.readingList : [],
         history: Array.isArray(parsed.history) ? parsed.history : [],
         downloads: Array.isArray(parsed.downloads) ? parsed.downloads : [],
         extensions: Array.isArray(parsed.extensions) ? parsed.extensions : [],
@@ -718,6 +720,53 @@ class Store {
     this.save();
   }
 
+  // ---------- Reading list (device-local) ----------
+  addReadingListItem({ url, title }) {
+    const safe = sanitizeUrl(url);
+    if (!safe) throw new Error('Cannot add this URL to the reading list');
+    const stamp = stampTime();
+    const list = this.data.readingList || (this.data.readingList = []);
+    const existing = list.find((item) => item.url === safe);
+    if (existing) {
+      if (title) existing.title = String(title).slice(0, 500);
+      existing.updatedAt = stamp;
+      this.bumpCollections();
+      this.save();
+      return existing;
+    }
+    const item = {
+      id: makeId('r'),
+      url: safe,
+      title: String(title || safe).slice(0, 500),
+      read: false,
+      dateAdded: stamp,
+      updatedAt: stamp,
+    };
+    list.unshift(item);
+    this.bumpCollections();
+    this.save();
+    return item;
+  }
+
+  updateReadingListItem(id, patch) {
+    const item = (this.data.readingList || []).find((entry) => entry.id === id);
+    if (!item) return null;
+    if (patch && typeof patch.read === 'boolean') item.read = patch.read;
+    item.updatedAt = stampTime();
+    this.bumpCollections();
+    this.save();
+    return item;
+  }
+
+  removeReadingListItem(id) {
+    const list = this.data.readingList || [];
+    const next = list.filter((item) => item.id !== id);
+    if (next.length === list.length) return;
+    this.data.readingList = next;
+    this.bumpCollections();
+    this.save();
+  }
+
   findBookmark(url) {
     if (!url) return null;
     if (!this._bookmarkByUrl || this._bookmarkIndexVersion !== this.collectionsVersion) {
@@ -995,6 +1044,7 @@ class Store {
     return {
       settings: { ...this.data.settings },
       bookmarks: [...this.data.bookmarks],
+      readingList: [...(this.data.readingList || [])],
       history: [...this.data.history],
       downloads: [...this.data.downloads],
       extensions: [...this.data.extensions],

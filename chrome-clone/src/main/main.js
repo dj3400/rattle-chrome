@@ -272,6 +272,7 @@ const INTERNAL_PAGE_FILES = {
   passwords: 'passwords.html',
   'safe-browsing': 'safe-browsing.html',
   'ai-mode': 'ai-mode.html',
+  'reading-list': 'reading-list.html',
 };
 
 const PAGES = Object.values(INTERNAL_PAGE_FILES);
@@ -6184,6 +6185,19 @@ class BrowserWindowController {
     broadcastInternalData();
   }
 
+  addActiveTabToReadingList() {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const url = tab.error ? tab.error.url : tab.actualUrl;
+    if (!/^(https?:|file:)/i.test(url)) return;
+    const title = (tab.title && tab.title !== url ? tab.title : hostOf(url)).trim() || hostOf(url);
+    store.addReadingListItem({ url, title });
+    if (!this.incognito) ensureSiteFavicon(url);
+    this.sendToShell({ type: 'ui:toast', text: 'Added to reading list' });
+    this.notifyState();
+    broadcastInternalData();
+  }
+
   bookmarkAllTabs() {
     let count = 0;
     for (const id of this.tabOrder) {
@@ -7664,6 +7678,14 @@ class BrowserWindowController {
     return internalSliceCache.bookmarks || [...store.data.bookmarks];
   }
 
+  _internalReadingListData() {
+    if (internalSliceCache.readingListVersion !== store.collectionsVersion || !internalSliceCache.readingList) {
+      internalSliceCache.readingListVersion = store.collectionsVersion;
+      internalSliceCache.readingList = [...(store.data.readingList || [])];
+    }
+    return internalSliceCache.readingList;
+  }
+
   _internalFaviconsData() {
     if (internalSliceCache.faviconsVersion !== store.faviconsVersion) {
       internalSliceCache.faviconsVersion = store.faviconsVersion;
@@ -7725,6 +7747,10 @@ class BrowserWindowController {
       case 'bookmarks': {
         const bookmarks = this._internalBookmarksData();
         return { bookmarks, favicons: this._internalFaviconsFor('bookmarks', bookmarks.map((item) => item && item.url)) };
+      }
+      case 'reading-list': {
+        const readingList = this._internalReadingListData();
+        return { readingList, favicons: this._internalFaviconsFor('bookmarks', readingList.map((item) => item && item.url)) };
       }
       case 'history': {
         const history = this._internalHistoryData();
@@ -7794,6 +7820,18 @@ class BrowserWindowController {
         break;
       case 'bookmarks.remove':
         store.removeBookmark(payload.id);
+        break;
+      case 'reading-list.add':
+        try {
+          store.addReadingListItem(payload || {});
+          if (!this.incognito) ensureSiteFavicon(payload && payload.url);
+        } catch (error) { actionError = error.message; }
+        break;
+      case 'reading-list.update':
+        store.updateReadingListItem(payload.id, payload.patch || {});
+        break;
+      case 'reading-list.remove':
+        store.removeReadingListItem(payload.id);
         break;
       case 'bookmarks.add':
         store.addBookmark(payload);
@@ -8688,6 +8726,9 @@ class BrowserWindowController {
       case 'bookmark:toggle':
         this.toggleBookmark();
         break;
+      case 'reading-list:add':
+        this.addActiveTabToReadingList();
+        break;
       case 'bookmark:all':
         this.bookmarkAllTabs();
         break;
@@ -8925,6 +8966,8 @@ function internalPageSignature(host, data, controller) {
     case 'history':
       return `h${store.historyVersion}:f${store.faviconsVersion}`;
     case 'bookmarks':
+      return `c${store.collectionsVersion}:f${store.faviconsVersion}`;
+    case 'reading-list':
       return `c${store.collectionsVersion}:f${store.faviconsVersion}`;
     case 'newtab':
       return `c${store.collectionsVersion}:f${store.faviconsVersion}:${JSON.stringify(data.shortcuts)}`;

@@ -2071,7 +2071,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         { label: 'Bookmark all tabs', icon: 'i-bookmark', shortcut: 'Ctrl+Shift+D', action: 'bookmark-all' },
         { sep: true },
         { label: 'Bookmark manager', icon: 'i-folder', shortcut: 'Ctrl+Shift+O', action: 'bookmarks' },
-        { label: 'Reading list', icon: 'i-bookmark', disabled: true },
+        { label: 'Reading list', icon: 'i-bookmark', action: 'reading-list' },
+        { label: 'Add tab to reading list', icon: 'i-bookmark', action: 'reading-list-add-tab' },
       ],
       share: [
         { label: 'Save page as…', icon: 'i-download', shortcut: 'Ctrl+S', action: 'save-page' },
@@ -2338,6 +2339,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       case 'history': closePopups(); api.command({ type: 'nav:go', input: 'chrome://history/' }); return;
       case 'downloads': closePopups(); api.command({ type: 'nav:go', input: 'chrome://downloads/' }); return;
       case 'bookmarks': closePopups(); api.command({ type: 'nav:go', input: 'chrome://bookmarks/' }); return;
+      case 'reading-list': closePopups(); api.command({ type: 'nav:go', input: 'chrome://reading-list/' }); return;
       case 'extensions': closePopups(); api.command({ type: 'nav:go', input: 'chrome://extensions/' }); return;
       case 'passwords': closePopups(); api.command({ type: 'nav:go', input: 'chrome://password-manager/' }); return;
       case 'translate':
@@ -2356,6 +2358,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       case 'devtools': closePopups(); api.command({ type: 'window:devtools' }); return;
       case 'bookmark-tab': closePopups(); api.command({ type: 'bookmark:toggle' }); return;
       case 'bookmark-all': closePopups(); api.command({ type: 'bookmark:all' }); return;
+      case 'reading-list-add-tab': closePopups(); api.command({ type: 'reading-list:add' }); return;
       case 'reopen': closePopups(); api.command({ type: 'tab:reopen' }); return;
       case 'edit-cut': closePopups(); api.command({ type: 'edit:cut' }); return;
       case 'edit-copy': closePopups(); api.command({ type: 'edit:copy' }); return;

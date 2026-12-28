@@ -432,6 +432,24 @@ test('store: bookmarks add, deduplicate, update, search and remove', () => {
   }
 });
 
+test('store: reading list add, deduplicate, mark read and remove', () => {
+  const { store, dir } = makeStore();
+  try {
+    const first = store.addReadingListItem({ url: 'https://example.com/a', title: 'Alpha' });
+    const again = store.addReadingListItem({ url: 'https://example.com/a', title: 'Alpha 2' });
+    assert.equal(first.id, again.id);
+    assert.equal(store.data.readingList.length, 1);
+    assert.equal(again.title, 'Alpha 2');
+    assert.throws(() => store.addReadingListItem({ url: 'javascript:alert(1)', title: 'bad' }), /Cannot add/);
+    assert.equal(store.updateReadingListItem(first.id, { read: true }).read, true);
+    assert.equal(store.updateReadingListItem('missing', { read: true }), null);
+    store.removeReadingListItem(first.id);
+    assert.equal(store.data.readingList.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('extension files: incremental replace updates, adds, removes and skips unchanged files', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-ext-files-'));
   const src = path.join(root, 'src');

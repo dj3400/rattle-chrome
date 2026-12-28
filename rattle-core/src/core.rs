@@ -37,12 +37,13 @@ pub struct Resolution {
     pub query: String,
 }
 
-const INTERNAL_HOSTS: [(&str, &str); 12] = [
+const INTERNAL_HOSTS: [(&str, &str); 13] = [
     ("newtab", "newtab"),
     ("new-tab-page", "newtab"),
     ("history", "history"),
     ("downloads", "downloads"),
     ("bookmarks", "bookmarks"),
+    ("reading-list", "reading-list"),
     ("settings", "settings"),
     ("extensions", "extensions"),
     ("version", "version"),
@@ -389,6 +390,8 @@ mod tests {
         assert_eq!(resolve_input("chrome://settings/#privacy").url, "rattle://settings/#privacy");
         assert_eq!(resolve_input("chrome://downloads?q=1").url, "rattle://downloads/?q=1");
         assert_eq!(resolve_input("rattle://downloads").page, "downloads");
+        assert_eq!(resolve_input("chrome://reading-list").page, "reading-list");
+        assert_eq!(resolve_input("chrome://reading-list").url, "rattle://reading-list/");
         assert_eq!(resolve_input("about:newtab").page, "newtab");
         let unknown = resolve_input("chrome://omnibox");
         assert_eq!(unknown.page, "unknown");
