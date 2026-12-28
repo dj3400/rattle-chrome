@@ -5617,10 +5617,14 @@ class BrowserWindowController {
     // With process-per-site, same-site tabs can share a renderer: apply the
     // background state first and the active state last so a shared renderer
     // ends up unthrottled while this tab is active.
+    // Tabs holding a live WebSocket/WebRTC session stay unthrottled in the
+    // background: Chromium throttles their timers to ~1/min, so inbound
+    // gateway frames and heartbeats stall and the chat/call session drops.
     const active = this.tabs.get(this.activeTabId);
     for (const tab of this.tabs.values()) {
       if (!tab || tab === active || !tab.wc || tab.wc.isDestroyed()) continue;
-      try { tab.wc.setBackgroundThrottling(true); } catch { /* ignore */ }
+      const keepAlive = tab.hasLiveConnections || isLiveConnectionTabUrl(tab.actualUrl || tab.url);
+      try { tab.wc.setBackgroundThrottling(!keepAlive); } catch { /* ignore */ }
     }
     if (active && active.wc && !active.wc.isDestroyed()) {
       try { active.wc.setBackgroundThrottling(false); } catch { /* ignore */ }
@@ -9142,7 +9146,13 @@ function registerIpc() {
     // The tab preload reports whether the page holds an open WebSocket or
     // peer connection. Such tabs are never discarded (that drops the socket).
     const entry = tabRegistry.get(event.sender.id);
-    if (entry && entry.tab) entry.tab.hasLiveConnections = Boolean(live);
+    if (entry && entry.tab) {
+      const next = Boolean(live);
+      if (entry.tab.hasLiveConnections !== next) {
+        entry.tab.hasLiveConnections = next;
+        if (entry.controller && typeof entry.controller.applyTabThrottling === 'function') entry.controller.applyTabThrottling();
+      }
+    }
   });
   ipcMain.on(IPC.TAB_USER_INPUT, (event) => {
     // The tab preload reports real pointer/key input so a pending Ctrl+T focus
