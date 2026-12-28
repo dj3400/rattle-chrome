@@ -1,5 +1,7 @@
 'use strict';
 
+const crypto = require('node:crypto');
+
 // A compact declarativeNetRequest (DNR) rule compiler and matcher for Rattle
 // Chrome. Electron ships the chrome.declarativeNetRequest API surface for
 // extensions, but its network stack does not enforce extension static/dynamic
@@ -1233,6 +1235,40 @@ function deserializeCompiledRuleSet(blobText) {
   return new CompiledRuleSet(options);
 }
 
+// Hash runtime rules with the same framing used by the extension shim and the
+// main-process engine. Keeping this here lets the compile worker use exactly
+// the same fingerprint without importing Electron or the engine.
+function runtimeRulesFingerprint(kind, rules) {
+  if (!Array.isArray(rules)) return '';
+  let payload;
+  try {
+    payload = JSON.stringify(rules);
+  } catch {
+    const parts = new Array(rules.length);
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || typeof rule !== 'object') {
+        parts[i] = 'null';
+        continue;
+      }
+      try {
+        parts[i] = JSON.stringify(rule);
+      } catch {
+        parts[i] = String(rule.id || '');
+      }
+    }
+    payload = parts.join(';');
+  }
+  const digest = crypto.createHash('sha1')
+    .update(String(kind))
+    .update(':')
+    .update(String(rules.length))
+    .update(':')
+    .update(payload)
+    .digest('base64url');
+  return `${kind}:${rules.length}:${digest}`;
+}
+
 module.exports = {
   CompiledRuleSet,
   compileRule,
@@ -1242,6 +1278,7 @@ module.exports = {
   createContext,
   resolveRedirect,
   resolveUpgrade,
+  runtimeRulesFingerprint,
   siteKey,
   electronResourceType,
   serializeCompiledRuleSet,

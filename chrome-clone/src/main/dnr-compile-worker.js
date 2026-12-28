@@ -1,19 +1,20 @@
 'use strict';
 
-// Worker thread that reads, parses and compiles an extension's static DNR
-// ruleset off the main thread. A 20+ MB / 80k-rule ruleset used to cost the
-// browser process ~1s of read + parse + compile on every startup (measured as
-// UI hitch spikes while the first pages load); in this worker the same work
-// never touches the main event loop. Only the compiled matcher data crosses
-// back as a single string.
+// Worker thread that reads/parses static DNR files or compiles in-memory
+// dynamic/session rules off the main thread. Static files avoid a large
+// structured-clone transfer; runtime rules can be passed directly because
+// they originate from JSON-like extension state. The compiled matcher and
+// (for runtime rules) its fingerprint cross back as data-only options.
 
 const { parentPort, workerData } = require('node:worker_threads');
 const fs = require('node:fs');
-const { compileRuleSet } = require('./dnr-filter.js');
+const { compileRuleSet, runtimeRulesFingerprint } = require('./dnr-filter.js');
 
 try {
-  const { file, meta, disabledRuleIds } = workerData;
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const { file, meta, disabledRuleIds, rules: inlineRules, kind, fingerprint } = workerData;
+  const raw = Array.isArray(inlineRules)
+    ? inlineRules
+    : (file ? JSON.parse(fs.readFileSync(file, 'utf8')) : inlineRules);
   let rules = raw;
   if (Array.isArray(disabledRuleIds) && disabledRuleIds.length) {
     const disabled = new Set(disabledRuleIds);
@@ -23,8 +24,12 @@ try {
   // Post the data-only options object: structured clone handles RegExp
   // natively and deserializes at C++ speed (~10x faster on the receiving
   // main thread than a JSON round trip with a reviver, measured).
+  const runtimeFingerprint = kind
+    ? (fingerprint || runtimeRulesFingerprint(kind, raw))
+    : '';
   parentPort.postMessage({
     ok: true,
+    fingerprint: runtimeFingerprint,
     options: {
       meta: compiled.meta,
       hostIndex: compiled.hostIndex,

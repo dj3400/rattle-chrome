@@ -262,6 +262,8 @@ function sourceDirStamp(dir) {
 // relative imports actually exist on disk. Catches stale loader files left by
 // an interrupted/same-version Chrome extension update before Electron tries
 // (and fails) to register the service worker.
+const LOADER_SCAN_MAX_BYTES = 256 * 1024;
+
 function verifyExtensionFiles(dir) {
   try {
     if (!hasManifest(dir)) return false;
@@ -279,12 +281,16 @@ function verifyExtensionFiles(dir) {
         const file = queue.shift();
         if (seen.has(file)) continue;
         seen.add(file);
-        let text = '';
-        try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
         checked += 1;
-        // Big bundled workers are already verified by existence; avoid reading
-        /// parsing a multi-megabyte JS bundle as a loader.
-        if (text.length > 256 * 1024) continue;
+        // Big bundled workers are already verified by existence; check their
+        // size before reading so a multi-megabyte bundle never becomes a
+        // main-thread UTF-8 string or import-parsing workload.
+        let stat;
+        try { stat = fs.statSync(file); } catch { return false; }
+        if (!stat.isFile()) return false;
+        if (stat.size > LOADER_SCAN_MAX_BYTES) continue;
+        let text;
+        try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
         const specs = [];
         for (const match of text.matchAll(/(?:^|[\r\n;])\s*import\s+(?:[^'"\r\n]*?\s+from\s+)?['"]([^'"]+)['"]\s*;?/g)) specs.push(match[1]);
         for (const match of text.matchAll(/importScripts\(\s*['"]([^'"]+)['"]\s*\)/g)) specs.push(match[1]);

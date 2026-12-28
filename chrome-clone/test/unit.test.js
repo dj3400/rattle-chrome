@@ -507,6 +507,35 @@ test('extension files: health check catches a stale service worker loader import
   }
 });
 
+test('extension files: health check skips large worker reads', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rattle-ext-large-worker-'));
+  const dir = path.join(root, 'ext');
+  const worker = path.join(dir, 'worker.js');
+  const originalReadFileSync = fs.readFileSync;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      manifest_version: 3,
+      name: 'Large worker fixture',
+      version: '1',
+      background: { service_worker: 'worker.js' },
+    }));
+    fs.writeFileSync(worker, Buffer.alloc(256 * 1024 + 1, 120));
+    fs.readFileSync = function (file, ...args) {
+      if (path.resolve(String(file)) === worker) throw new Error('large worker must not be read');
+      return originalReadFileSync.call(this, file, ...args);
+    };
+    try {
+      assert.equal(extensionFiles.verifyExtensionFiles(dir), true);
+    } finally {
+      fs.readFileSync = originalReadFileSync;
+    }
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('extension worker bridge: storage.session is isolated per extension', async () => {
   const { ExtensionWorkerBridge } = require('../src/main/extension-worker-bridge');
   const bridge = new ExtensionWorkerBridge({ handlers: {} });
@@ -862,6 +891,53 @@ test('extension compat: webNavigation URL filters are honored', () => {
   context.chrome.webNavigation.onCommitted._emit({ url: 'https://other.test/blocked' });
   assert.deepEqual(seen, ['https://example.com/allowed']);
   assert.deepEqual(allSeen, ['https://example.com/allowed', 'https://other.test/blocked']);
+});
+
+test('extension compat: restored workers do not synthesize onInstalled', async () => {
+  const vm = require('node:vm');
+  const { SHIM_FILES } = require('../src/main/extension-compat');
+  const run = async (restored) => {
+    const event = () => ({ addListener() {}, removeListener() {}, hasListener() { return false; } });
+    const storage = { gets: 0, sets: 0 };
+    const context = {
+      chrome: {
+        runtime: {
+          id: 'testext',
+          onMessage: event(),
+          onConnect: event(),
+          onInstalled: event(),
+          onStartup: event(),
+          getManifest() { return { manifest_version: 3 }; },
+          getURL(value) { return `chrome-extension://testext/${value}`; },
+          sendMessage() { return Promise.resolve(); },
+        },
+        storage: { local: {
+          get(_keys, callback) { storage.gets += 1; if (callback) callback({}); },
+          set() { storage.sets += 1; },
+        }, session: { get() {}, set() {} } },
+        tabs: {}, windows: {}, downloads: {}, action: {},
+        i18n: { getMessage() { return ''; } },
+      },
+      __rattleExtBridge: {
+        invoke(method) { return Promise.resolve(method === 'runtime.isRestored' ? restored : undefined); },
+      },
+      console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, URL, URLSearchParams, TextEncoder, TextDecoder,
+    };
+    context.globalThis = context;
+    vm.createContext(context);
+    vm.runInContext(SHIM_FILES['rattle-sw-shim.js'], context, { filename: 'rattle-sw-shim.js' });
+    let installed = 0;
+    context.chrome.runtime.onInstalled.addListener(() => { installed += 1; });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return { installed, ...storage };
+  };
+  const restored = await run(true);
+  assert.equal(restored.installed, 0);
+  assert.equal(restored.gets, 0);
+  const fresh = await run(false);
+  assert.equal(fresh.installed, 1);
+  assert.equal(fresh.gets, 1);
+  assert.equal(fresh.sets, 1);
 });
 
 test('webNavigation URL filters implement Chrome component and network matching', () => {

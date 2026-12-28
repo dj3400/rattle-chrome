@@ -1073,7 +1073,7 @@ const SHIM_FILES = {
     try {
       const installedEvent = makeEvent();
       chromeApi.runtime.onInstalled = installedEvent;
-      setTimeout(() => {
+      const runInstallGuard = () => {
         try {
           chromeApi.storage.local.get(['__rattle_oninstalled__'], (result) => {
             if (result && result.__rattle_oninstalled__) return;
@@ -1103,6 +1103,14 @@ const SHIM_FILES = {
             } catch {}
           });
         } catch {}
+      };
+      setTimeout(() => {
+        if (chromeApi.runtime.id) {
+          invokeCall('runtime.isRestored', [chromeApi.runtime.id], undefined, false)
+            .then((restored) => { if (!restored) runInstallGuard(); });
+        } else {
+          runInstallGuard();
+        }
       }, 120);
     } catch {}
   }

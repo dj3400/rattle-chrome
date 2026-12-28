@@ -38,7 +38,8 @@ const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
 const { googleSuggest: requestGoogleSuggest } = require('./google-suggest');
-const { readBoundedResponseBuffer, readFileWithinLimit, captureImageDataUrl } = require('./image-utils');
+const { readBoundedResponseBuffer, captureImageDataUrl } = require('./image-utils');
+const { readManifestForShell, extensionIconDataUrl } = require('./extension-shell-metadata');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -587,6 +588,15 @@ const extensionInjectionFileCache = createLruCache(512, {
   byteSize: (entry) => entry.bytes,
 });
 const extensionDirRuntimeCache = createLruCache(64);
+const restoredExtensionIds = new Set();
+
+function setExtensionRestored(ext, restored) {
+  for (const id of [ext && ext.id, ext && ext.runtimeId]) {
+    if (!id) continue;
+    if (restored) restoredExtensionIds.add(String(id));
+    else restoredExtensionIds.delete(String(id));
+  }
+}
 
 function ensureExtensionWorkerBridge() {
   if (!extensionWorkerBridgeInstance) {
@@ -601,7 +611,8 @@ function ensureExtensionWorkerBridge() {
 function installExtensionWorkerBridge(ses) {
   try {
     const bridge = ensureExtensionWorkerBridge();
-    bridge.setHandlers(buildExtensionWorkerHandlers());
+    // The constructor owns the stable handler set. Rebuilding it for every
+    // extension registration only allocates another large closure graph.
     bridge.install(ses);
   } catch (error) {
     console.warn('[extensions] API bridge unavailable:', error && error.message ? error.message : error);
@@ -1627,6 +1638,7 @@ function buildExtensionWorkerHandlers() {
     return filter;
   };
   const handlers = {
+    'runtime.isRestored': (runtimeId) => restoredExtensionIds.has(String(runtimeId || '')),
     'cookies.get': async (_runtimeId, details = {}) => {
       requireExtensionCookiePermission(_runtimeId);
       if (!details || typeof details.url !== 'string' || !details.url) throw new Error('Invalid URL');
@@ -3542,30 +3554,6 @@ function prepareExtensionForLoad(dir) {
   }
 }
 
-function extensionIconDataUrl(ext, manifest) {
-  try {
-    const source = (manifest && ((manifest.action && manifest.action.default_icon) || manifest.icons)) || null;
-    if (!source) return '';
-    let rel = '';
-    if (typeof source === 'string') rel = source;
-    else if (typeof source === 'object') {
-      const keys = Object.keys(source).map((key) => ({ key, n: Number(key) || 0 })).sort((a, b) => b.n - a.n);
-      if (keys.length) rel = source[keys[0].key];
-    }
-    if (!rel) return '';
-    const base = path.resolve(ext.path);
-    const file = path.resolve(base, String(rel).replace(/^\/+/, ''));
-    if (!file.startsWith(base + path.sep) || !fs.existsSync(file)) return '';
-    const bytes = readFileWithinLimit(file, 512 * 1024);
-    if (!bytes) return '';
-    const extName = path.extname(file).toLowerCase();
-    const mime = extName === '.svg' ? 'image/svg+xml' : extName === '.webp' ? 'image/webp' : 'image/png';
-    return `data:${mime};base64,${bytes.toString('base64')}`;
-  } catch {
-    return '';
-  }
-}
-
 // UI-facing extension metadata shared by the browser shell (toolbar actions and
 // the extensions dropdown) and chrome://extensions. Shell state normally omits
 // internal page data, so extensions must be included explicitly.
@@ -3574,36 +3562,50 @@ let extensionShellCacheList = [];
 const extensionEntryCache = new Map();
 let currentExtensionShellSignature = '';
 
-function extensionShellList() {
-  const extensions = store && store.data && Array.isArray(store.data.extensions) ? store.data.extensions : [];
+function extensionShellSignature(extensions) {
   let signature = '';
   for (const ext of extensions) {
     if (!ext) continue;
     signature += `${ext.id || ''}|${ext.path || ''}|${ext.enabled ? 1 : 0}|${ext.runtimeId || ''}|${ext.updatedAt || 0}|${ext.name || ''};`;
   }
+  return signature;
+}
+
+function extensionEntryKey(ext) {
+  return `${ext.id || ''}|${ext.path || ''}|${ext.enabled ? 1 : 0}|${ext.runtimeId || ''}|${ext.updatedAt || 0}|${ext.name || ''}`;
+}
+
+function makeExtensionShellEntry(ext, manifest, actionIcon) {
+  const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
+  const rawActionTitle = manifest && manifest.action && manifest.action.default_title ? manifest.action.default_title : '';
+  // Manifests often use __MSG_*__ placeholders; show the extension's real
+  // name instead of the raw placeholder in toolbar tooltips.
+  const actionTitle = rawActionTitle && !/^__MSG_/i.test(rawActionTitle) ? rawActionTitle : (ext.name || '');
+  const actionPopup = manifest && manifest.action && manifest.action.default_popup ? manifest.action.default_popup : '';
+  return {
+    ...ext,
+    optionsPage: optionsPage || '',
+    actionTitle,
+    actionPopup,
+    actionIcon,
+    hasAction: Boolean(manifest && manifest.action),
+  };
+}
+
+function extensionShellList() {
+  const extensions = store && store.data && Array.isArray(store.data.extensions) ? store.data.extensions : [];
+  const signature = extensionShellSignature(extensions);
   currentExtensionShellSignature = signature;
   if (signature === extensionShellCacheSignature) return extensionShellCacheList;
   const list = extensions.map((ext) => {
     if (!ext) return ext;
-    const entryKey = `${ext.id || ''}|${ext.path || ''}|${ext.enabled ? 1 : 0}|${ext.runtimeId || ''}|${ext.updatedAt || 0}|${ext.name || ''}`;
-    let entry = extensionEntryCache.get(entryKey);
-    if (entry) return entry;
-    let manifest = null;
-    try { manifest = getExtensionCompat().readManifest(ext.path); } catch { /* ignore */ }
-    const optionsPage = manifest && (manifest.options_ui && manifest.options_ui.page ? manifest.options_ui.page : manifest.options_page);
-    const rawActionTitle = manifest && manifest.action && manifest.action.default_title ? manifest.action.default_title : '';
-    // Manifests often use __MSG_*__ placeholders; show the extension's real
-    // name instead of the raw placeholder in toolbar tooltips.
-    const actionTitle = rawActionTitle && !/^__MSG_/i.test(rawActionTitle) ? rawActionTitle : (ext.name || '');
-    const actionPopup = manifest && manifest.action && manifest.action.default_popup ? manifest.action.default_popup : '';
-    entry = {
-      ...ext,
-      optionsPage: optionsPage || '',
-      actionTitle,
-      actionPopup,
-      actionIcon: extensionIconDataUrl(ext, manifest),
-      hasAction: Boolean(manifest && manifest.action),
-    };
+    const entryKey = extensionEntryKey(ext);
+    const cached = extensionEntryCache.get(entryKey);
+    if (cached) return cached;
+    // Shell metadata only needs the manifest. Avoid loading the large
+    // compatibility module until an extension is actually restored.
+    const manifest = readManifestForShell(ext.path);
+    const entry = makeExtensionShellEntry(ext, manifest, extensionIconDataUrl(ext, manifest));
     extensionEntryCache.set(entryKey, entry);
     return entry;
   });
@@ -3614,6 +3616,7 @@ function extensionShellList() {
 
 const syncExtensionRuntime = {
   loadExtension: async (dir, id, runtimeId) => {
+    setExtensionRestored({ id, runtimeId }, true);
     const ses = session.fromPartition(PERSIST_PARTITION);
     for (const candidate of [runtimeId, id]) {
       if (!candidate) continue;
@@ -3621,11 +3624,19 @@ const syncExtensionRuntime = {
       dnrUnregisterExtension(candidate);
     }
     prepareExtensionForLoad(dir);
-    const loaded = await ses.loadExtension(dir, { allowFileAccess: true });
+    let loaded;
+    try {
+      loaded = await ses.loadExtension(dir, { allowFileAccess: true });
+    } catch (error) {
+      setExtensionRestored({ id, runtimeId }, false);
+      throw error;
+    }
+    setExtensionRestored({ id, runtimeId: loaded && loaded.id ? loaded.id : runtimeId }, true);
     dnrRegisterExtension(dir, loaded, { id, runtimeId: loaded && loaded.id ? loaded.id : runtimeId });
     return loaded;
   },
   removeExtension: async (id, runtimeId) => {
+    setExtensionRestored({ id, runtimeId }, false);
     const ses = session.fromPartition(PERSIST_PARTITION);
     for (const candidate of [runtimeId, id]) {
       if (!candidate) continue;
@@ -4062,6 +4073,7 @@ async function restorePersistedExtensions() {
   if (!store) return;
   const ses = session.fromPartition(PERSIST_PARTITION);
   const enabled = (store.data.extensions || []).filter((ext) => ext && ext.enabled && ext.path && ext.id);
+  for (const ext of enabled) setExtensionRestored(ext, true);
   const light = [];
   const heavy = [];
   for (const ext of enabled) {
@@ -4125,10 +4137,12 @@ async function restorePersistedExtensions() {
         ext.runtimeId = loaded.id;
         changed = true;
       }
+      setExtensionRestored(ext, true);
       if (HITCH_DEBUG) hitchLog('loadOneStage', { id: ext.id, stage: 'loadExtension', ms: Math.round(performance.now() - tStage), total: Math.round(performance.now() - tLoad) });
       dnrRegisterExtension(ext.path, loaded, ext);
     } catch (error) {
       console.warn(`[extensions] could not restore ${ext.name || ext.id}:`, error.message);
+      setExtensionRestored(ext, false);
       ext.enabled = false;
       changed = true;
     } finally {
@@ -4149,6 +4163,7 @@ async function restorePersistedExtensions() {
         heavyExtensionIds.add(ext.runtimeId || ext.id);
       } catch (error) {
         console.warn(`[extensions] could not register ${ext.name || ext.id}:`, error.message);
+        setExtensionRestored(ext, false);
         ext.enabled = false;
         changed = true;
       }
@@ -4292,7 +4307,7 @@ function normalizeForLoad(targetUrl) {
   if (typeof targetUrl !== 'string' || !targetUrl) return 'rattle://newtab/';
   if (/^chrome:\/\//i.test(targetUrl)) return urlTools.toTargetUrl(targetUrl);
   if (/^about:newtab\/?$/i.test(targetUrl) || /^about:blank\/?$/i.test(targetUrl)) return 'rattle://newtab/';
-  if (/^(https?:|file:|rattle:|view-source:)/i.test(targetUrl)) return targetUrl;
+  if (/^(https?:|file:|rattle:|view-source:|chrome-extension:)/i.test(targetUrl)) return targetUrl;
   return resolveInput(targetUrl).url;
 }
 
@@ -4319,7 +4334,7 @@ function sanitizeSessionHistory(history, target) {
   const entries = [];
   for (const entry of history.entries) {
     if (!entry || typeof entry.url !== 'string' || !entry.url || entry.url.length > 4096) continue;
-    if (!/^(https?:|file:|rattle:|view-source:)/i.test(entry.url)) continue;
+    if (!/^(https?:|file:|rattle:|view-source:|chrome-extension:)/i.test(entry.url)) continue;
     entries.push({ url: normalizeForLoad(entry.url), title: typeof entry.title === 'string' ? entry.title.slice(0, 300) : '' });
     if (entries.length >= SESSION_HISTORY_MAX) break;
   }
@@ -8080,6 +8095,8 @@ class BrowserWindowController {
           const dir = result.filePaths[0];
           const manifestPath = path.join(dir, 'manifest.json');
           const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const existing = store.data.extensions.find((ext) => ext && ext.path && path.resolve(ext.path) === path.resolve(dir));
+          setExtensionRestored(existing, false);
           const ses = session.fromPartition(PERSIST_PARTITION);
           prepareExtensionForLoad(dir);
           const loaded = await ses.loadExtension(dir, { allowFileAccess: true });
@@ -8121,6 +8138,7 @@ class BrowserWindowController {
           await getCrxTools().downloadCrxToFile(extensionId, crxPath, { prodVersion: process.versions.chrome });
           getCrxTools().installCrxFile(crxPath, destDir);
           const manifest = JSON.parse(fs.readFileSync(path.join(destDir, 'manifest.json'), 'utf8'));
+          setExtensionRestored(existing || { id: extensionId, runtimeId: existing && existing.runtimeId }, false);
           if (existing) {
             try { ses.removeExtension(existing.runtimeId || extensionId); } catch { /* not loaded yet */ }
             dnrUnregisterExtension(existing.runtimeId, extensionId);
@@ -8166,6 +8184,7 @@ class BrowserWindowController {
           }
         } catch { /* extension may already be gone */ }
         clearExtensionRuntimeStateFor([ext && ext.runtimeId, payload.id]);
+        setExtensionRestored(ext || { id: payload.id }, false);
         store.removeExtension(payload.id);
         // Store-installed extensions live under <userData>/extensions/<id>; clean up.
         try {
@@ -8185,15 +8204,19 @@ class BrowserWindowController {
               ses.removeExtension(ext.runtimeId || ext.id);
               dnrUnregisterExtension(ext.runtimeId, ext.id);
               clearExtensionRuntimeStateFor([ext.runtimeId, ext.id]);
+              setExtensionRestored(ext, false);
               store.setExtensionEnabled(ext.id, false);
             } else {
+              setExtensionRestored(ext, true);
               prepareExtensionForLoad(ext.path);
               const loaded = await ses.loadExtension(ext.path, { allowFileAccess: true });
               if (loaded && loaded.id) ext.runtimeId = loaded.id;
+              setExtensionRestored(ext, true);
               dnrRegisterExtension(ext.path, loaded, ext);
               store.setExtensionEnabled(ext.id, true);
             }
           } catch (error) {
+            if (!ext.enabled) setExtensionRestored(ext, false);
             actionError = `Could not ${ext.enabled ? 'disable' : 'enable'} extension: ${error.message}`;
           }
         }

@@ -1,5 +1,6 @@
 ﻿chrome-clone/node_modules/
 chrome-clone/dist/
+chrome-clone/dist-candidate/
 chrome-clone/test-output/
 chrome-clone/test/.smoke-profile/
 chrome-clone/test/.smoke-downloads/

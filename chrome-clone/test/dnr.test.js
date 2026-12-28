@@ -11,6 +11,7 @@ const {
   createContext,
   resolveRedirect,
   resolveUpgrade,
+  runtimeRulesFingerprint,
   serializeCompiledRuleSet,
   deserializeCompiledRuleSet,
   ACTION_RANK,
@@ -342,4 +343,34 @@ test('static rulesets compile in a worker thread off the main thread', async () 
   assert.equal(restored.stats.compiled, 2);
   assert.equal(findRule(restored, 'https://worker-block.example/x')?.action, 'block');
   assert.equal(findRule(restored, 'https://allow-77.example/x')?.action, 'allow');
+});
+
+test('runtime rulesets compile in a worker with matching rules and fingerprint', async () => {
+  const { Worker } = require('node:worker_threads');
+  const path = require('node:path');
+  const workerFile = path.join(__dirname, '..', 'src', 'main', 'dnr-compile-worker.js');
+  const meta = { extensionId: 'runtime-e', runtimeId: 'runtime-e', source: 'dynamic' };
+  const rules = [
+    { id: 1, priority: 1, action: { type: 'block' }, condition: { urlFilter: '||worker-runtime.example^' } },
+    { id: 2, priority: 3, action: { type: 'allow' }, condition: { urlFilter: '||worker-runtime.example/allowed' } },
+    { id: 3, priority: 2, action: { type: 'block' }, condition: { regexFilter: '/worker-[0-9]+\\.js' } },
+  ];
+  const expected = compileRuleSet(rules, meta);
+  const message = await new Promise((resolve, reject) => {
+    const worker = new Worker(workerFile, {
+      workerData: { rules, kind: 'dynamic', meta, fingerprint: '', disabledRuleIds: [] },
+    });
+    worker.once('message', (result) => {
+      worker.terminate();
+      result.ok ? resolve(result) : reject(new Error(result.error));
+    });
+    worker.once('error', reject);
+  });
+  const { CompiledRuleSet } = require('../src/main/dnr-filter');
+  const restored = new CompiledRuleSet(message.options);
+  assert.equal(message.fingerprint, runtimeRulesFingerprint('dynamic', rules));
+  assert.equal(restored.stats.compiled, expected.stats.compiled);
+  assert.equal(findRule(restored, 'https://worker-runtime.example/x')?.id, 1);
+  assert.equal(findRule(restored, 'https://worker-runtime.example/allowed')?.action, 'allow');
+  assert.equal(findRule(restored, 'https://cdn.example/worker-42.js')?.id, 3);
 });
