@@ -16,6 +16,7 @@ const {
   safeStorage,
   components,
   screen,
+  desktopCapturer,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -229,6 +230,15 @@ function isMediaTabUrl(rawUrl) {
   try {
     const host = new URL(String(rawUrl || '')).hostname.toLowerCase();
     return /(^|\.)(youtube\.com|youtu\.be|netflix\.com|primevideo\.com|hulu\.com|disneyplus\.com|spotify\.com|twitch\.tv|max\.com|peacocktv\.com)$/.test(host);
+  } catch { return false; }
+}
+// Chat, meeting and collaboration sites hold a live WebSocket/WebRTC session.
+// Discarding their background tab closes that session, so the user drops out
+// of Discord (or a call) whenever they use another tab. Never discard these.
+function isLiveConnectionTabUrl(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl || '')).hostname.toLowerCase();
+    return /(^|\.)(discord\.com|discordapp\.com|discord\.gg|slack\.com|web\.whatsapp\.com|messenger\.com|meet\.google\.com|teams\.microsoft\.com|zoom\.us|web\.telegram\.org)$/.test(host);
   } catch { return false; }
 }
 // Scale the soft memory budget with installed RAM instead of discarding tabs
@@ -3036,6 +3046,20 @@ function ensureSession(partition) {
     return permissionDecisions.get(`${partitionKey}|${origin}|${permission}`) === 'allow';
   });
 
+  // getDisplayMedia (Discord, Meet, Teams screen share) needs a handler that
+  // picks the source. Without one Electron rejects the request outright, which
+  // is why screen share silently fails on web Discord. The site's own
+  // permission was already decided by the handlers above; this only supplies
+  // the screen the user allowed. Shares the primary screen.
+  ses.setDisplayMediaRequestHandler((request, callback) => {
+    desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+      .then((sources) => {
+        const screen = sources && sources[0];
+        callback(screen ? { video: screen } : {});
+      })
+      .catch(() => callback({}));
+  }, { useSystemPicker: false });
+
   ses.on('will-download', (event, item, webContents) => {
     handleWillDownload(ses, event, item, webContents);
   });
@@ -5532,6 +5556,7 @@ class BrowserWindowController {
     const activeId = this.activeTabId;
     const candidates = [...this.tabs.values()]
       .filter((tab) => tab && tab.id !== activeId && tab.wc && !tab.isAudible && !tab.error && !tab.showingSafety)
+      .filter((tab) => !isLiveConnectionTabUrl(tab.actualUrl || tab.url))
       .sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
     if (!candidates.length) return;
     let discarded = 0;
