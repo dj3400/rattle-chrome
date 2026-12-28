@@ -75,6 +75,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const permissionAllow = $('permissionAllow');
   const dangerPrompt = $('dangerPrompt');
   const clearDataPrompt = $('clearDataPrompt');
+  const createShortcutPrompt = $('createShortcutPrompt');
+  const createShortcutName = $('createShortcutName');
+  const createShortcutUrl = $('createShortcutUrl');
   const clearDataRange = $('clearDataRange');
   const clearDataHistory = $('clearDataHistory');
   const clearDataCookies = $('clearDataCookies');
@@ -307,7 +310,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
       || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !siteInfoPanel.hidden || !permissionPrompt.hidden
-      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
+      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !createShortcutPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
       || Boolean(restorePrompt && !restorePrompt.hidden);
   }
 
@@ -1669,6 +1672,18 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   $('clearDataClose').addEventListener('click', () => closeClearDataPrompt());
   $('clearDataCancel').addEventListener('click', () => closeClearDataPrompt());
   $('clearDataConfirm').addEventListener('click', () => confirmClearData());
+  $('createShortcutClose').addEventListener('click', () => closeCreateShortcutPrompt());
+  $('createShortcutCancel').addEventListener('click', () => closeCreateShortcutPrompt());
+  $('createShortcutConfirm').addEventListener('click', () => confirmCreateShortcut());
+  for (const input of [createShortcutName, createShortcutUrl]) {
+    if (!input) continue;
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        confirmCreateShortcut();
+      }
+    });
+  }
   translateBtn.addEventListener('mousedown', (event) => event.preventDefault());
   translateBtn.addEventListener('click', () => toggleTranslateBubble());
   translateGo.addEventListener('click', () => {
@@ -1939,6 +1954,50 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (clearDataPrompt) clearDataPrompt.hidden = true;
   }
 
+  function openCreateShortcutPrompt() {
+    if (!createShortcutPrompt) return;
+    const tab = activeTab();
+    let name = tab && tab.title ? tab.title : '';
+    let url = tab && tab.url ? tab.url : '';
+    if (url && !/^https?:\/\//i.test(url)) {
+      url = url === 'chrome://newtab/' ? '' : url;
+    }
+    if (!name && url) {
+      try { name = new URL(url).hostname.replace(/^www\./, ''); } catch { name = ''; }
+    }
+    closePopups('create-shortcut');
+    closeDropdown();
+    updateSnapshotPosition();
+    createShortcutName.value = name;
+    createShortcutUrl.value = url;
+    createShortcutPrompt.hidden = false;
+    createShortcutName.focus();
+    createShortcutName.select();
+  }
+
+  function closeCreateShortcutPrompt() {
+    if (createShortcutPrompt) createShortcutPrompt.hidden = true;
+  }
+
+  function confirmCreateShortcut() {
+    const title = createShortcutName.value.trim();
+    let raw = createShortcutUrl.value.trim();
+    if (raw && !/^[a-z][a-z0-9+.-]*:/i.test(raw)) raw = `https://${raw}`;
+    let url = '';
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') url = parsed.href;
+    } catch { url = ''; }
+    if (!url) {
+      createShortcutUrl.focus();
+      showToast('Enter a valid web address');
+      return;
+    }
+    closeCreateShortcutPrompt();
+    api.command({ type: 'internal:action', action: 'shortcuts.add', payload: { title: title || undefined, url } });
+    showToast('Shortcut created');
+  }
+
   function confirmClearData() {
     const options = {
       range: clearDataRange.value,
@@ -2022,7 +2081,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         { label: 'Save page as…', icon: 'i-download', shortcut: 'Ctrl+S', action: 'save-page' },
         { label: 'Translate…', icon: 'i-translate', action: 'translate' },
         { label: 'AI Mode', icon: 'i-sparkle', action: 'ai-mode' },
-        { label: 'Create shortcut…', icon: 'i-window', disabled: true },
+        { label: 'Create shortcut…', icon: 'i-window', action: 'create-shortcut' },
         { label: 'Clear browsing data…', icon: 'i-trash', shortcut: 'Ctrl+Shift+Del', action: 'clear-data' },
         { sep: true },
         { label: 'Developer tools', icon: 'i-code', shortcut: 'Ctrl+Shift+I', action: 'devtools' },
@@ -2292,6 +2351,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       case 'webstore': closePopups(); api.command({ type: 'nav:go', input: 'https://chromewebstore.google.com/' }); return;
       case 'print': closePopups(); api.command({ type: 'window:print' }); return;
       case 'save-page': closePopups(); api.command({ type: 'window:save-page' }); return;
+      case 'create-shortcut': api.command({ type: 'page:create-shortcut' }); return;
       case 'clear-data': closePopups(); api.command({ type: 'page:clear-data' }); return;
       case 'devtools': closePopups(); api.command({ type: 'window:devtools' }); return;
       case 'bookmark-tab': closePopups(); api.command({ type: 'bookmark:toggle' }); return;
@@ -2752,6 +2812,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (clearDataPrompt && !clearDataPrompt.hidden && !clearDataPrompt.contains(target)) {
       closeClearDataPrompt();
     }
+    if (createShortcutPrompt && !createShortcutPrompt.hidden && !createShortcutPrompt.contains(target)) {
+      closeCreateShortcutPrompt();
+    }
   }, true);
 
   let resizeFrame = 0;
@@ -2905,7 +2968,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, createShortcutPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
     if (node) popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
@@ -2959,6 +3022,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       showDangerPrompt(message.prompt || null);
     } else if (message.type === 'ui:clear-data-open') {
       openClearDataPrompt();
+    } else if (message.type === 'ui:create-shortcut-open') {
+      openCreateShortcutPrompt();
     } else if (message.type === 'ui:translate-state') {
       const info = message.state || {};
       translateResetSignature = null;
@@ -2998,6 +3063,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       event.preventDefault();
       event.stopPropagation();
       closeClearDataPrompt();
+      return;
+    }
+    if (createShortcutPrompt && !createShortcutPrompt.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCreateShortcutPrompt();
       return;
     }
     if (dangerRequest && !dangerPrompt.hidden) {

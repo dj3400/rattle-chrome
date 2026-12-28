@@ -269,6 +269,27 @@
       </div>
     </div>
 
+    <div id="createShortcutPrompt" class="clear-data-prompt" role="dialog" aria-modal="false" aria-labelledby="createShortcutTitle" hidden>
+      <div class="clear-data-head">
+        <div id="createShortcutTitle" class="clear-data-title">Create shortcut</div>
+        <button id="createShortcutClose" class="restore-prompt-close" type="button" title="Close" aria-label="Close">
+          <svg class="icon icon-16"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <label class="clear-data-row" for="createShortcutName">
+        <span>Name</span>
+        <input id="createShortcutName" class="shortcut-input" type="text" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="clear-data-row" for="createShortcutUrl">
+        <span>URL</span>
+        <input id="createShortcutUrl" class="shortcut-input" type="text" spellcheck="false" autocomplete="off">
+      </label>
+      <div class="clear-data-actions">
+        <button id="createShortcutCancel" class="permission-btn" type="button">Cancel</button>
+        <button id="createShortcutConfirm" class="permission-btn primary" type="button">Create</button>
+      </div>
+    </div>
+
     <div id="tabSearchPanel" class="tab-search-panel" hidden>
       <div class="tab-search-header">
         <svg class="icon icon-18"><use href="#i-search"/></svg>

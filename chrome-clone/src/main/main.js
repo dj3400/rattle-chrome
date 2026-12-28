@@ -8794,6 +8794,9 @@ class BrowserWindowController {
       case 'page:clear-data':
         this.openClearDataDialog();
         break;
+      case 'page:create-shortcut':
+        if (!this.incognito) this.sendToShell({ type: 'ui:create-shortcut-open' });
+        break;
       case 'clear-browsing-data:confirm':
         await this.clearBrowsingData(payload);
         break;

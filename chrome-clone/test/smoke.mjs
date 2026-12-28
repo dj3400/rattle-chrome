@@ -808,6 +808,22 @@ async function main() {
       assert(menuLabels.includes(expected), `menu contains "${expected}"`);
     }
     ok('Chrome menu opens with expected entries', `${menuLabels.length} labels`);
+    // More tools -> Create shortcut… opens a prefilled prompt, rejects non-web
+    // URLs, and adds the shortcut to the New Tab page.
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'More tools'); item.click(); return true; })()`);
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'Create shortcut…'); item.click(); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#createShortcutPrompt').hidden`)) === false, { label: 'create shortcut prompt open' });
+    const shortcutPrefill = await shell.evaluate(`({ name: document.querySelector('#createShortcutName').value, url: document.querySelector('#createShortcutUrl').value })`);
+    assertEqual(shortcutPrefill.name, 'Smoke Home', 'create shortcut name prefilled from active tab');
+    assertEqual(shortcutPrefill.url, siteUrl, 'create shortcut URL prefilled from active tab');
+    await shell.evaluate(`(() => { const name = document.querySelector('#createShortcutName'); const url = document.querySelector('#createShortcutUrl'); name.value = 'Smoke Shortcut'; url.value = 'javascript:alert(1)'; document.querySelector('#createShortcutConfirm').click(); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#toast').textContent`)) === 'Enter a valid web address', { label: 'invalid shortcut URL rejected' });
+    assertEqual(await shell.evaluate(`document.querySelector('#createShortcutPrompt').hidden`), false, 'prompt stays open after invalid URL');
+    await shell.evaluate(`(() => { document.querySelector('#createShortcutUrl').value = ${JSON.stringify(siteUrl)}; document.querySelector('#createShortcutConfirm').click(); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#createShortcutPrompt').hidden`)) === true, { label: 'create shortcut prompt closes after confirm' });
+    ok('Create shortcut prompt prefills active tab, rejects non-web URL, and confirms valid URL');
+    await shell.evaluate(`document.querySelector('#menuBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#menu').hidden`)) === false, { label: 'main menu reopened' });
     await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'Settings'); item.click(); return true; })()`);
     const settingsTarget = await tabTarget(cdpPort, (item) => item.url.startsWith('rattle://settings'), 'settings target');
     const settings = track(await connectTarget(settingsTarget, 'settings'));
@@ -1012,6 +1028,8 @@ async function main() {
     const ntp2 = await tabTarget(cdpPort, (item) => item.url === 'rattle://newtab/', 'fresh NTP target');
     const ntp2Cdp = track(await connectTarget(ntp2, 'ntp for find'));
     await waitFor(async () => (await ntp2Cdp.evaluate(`document.querySelectorAll('.ntp-shortcut').length`)) >= 2, { label: 'fresh NTP ready' });
+    await waitFor(async () => (await ntp2Cdp.evaluate(`[...document.querySelectorAll('.ntp-shortcut-label')].some((node) => node.textContent === 'Smoke Shortcut')`)) === true, { label: 'created shortcut tile appears on NTP' });
+    ok('Create shortcut adds a tile to the New Tab page');
     await ntp2Cdp.evaluate(`(() => { const input = document.querySelector('#ntpSearchInput'); input.value = ${JSON.stringify(siteUrl)}; input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#ntpSearchForm').requestSubmit(); return true; })()`);
     const localHome = await tabTarget(cdpPort, (item) => item.url === siteUrl, 'local home for find');
     const localCdp = track(await connectTarget(localHome, 'local home for find'));

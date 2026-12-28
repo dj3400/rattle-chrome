@@ -305,6 +305,18 @@ html[data-theme="dark"] .app {
   cursor: pointer;
 }
 
+.shortcut-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--surface-border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: 13px var(--font);
+}
+
 .clear-data-actions {
   display: flex;
   justify-content: flex-end;
