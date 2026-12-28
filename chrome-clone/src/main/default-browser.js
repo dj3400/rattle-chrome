@@ -6,9 +6,20 @@ const WEB_FILE_EXTENSIONS = ['.html', '.htm', '.shtml', '.xht', '.xhtml'];
 const WEB_FILE_PROG_ID = 'RattleChromeWebDocument';
 const USER_CHOICE_ROOT = 'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations';
 const CLASS_ROOTS = ['HKCU\\Software\\Classes', 'HKLM\\Software\\Classes'];
+const BROWSER_CLIENT_KEY = 'HKCU\\Software\\Clients\\StartMenuInternet\\Rattle Chrome';
+const BROWSER_CAPABILITIES_KEY = `${BROWSER_CLIENT_KEY}\\Capabilities`;
+const REGISTERED_APPLICATIONS_KEY = 'HKCU\\Software\\RegisteredApplications';
 
 function quoteWindowsArgument(value) {
   return `"${value}"`;
+}
+
+function addRegistryValue(run, key, valueName, value) {
+  const args = ['add', key];
+  if (valueName === '(Default)') args.push('/ve');
+  else args.push('/v', valueName);
+  args.push('/t', 'REG_SZ', '/d', value, '/f');
+  run('reg.exe', args);
 }
 
 function queryRegistryValue(key, valueName) {
@@ -147,9 +158,45 @@ function registerWebFileAssociations(options = {}) {
   return [...WEB_FILE_EXTENSIONS];
 }
 
+// Advertise the browser to Windows' Default apps page. This is deliberately
+// separate from UserChoice: Windows still requires the user's confirmation.
+function registerWindowsBrowserCapabilities(options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform !== 'win32') return false;
+  const executablePath = options.executablePath || process.execPath;
+  const defaultApp = options.defaultApp === undefined ? process.defaultApp : options.defaultApp;
+  const appRoot = options.appRoot || '';
+  const run = options.run || ((file, args) => execFileSync(file, args, { stdio: 'ignore' }));
+  const commandParts = [quoteWindowsArgument(executablePath)];
+  if (defaultApp && appRoot) commandParts.push(quoteWindowsArgument(appRoot));
+  const command = commandParts.join(' ');
+  const icon = `${executablePath},0`;
+  const writes = [
+    [BROWSER_CAPABILITIES_KEY, 'ApplicationName', 'Rattle Chrome'],
+    [BROWSER_CAPABILITIES_KEY, 'ApplicationDescription', 'Rattle Chrome web browser'],
+    [BROWSER_CAPABILITIES_KEY, 'ApplicationIcon', icon],
+    [BROWSER_CAPABILITIES_KEY, 'ApplicationCompany', 'Rattle'],
+    [`${BROWSER_CAPABILITIES_KEY}\\Startmenu`, 'StartMenuInternet', 'Rattle Chrome'],
+    [`${BROWSER_CLIENT_KEY}\\shell\\open\\command`, '(Default)', command],
+    [`HKCU\\Software\\Classes\\${WEB_FILE_PROG_ID}`, '(Default)', 'Rattle Chrome HTML Document'],
+    [`HKCU\\Software\\Classes\\${WEB_FILE_PROG_ID}\\DefaultIcon`, '(Default)', icon],
+  ];
+  for (const protocol of ['http', 'https']) {
+    writes.push([`${BROWSER_CAPABILITIES_KEY}\\URLAssociations`, protocol, WEB_FILE_PROG_ID]);
+  }
+  for (const extension of WEB_FILE_EXTENSIONS) {
+    writes.push([`${BROWSER_CAPABILITIES_KEY}\\FileAssociations`, extension, WEB_FILE_PROG_ID]);
+  }
+  for (const [key, valueName, value] of writes) addRegistryValue(run, key, valueName, value);
+  // Add the enumeration entry last, after the capabilities it references exist.
+  addRegistryValue(run, REGISTERED_APPLICATIONS_KEY, 'Rattle Chrome', 'Software\\Clients\\StartMenuInternet\\Rattle Chrome\\Capabilities');
+  return true;
+}
+
 module.exports = {
   registerDefaultProtocols,
   registerWebFileAssociations,
+  registerWindowsBrowserCapabilities,
   isWindowsDefaultBrowser,
   commandTargetsApp,
   parseRegistryValue,

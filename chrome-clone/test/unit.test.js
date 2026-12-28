@@ -27,7 +27,7 @@ const googleAccount = require('../src/main/google-account');
 const extensionFiles = require('../src/main/extension-files');
 const { evaluateExpression } = require('../src/shared/calculator');
 const { rankLocalSuggestions, matchTier } = require('../src/shared/omnibox');
-const { registerDefaultProtocols, registerWebFileAssociations, isWindowsDefaultBrowser, commandTargetsApp, parseRegistryValue, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
+const { registerDefaultProtocols, registerWebFileAssociations, registerWindowsBrowserCapabilities, isWindowsDefaultBrowser, commandTargetsApp, parseRegistryValue, WEB_FILE_EXTENSIONS } = require('../src/main/default-browser');
 const { createBoundedPromiseCache } = require('../src/main/bounded-promise-cache');
 const { createLruCache } = require('../src/main/lru-cache');
 const { calculateTabDropTarget } = require('../src/shared/tab-drop');
@@ -1412,6 +1412,24 @@ test('default browser web file associations use per-user classes without UserCho
   assert.equal(calls[0][1].some((arg) => arg.includes('"C:\\Browser\\Rattle Chrome.exe" "%1"')), true);
   calls.length = 0;
   assert.deepEqual(registerWebFileAssociations({ ...options, platform: 'linux' }), []);
+  assert.equal(calls.length, 0);
+});
+
+test('Windows browser capabilities advertise Rattle without writing UserChoice', () => {
+  const calls = [];
+  const options = {
+    platform: 'win32', executablePath: 'C:\\Browser\\Rattle Chrome.exe', defaultApp: false,
+    run: (file, args) => calls.push([file, args]),
+  };
+  assert.equal(registerWindowsBrowserCapabilities(options), true);
+  const args = calls.map(([, values]) => values);
+  assert(args.some((values) => values.includes('HKCU\\Software\\RegisteredApplications') && values.includes('Rattle Chrome')));
+  assert(args.some((values) => values.includes('HKCU\\Software\\Clients\\StartMenuInternet\\Rattle Chrome\\Capabilities\\URLAssociations') && values.includes('http') && values.includes('RattleChromeWebDocument')));
+  assert(args.some((values) => values.includes('HKCU\\Software\\Clients\\StartMenuInternet\\Rattle Chrome\\Capabilities\\FileAssociations') && values.includes('.html') && values.includes('RattleChromeWebDocument')));
+  assert(args.some((values) => values.includes('HKCU\\Software\\Clients\\StartMenuInternet\\Rattle Chrome\\shell\\open\\command') && values.includes('"C:\\Browser\\Rattle Chrome.exe"')));
+  assert.equal(calls.some(([, values]) => values.some((value) => String(value).includes('UserChoice'))), false);
+  calls.length = 0;
+  assert.equal(registerWindowsBrowserCapabilities({ ...options, platform: 'linux' }), false);
   assert.equal(calls.length, 0);
 });
 
