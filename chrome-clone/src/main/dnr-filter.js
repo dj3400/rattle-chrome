@@ -1199,6 +1199,40 @@ function createContext(details) {
   };
 }
 
+// Serialize a CompiledRuleSet's data-only options for transfer across a
+// worker boundary or process restart. RegExp objects (token/scan matchers)
+// are encoded by the replacer and revived by deserializeCompiledRuleSet.
+function serializeCompiledRuleSet(compiled) {
+  return JSON.stringify({
+    meta: compiled.meta,
+    hostIndex: compiled.hostIndex,
+    initiatorIndex: compiled.initiatorIndex,
+    ac: compiled.ac,
+    scanRules: compiled.scanRules,
+    alwaysRules: compiled.alwaysRules,
+    modifyRules: compiled.modifyRules,
+    stats: compiled.stats,
+  }, (key, value) => {
+    if (value instanceof RegExp) return { __rattleRegex: [value.source, value.flags] };
+    return value;
+  });
+}
+
+function reviveCompiledOptionsValue(key, value) {
+  if (value && Array.isArray(value.__rattleRegex) && value.__rattleRegex.length === 2) {
+    return new RegExp(value.__rattleRegex[0], value.__rattleRegex[1]);
+  }
+  return value;
+}
+
+// Rebuild a matcher-ready CompiledRuleSet from serializeCompiledRuleSet output.
+// The constructor rebuilds the hostMap/initiatorMap facades and runtime caches,
+// so reconstruction is O(1) plus the JSON.parse the caller already did.
+function deserializeCompiledRuleSet(blobText) {
+  const options = JSON.parse(blobText, reviveCompiledOptionsValue);
+  return new CompiledRuleSet(options);
+}
+
 module.exports = {
   CompiledRuleSet,
   compileRule,
@@ -1210,6 +1244,8 @@ module.exports = {
   resolveUpgrade,
   siteKey,
   electronResourceType,
+  serializeCompiledRuleSet,
+  deserializeCompiledRuleSet,
   RESOURCE_TYPES,
   ACTION_RANK,
 };

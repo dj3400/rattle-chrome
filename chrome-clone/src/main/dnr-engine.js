@@ -26,6 +26,62 @@ const DNR_PERMISSIONS = new Set([
 
 const DEBUG = process.env.RATTLE_DNR_DEBUG === '1';
 const HITCH_DEBUG = process.env.RATTLE_HITCH_DEBUG === '1';
+
+// Read + parse + compile a static ruleset in a worker thread and rebuild the
+// matcher on the main thread from the transferred blob. Keeps multi-hundred-ms
+// main-thread work (JSON.parse of 80k rules, compile of a 22MB ruleset) off
+// the browser process so page loads do not hitch the whole UI.
+let dnrCompileWorkerSeq = 0;
+function compileStaticRulesetOffThread(file, meta, disabledRuleIds) {
+  // Kill switch for A/B benchmarking and debugging: RATTLE_DNR_MAIN_COMPILE=1
+  // forces the legacy sliced main-thread compile path.
+  if (process.env.RATTLE_DNR_MAIN_COMPILE === '1') {
+    return Promise.reject(new Error('RATTLE_DNR_MAIN_COMPILE=1 forces main-thread compile'));
+  }
+  const { Worker } = require('node:worker_threads');
+  const workerFile = path.join(__dirname, 'dnr-compile-worker.js');
+  const id = ++dnrCompileWorkerSeq;
+  const tWorkerStart = HITCH_DEBUG ? performance.now() : 0;
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      worker = new Worker(workerFile, { workerData: { file, meta, disabledRuleIds } });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const timeout = setTimeout(() => {
+      try { worker.terminate(); } catch { /* ignore */ }
+      reject(new Error(`dnr compile worker ${id} timed out`));
+    }, 60000);
+    if (timeout.unref) timeout.unref();
+    worker.once('message', (message) => {
+      clearTimeout(timeout);
+      try { worker.terminate(); } catch { /* ignore */ }
+      if (!message || !message.ok) {
+        reject(new Error(message && message.error ? message.error : 'worker compile failed'));
+        return;
+      }
+      try {
+        const tDeserialize = HITCH_DEBUG ? performance.now() : 0;
+        const rebuilt = new dnr.CompiledRuleSet(message.options);
+        if (HITCH_DEBUG) hitchLogDnr('workerDeserialize', { file: path.basename(String(file)), deserializeMs: Math.round(performance.now() - tDeserialize), workerTotalMs: Math.round(performance.now() - tWorkerStart) });
+        resolve(rebuilt);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    worker.once('error', (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    worker.once('exit', (code) => {
+      clearTimeout(timeout);
+      if (code !== 0) reject(new Error(`dnr compile worker ${id} exited ${code}`));
+    });
+  });
+}
+
 function debugLog(...args) {
   if (!DEBUG) return;
   try { console.log('[adblock:debug]', ...args); } catch { /* ignore */ }
@@ -1045,31 +1101,20 @@ class DnrEngine {
   async compileStaticRuleset(ext, resource, disabledIds, fingerprint) {
     if (!ext || this.extensions.get(ext.runtimeId) !== ext) return null;
     const startedAt = Date.now();
+    const tStart = HITCH_DEBUG ? performance.now() : 0;
     let heavy = false;
     try {
       const full = path.join(ext.dir, resource.path);
       if (!fs.existsSync(full)) return null;
-      const tRead = HITCH_DEBUG ? performance.now() : 0;
-      const source = await fs.promises.readFile(full, 'utf8');
-      if (HITCH_DEBUG) hitchLogDnr('staticRead', { id: ext.id, resource: resource.id, bytes: source.length, ms: Math.round(performance.now() - tRead) });
-      if (this.extensions.get(ext.runtimeId) !== ext) return null;
-      if (source.length > 1024 * 1024) {
-        heavy = true;
-        this.beginHeavyCompile();
-      }
-      const tParse = HITCH_DEBUG ? performance.now() : 0;
-      const raw = JSON.parse(source);
-      if (HITCH_DEBUG) hitchLogDnr('staticParse', { id: ext.id, resource: resource.id, count: Array.isArray(raw) ? raw.length : 0, ms: Math.round(performance.now() - tParse) });
-      let rules = raw;
-      if (disabledIds && disabledIds.size) rules = raw.filter((rule) => !rule || !disabledIds.has(rule.id));
-      const tCompile = HITCH_DEBUG ? performance.now() : 0;
-      const compiled = await dnr.compileRuleSetAsync(rules, {
+      if (fs.statSync(full).size > 1024 * 1024) heavy = true;
+      if (heavy) this.beginHeavyCompile();
+      const compiled = await compileStaticRulesetOffThread(full, {
         extensionId: ext.id,
         runtimeId: ext.runtimeId,
         source: `static:${resource.id}`,
-      }, { sliceMs: 10 });
+      }, disabledIds ? [...disabledIds] : []);
       if (this.extensions.get(ext.runtimeId) !== ext) return null;
-      if (HITCH_DEBUG) hitchLogDnr('staticCompile', { id: ext.id, resource: resource.id, ms: Math.round(performance.now() - tCompile), total: Math.round(performance.now() - startedAt) });
+      if (HITCH_DEBUG) hitchLogDnr('staticCompile', { id: ext.id, resource: resource.id, ms: Math.round(performance.now() - tStart), worker: true, total: Math.round(performance.now() - tStart) });
       compiled.fingerprint = fingerprint || '';
       compiled.sourceKind = 'static';
       compiled.rulesetId = resource.id;
@@ -1077,8 +1122,42 @@ class DnrEngine {
       debugLog('compiled static', ext.id, resource.id, 'rules', compiled.stats.compiled, 'ms', Date.now() - startedAt);
       return compiled;
     } catch (error) {
-      console.warn(`[adblock] could not compile ruleset ${resource.id} for ${ext.id}:`, error && error.message ? error.message : error);
-      return null;
+      // Fall back to the sliced main-thread compile if the worker path is
+      // unavailable for any reason (worker_threads blocked, decode issue).
+      try {
+        const full = path.join(ext.dir, resource.path);
+        if (!fs.existsSync(full)) return null;
+        const tRead = HITCH_DEBUG ? performance.now() : 0;
+        const source = await fs.promises.readFile(full, 'utf8');
+        if (HITCH_DEBUG) hitchLogDnr('staticRead', { id: ext.id, resource: resource.id, bytes: source.length, ms: Math.round(performance.now() - tRead) });
+        if (this.extensions.get(ext.runtimeId) !== ext) return null;
+        if (source.length > 1024 * 1024) {
+          heavy = true;
+          this.beginHeavyCompile();
+        }
+        const tParse = HITCH_DEBUG ? performance.now() : 0;
+        const raw = JSON.parse(source);
+        if (HITCH_DEBUG) hitchLogDnr('staticParse', { id: ext.id, resource: resource.id, count: Array.isArray(raw) ? raw.length : 0, ms: Math.round(performance.now() - tParse) });
+        let rules = raw;
+        if (disabledIds && disabledIds.size) rules = raw.filter((rule) => !rule || !disabledIds.has(rule.id));
+        const tCompile = HITCH_DEBUG ? performance.now() : 0;
+        const compiled = await dnr.compileRuleSetAsync(rules, {
+          extensionId: ext.id,
+          runtimeId: ext.runtimeId,
+          source: `static:${resource.id}`,
+        }, { sliceMs: 10 });
+        if (this.extensions.get(ext.runtimeId) !== ext) return null;
+        if (HITCH_DEBUG) hitchLogDnr('staticCompile', { id: ext.id, resource: resource.id, ms: Math.round(performance.now() - tCompile), total: Math.round(performance.now() - startedAt) });
+        compiled.fingerprint = fingerprint || '';
+        compiled.sourceKind = 'static';
+        compiled.rulesetId = resource.id;
+        this.stats.ruleSetsLoaded += 1;
+        debugLog('compiled static', ext.id, resource.id, 'rules', compiled.stats.compiled, 'ms', Date.now() - startedAt);
+        return compiled;
+      } catch (fallbackError) {
+        console.warn(`[adblock] could not compile ruleset ${resource.id} for ${ext.id}:`, fallbackError && fallbackError.message ? fallbackError.message : fallbackError);
+        return null;
+      }
     } finally {
       if (heavy) this.endHeavyCompile();
     }

@@ -11,6 +11,8 @@ const {
   createContext,
   resolveRedirect,
   resolveUpgrade,
+  serializeCompiledRuleSet,
+  deserializeCompiledRuleSet,
   ACTION_RANK,
 } = require('../src/main/dnr-filter');
 const { DnrEngine } = require('../src/main/dnr-engine');
@@ -299,4 +301,45 @@ test('action precedence ranks allow above redirect and block at equal priority',
   ], { runtimeId: 'ext-5' });
   assert.equal(findRule(set, 'https://tie.example/a').action, 'allow');
   assert.equal(findRule(set, 'https://block-wins.example/a').action, 'block');
+});
+
+test('compiled rulesets survive serialize + deserialize round trips', () => {
+  const rules = [
+    { id: 1, priority: 1, action: { type: 'block' }, condition: { urlFilter: '||ads.example.com^', resourceTypes: ['script'] } },
+    { id: 2, priority: 1, action: { type: 'block' }, condition: { regexFilter: '/banner(s)?/[0-9]+', resourceTypes: ['image'] } },
+    { id: 3, priority: 2, action: { type: 'allow' }, condition: { urlFilter: '||ok.example.org^' } },
+  ];
+  const original = compileRuleSet(rules, { extensionId: 'e', runtimeId: 'e', source: 'static:x' });
+  const restored = deserializeCompiledRuleSet(serializeCompiledRuleSet(original));
+  assert.equal(restored.stats.compiled, original.stats.compiled);
+  assert.equal(restored.stats.scan, original.stats.scan);
+  const adsCtx = createContext({ url: 'https://ads.example.com/pixel.js', resourceType: 'script', initiator: 'https://news.example' });
+  const bannerCtx = createContext({ url: 'https://site.example/banners/12/x.png', resourceType: 'image', initiator: 'https://news.example' });
+  assert.equal(findRule(restored, adsCtx.url, { resourceType: 'script' })?.action, 'block');
+  assert.equal(findRule(restored, bannerCtx.url, { resourceType: 'image' })?.action, 'block');
+});
+
+test('static rulesets compile in a worker thread off the main thread', async () => {
+  const { Worker } = require('node:worker_threads');
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const workerFile = path.join(__dirname, '..', 'src', 'main', 'dnr-compile-worker.js');
+  const rulesFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dnr-worker-test-')), 'rules.json');
+  fs.writeFileSync(rulesFile, JSON.stringify([
+    { id: 1, priority: 1, action: { type: 'block' }, condition: { urlFilter: '||worker-block.example^' } },
+    { id: 2, priority: 1, action: { type: 'allow' }, condition: { regexFilter: 'allow-[0-9]+\.example' } },
+  ]));
+  const options = await new Promise((resolve, reject) => {
+    const worker = new Worker(workerFile, {
+      workerData: { file: rulesFile, meta: { extensionId: 'e', runtimeId: 'e', source: 'static:worker' }, disabledRuleIds: [] },
+    });
+    worker.once('message', (message) => { worker.terminate(); message.ok ? resolve(message.options) : reject(new Error(message.error)); });
+    worker.once('error', reject);
+  });
+  const { CompiledRuleSet } = require('../src/main/dnr-filter');
+  const restored = new CompiledRuleSet(options);
+  assert.equal(restored.stats.compiled, 2);
+  assert.equal(findRule(restored, 'https://worker-block.example/x')?.action, 'block');
+  assert.equal(findRule(restored, 'https://allow-77.example/x')?.action, 'allow');
 });

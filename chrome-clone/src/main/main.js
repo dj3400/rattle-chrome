@@ -33,7 +33,7 @@ const safetyTools = require('./safety');
 const { PasswordVault } = require('./password-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
-const { registerDefaultProtocols, registerWebFileAssociations, isWindowsDefaultBrowser } = require('./default-browser');
+const { registerDefaultProtocols, registerWebFileAssociations, registerWindowsBrowserCapabilities, isWindowsDefaultBrowser } = require('./default-browser');
 const { createBoundedPromiseCache } = require('./bounded-promise-cache');
 const { createLruCache } = require('./lru-cache');
 const { calculateTabDropTarget } = require('../shared/tab-drop');
@@ -68,6 +68,21 @@ function hitchLog(event, data) {
   try {
     fs.appendFileSync(path.join(app.getPath('userData'), 'hitch-debug.log'), `${(performance.now() / 1000).toFixed(3)} ${event} ${JSON.stringify(data)}\n`);
   } catch { /* debug only */ }
+}
+
+// In-process event-loop lag sampler: measures how long the main event loop
+// actually blocks (independent of CDP round-trip noise). Writes drift spikes
+// to the same hitch-debug.log so startup hitches can be quantified directly.
+function startLoopLagSampler() {
+  const INTERVAL_MS = 50;
+  let last = performance.now();
+  const timer = setInterval(() => {
+    const now = performance.now();
+    const drift = now - last - INTERVAL_MS;
+    last = now;
+    if (drift > 50) hitchLog('loopLag', { ms: Math.round(drift), at: Math.round(now / 100) / 10 });
+  }, INTERVAL_MS);
+  timer.unref();
 }
 const ASSETS_DIR = path.join(APP_ROOT, 'assets');
 const PAGES_DIR = path.join(APP_ROOT, 'src', 'pages');
@@ -4122,18 +4137,17 @@ async function restorePersistedExtensions() {
               .map((ext) => (store.data.extensions || []).find((item) => item && item.id === ext.id) || ext)
               .filter((ext) => ext.enabled);
             for (const ext of toLoad) heavyExtensionIds.add(ext.runtimeId || ext.id);
-            // Explicit UI/early requests still load in parallel so opening an
-            // extension popup/options page is fast. An idle background load
-            // staggers the two blockers: booting both large workers at once
-            // produced back-to-back 170-200 ms main-thread stalls.
+            // Always stagger the heavy blockers: booting both large service
+            // workers at once produced a 595 ms main-thread block on the first
+            // navigation (measured). One at a time with a short gap keeps the
+            // UI hitch-free while staying inside the heavy-extension wait
+            // budget (3 heavy extensions must finish well under 4.5 s); their
+            // DNR static rules are already enforced from startup via the
+            // native registration path.
             const loadHeavy = async () => {
-              if (reason === 'idle' && toLoad.length > 1) {
-                for (let i = 0; i < toLoad.length; i += 1) {
-                  if (i > 0) await new Promise((resolve) => setTimeout(resolve, 1200));
-                  await loadOne(toLoad[i]);
-                }
-              } else {
-                await Promise.all(toLoad.map((ext) => loadOne(ext)));
+              for (let i = 0; i < toLoad.length; i += 1) {
+                if (i > 0) await new Promise((resolve) => setTimeout(resolve, 350));
+                await loadOne(toLoad[i]);
               }
             };
             await Promise.all([
@@ -4158,9 +4172,11 @@ async function restorePersistedExtensions() {
         ensure: (reason) => start(reason),
         deferredIds: new Set(usableHeavy.flatMap((ext) => [ext.id, ext.runtimeId].filter(Boolean))),
       };
-      // Load the lightweight extensions concurrently; previously the 35 ms
-      // spacing made the heavy controller wait ~400 ms before it even existed.
-      lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
+      // Load the lightweight extensions one at a time with a small gap.
+      // Electron's native extension loader batches concurrent loadExtension
+      // calls into a single multi-hundred-ms main-thread block (measured 852 ms
+      // with five light extensions), which hitched the first page render.
+      lightLoadPromise = loadExtensionsStaggered(light, loadOne);
       if (heavyExtensionsRequestedEarly) {
         heavyExtensionsRequestedEarly = false;
         start('early');
@@ -4174,16 +4190,25 @@ async function restorePersistedExtensions() {
       // idle delay only created 150-200 ms main-thread stalls while the user
       // was still using the app.
     } else {
-      lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
+      lightLoadPromise = loadExtensionsStaggered(light, loadOne);
       await lightLoadPromise;
       if (changed) store.save();
       heavyExtensionController = { ready: true, ensure: async () => {} };
     }
   } else {
-    lightLoadPromise = Promise.all(light.map((ext) => loadOne(ext)));
+    lightLoadPromise = loadExtensionsStaggered(light, loadOne);
     await lightLoadPromise;
     if (changed) store.save();
     heavyExtensionController = { ready: true, ensure: async () => {} };
+  }
+}
+
+// Stagger extension loads sequentially with a small gap so the native loader
+// never batches several manifests into one long main-thread block.
+async function loadExtensionsStaggered(list, loadOne, gapMs = 120) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
+    await loadOne(list[i]);
   }
 }
 
@@ -7775,6 +7800,7 @@ class BrowserWindowController {
         try {
           registerDefaultProtocols(app, { appRoot: APP_ROOT });
           registerWebFileAssociations({ appRoot: APP_ROOT });
+          registerWindowsBrowserCapabilities({ appRoot: APP_ROOT });
           // Registration can change the OS result immediately; do not return
           // the previous cached "not default" status to the Settings page.
           defaultBrowserCheckedAt = 0;
@@ -9265,6 +9291,7 @@ if (!gotLock) {
   }
 
   app.whenReady().then(async () => {
+    startLoopLagSampler();
     const protectedContentPromise = ensureProtectedContentReady();
     store = new Store(path.join(app.getPath('userData'), 'profile.json'), { parsed: earlyProfileData });
     earlyProfileData = null;
