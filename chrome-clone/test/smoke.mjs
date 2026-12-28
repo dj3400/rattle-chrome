@@ -353,9 +353,16 @@ async function typeInOmnibox(shell, text) {
   })()`);
 }
 
+let smokeWindowPid = null;
+
+// Ctrl+L is only meaningful while the app window holds OS foreground focus.
+// Other desktop apps can steal focus mid-run, so re-foreground and retry.
 async function focusOmniboxViaShortcut(shell, tabCdp) {
-  await chord(tabCdp, 'l', { ctrl: true });
-  await waitFor(async () => (await shell.evaluate(`document.activeElement?.id === 'omniboxInput' && document.querySelector('#omnibox').classList.contains('focused') && document.hasFocus()`)) === true, { label: 'omnibox focused via Ctrl+L', timeout: 8000 });
+  await waitFor(async () => {
+    if (smokeWindowPid) bringWindowToFront(smokeWindowPid);
+    await chord(tabCdp, 'l', { ctrl: true });
+    return (await shell.evaluate(`document.activeElement?.id === 'omniboxInput' && document.querySelector('#omnibox').classList.contains('focused') && document.hasFocus()`)) === true;
+  }, { label: 'omnibox focused via Ctrl+L', timeout: 8000, interval: 500 });
 }
 
 async function pressEnterInOmnibox(shell) {
@@ -467,6 +474,7 @@ async function main() {
     // ------------------------------------------------------------------
     console.log('1. Launch and initial New Tab');
     const shellTarget = await findTarget(cdpPort, isShell, { label: 'shell window', timeout: 20000 });
+    smokeWindowPid = child.pid;
     bringWindowToFront(child.pid);
     await delay(300);
     shell = track(await connectTarget(shellTarget, 'shell'));
@@ -1208,10 +1216,10 @@ async function main() {
     await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(newTabAutoplayUrl)}, background: true }); true`);
     const newAutoplayTarget = await tabTarget(cdpPort, (item) => item.url === newTabAutoplayUrl, 'new-tab autoplay page');
     const newAutoplayTab = track(await connectTarget(newAutoplayTarget, 'autoplay new tab'));
-    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'pending', { label: 'new-tab audible autoplay deferred while background', timeout: 10000 });
+    await waitFor(async () => (await newAutoplayTab.evaluate(`window.__autoplayState`)) === 'blocked:NotAllowedError', { label: 'new-tab audible autoplay rejected while background', timeout: 10000 });
     await delay(600);
     const deferredState = await newAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
-    assertEqual(deferredState.state, 'pending', 'new-tab audible play request is deferred, not started');
+    assertEqual(deferredState.state, 'blocked:NotAllowedError', 'new-tab audible play request is rejected like Chrome, not started');
     assertEqual(deferredState.paused, true, 'new-tab video/audio stays paused while in background');
     ok('Opening a video in a background tab does not play audio/video');
     // Switching to the tab must NOT start playback automatically; the first
@@ -1221,7 +1229,7 @@ async function main() {
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => node.classList.contains('active') && (node.dataset.url || '').includes('newtab=1'))`)) === true, { label: 'new autoplay tab activated' });
     await delay(800);
     const activatedDeferredState = await newAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
-    assertEqual(activatedDeferredState.state, 'pending', 'new-tab play request is not started by tab activation alone');
+    assertEqual(activatedDeferredState.state, 'blocked:NotAllowedError', 'new-tab play request is not started by tab activation alone');
     assertEqual(activatedDeferredState.paused, true, 'new-tab media stays paused after switching to it until user interaction');
     ok('Activating a link-opened new tab does not autoplay media');
     // Untrusted synthetic events (as dispatched by page scripts or extension
@@ -1229,7 +1237,7 @@ async function main() {
     await newAutoplayTab.evaluate(`(() => { window.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); const button = document.querySelector('#playTone'); if (button) button.click(); return true; })()`);
     await delay(400);
     const syntheticState = await newAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
-    assertEqual(syntheticState.state, 'pending', 'synthetic events do not settle the queued play request');
+    assertEqual(syntheticState.state, 'blocked:NotAllowedError', 'synthetic events do not start the blocked play request');
     assertEqual(syntheticState.paused, true, 'synthetic events do not start playback');
     ok('Synthetic page events do not unlock queued playback');
     await trustedClick(newAutoplayTab, '#playTone');
@@ -1242,10 +1250,10 @@ async function main() {
     await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(fgAutoplayUrl)} }); true`);
     const fgAutoplayTarget = await tabTarget(cdpPort, (item) => item.url === fgAutoplayUrl, 'foreground new-tab autoplay page');
     const fgAutoplayTab = track(await connectTarget(fgAutoplayTarget, 'autoplay new foreground tab'));
-    await waitFor(async () => (await fgAutoplayTab.evaluate(`window.__autoplayState`)) === 'pending', { label: 'foreground new-tab audible autoplay waits for gesture', timeout: 10000 });
+    await waitFor(async () => (await fgAutoplayTab.evaluate(`window.__autoplayState`)) === 'blocked:NotAllowedError', { label: 'foreground new-tab audible autoplay is rejected until gesture', timeout: 10000 });
     await delay(600);
     const fgDeferredState = await fgAutoplayTab.evaluate(`({ state: window.__autoplayState, paused: window.__tone.paused })`);
-    assertEqual(fgDeferredState.state, 'pending', 'foreground new-tab play request is deferred, not started');
+    assertEqual(fgDeferredState.state, 'blocked:NotAllowedError', 'foreground new-tab play request is rejected, not started');
     assertEqual(fgDeferredState.paused, true, 'foreground new-tab media stays paused until user interaction');
     ok('Opening a video link in a foreground new tab does not autoplay');
     await trustedClick(fgAutoplayTab, '#playTone');

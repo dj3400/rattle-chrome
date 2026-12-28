@@ -1512,6 +1512,7 @@ class DnrEngine {
     if (best.action === 'block') {
       this.stats.blocked += 1;
       this.stats.lastBlock = { url: ctx.url, ruleId: best.id, extensionId: best.runtimeId, action: best.action, at: Date.now() };
+      debugLog('block', ctx.resourceType, best.runtimeId, best.id, String(ctx.url).slice(0, 160));
       return { cancel: true };
     }
     if (best.action === 'redirect') {

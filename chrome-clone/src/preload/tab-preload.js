@@ -188,8 +188,8 @@ if (/^https?:$/.test(window.location.protocol)) {
               if (isMuted(this) || unlocked) {
                 return nativePlay.apply(this, args);
               }
-              if (deferUntilVisible || deferUntilGesture) {
-                if (deferUntilVisible && !isHidden()) becameVisible = true;
+              if (deferUntilVisible) {
+                if (!isHidden()) becameVisible = true;
                 if (!deferPending()) return nativePlay.apply(this, args);
                 // Engaged site opened in a new tab: remember the play request
                 // and resolve it when the user first interacts with the page
@@ -210,6 +210,9 @@ if (/^https?:$/.test(window.location.protocol)) {
                   pendingPlays.set(this, waiters);
                 });
               }
+              // Same as Chrome without a user gesture: pause and reject. Holding
+              // the call pending made site players (YouTube) think they were
+              // already playing, so their own click handler paused the video.
               try { this.pause(); } catch { /* ignore */ }
               return Promise.reject(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError'));
             };
@@ -217,8 +220,8 @@ if (/^https?:$/.test(window.location.protocol)) {
           const stopMedia = (event) => {
             const media = event.target;
             if (!media || typeof media.pause !== 'function' || isMuted(media) || unlocked) return;
-            if (deferUntilVisible || deferUntilGesture) {
-              if (deferUntilVisible && !isHidden()) becameVisible = true;
+            if (deferUntilVisible) {
+              if (!isHidden()) becameVisible = true;
               if (!deferPending()) return;
               // Autoplay attribute/site script started before activation or
               // before the first gesture: hold it instead of showing a paused
@@ -245,10 +248,10 @@ if (/^https?:$/.test(window.location.protocol)) {
           }
           document.addEventListener('DOMContentLoaded', () => {
             if (unlocked) return;
-            if ((deferUntilVisible || deferUntilGesture) && !deferPending()) return;
+            if (deferUntilVisible && !deferPending()) return;
             for (const media of document.querySelectorAll('video,audio')) {
               if (isMuted(media)) continue;
-              if ((deferUntilVisible || deferUntilGesture) && deferPending()) {
+              if (deferUntilVisible && deferPending()) {
                 if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
                   pendingAuto.delete(pendingAuto.values().next().value);
                 }
