@@ -1,0 +1,161 @@
+// First vertical slice: a Rattle-native browser core for navigation and tab
+// state management (Milestone 2). Tab records hold navigation history,
+// loading state and back/forward position. Browser owns tab creation,
+// destruction-agnostic active tab selection and navigation of the active
+// tab. This module intentionally has no contracts (no proof obligations);
+// `cargo-rattle run` executes it, `cargo-rattle test` exercises it.
+
+struct Tab {
+    id: u32,
+    title: String,
+    loading: bool,
+    history: Vec<String>,
+    index: usize,
+}
+
+impl Tab {
+    fn new(id: u32, title: String) -> Self {
+        Tab { id: id, title: title, loading: false, history: Vec::new(), index: 0 }
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.index > 0
+    }
+
+    fn go_back(&mut self) {
+        if self.can_go_back() {
+            self.index = self.index - 1;
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if self.index + 1 < self.history.len() {
+            self.index = self.index + 1;
+        }
+    }
+
+    fn navigate(&mut self, url: String) {
+        self.history.push(url);
+        self.index = self.history.len() - 1;
+        self.loading = true;
+    }
+
+    fn finish_load(&mut self) {
+        self.loading = false;
+    }
+
+    fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    fn index_of_current(&self) -> usize {
+        self.index
+    }
+}
+
+struct Browser {
+    tabs: Vec<Tab>,
+    active: Option<u32>,
+}
+
+impl Browser {
+    fn new() -> Self {
+        Browser { tabs: Vec::new(), active: None }
+    }
+
+    fn create_tab(&mut self, id: u32, title: String) {
+        self.tabs.push(Tab::new(id, title));
+    }
+
+    fn activate(&mut self, id: u32) {
+        let exists = self.tabs.iter().any(|t| t.id == id);
+        if exists {
+            self.active = Some(id);
+        } else {
+            self.active = None;
+        }
+    }
+
+    fn active_id(&self) -> Option<u32> {
+        self.active
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        if let Some(id) = self.active {
+            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                return Some(t.index_of_current());
+            }
+        }
+        None
+    }
+
+    fn navigate_active(&mut self, url: String) {
+        if let Some(id) = self.active {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.navigate(url);
+            }
+        }
+    }
+
+    fn finish_load_active(&mut self) {
+        if let Some(id) = self.active {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.finish_load();
+            }
+        }
+    }
+
+    fn go_back_active(&mut self) {
+        if let Some(id) = self.active {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.go_back();
+            }
+        }
+    }
+
+    fn go_forward_active(&mut self) {
+        if let Some(id) = self.active {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.go_forward();
+            }
+        }
+    }
+
+    fn active_is_loading(&self) -> bool {
+        if let Some(id) = self.active {
+            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                return t.is_loading();
+            }
+        }
+        false
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut b = Browser::new();
+    b.create_tab(1, String::from("Tab 1"));
+    b.create_tab(2, String::from("Tab 2"));
+    b.activate(1);
+    b.navigate_active(String::from("https://example.com/"));
+    b.navigate_active(String::from("https://example.com/a"));
+    b.navigate_active(String::from("https://example.com/a/b"));
+    b.finish_load_active();
+    b.go_back_active();
+    b.go_back_active();
+    println!("active index after 2x go_back: {:?}", b.active_index());
+}

@@ -37,6 +37,7 @@ Legend:
 ## Genuine Rattle execution status
 
 - Rattle source files: `rattle-core/rattle/src/lib.rt`, `rattle-core/rattle/src/main.rt` (generated from `rattle-core/src/core.rs` via `chrome-clone/scripts/sync-rattle.mjs`).
-- The real Rattle compiler is not available on this Windows host (requires x86-64 Linux, Bazelisk, multi-hour AnTT bootstrap). The identical code is compiled and unit-tested as ordinary Rust by `cargo test` in `rattle-core` (8/8 pass).
+- The Rattle v0.1.0-preview.4 Linux x86_64 release is installed in a WSL2 (Debian 13) environment (archive sha256 verified). Evidence and commands: `docs/rattle-compiler-verification.md`.
 - `npm run sync-rattle --check` passes after refresh.
-- Therefore, Rattle ownership is currently verified only at the Rust level, not by the Rattle compiler. Genuine Rattle compilation is blocked on toolchain availability.
+- The first Rattle-native vertical slice (`browser-slice/`) compiles and runs with `cargo-rattle run` (output: `active index after 2x go_back: Some(0)`).
+- The identical core code is still compiled and unit-tested as ordinary Rust by `cargo test` in `rattle-core` (8/8 pass).

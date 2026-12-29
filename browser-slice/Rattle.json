@@ -1,0 +1,12 @@
+{
+  "name": "browser_slice",
+  "version": "0.1.0",
+  "crates": {
+    "browser_slice": {
+      "path": ".",
+      "deps": [
+        "std"
+      ]
+    }
+  }
+}
