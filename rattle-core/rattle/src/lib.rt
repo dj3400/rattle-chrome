@@ -45,12 +45,13 @@ pub struct Resolution {
     pub query: String,
 }
 
-const INTERNAL_HOSTS: [(&str, &str); 12] = [
+const INTERNAL_HOSTS: [(&str, &str); 13] = [
     ("newtab", "newtab"),
     ("new-tab-page", "newtab"),
     ("history", "history"),
     ("downloads", "downloads"),
     ("bookmarks", "bookmarks"),
+    ("reading-list", "reading-list"),
     ("settings", "settings"),
     ("extensions", "extensions"),
     ("version", "version"),

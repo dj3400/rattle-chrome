@@ -1,0 +1,42 @@
+# Rattle Chrome - Dependency Ownership Map
+
+This map records, for each browser subsystem, which layer currently owns the
+business logic and state transitions, and the intended Rattle-native owner
+after migration (M2).
+
+Legend:
+- **Owner now**: layer that currently owns the behavior.
+- **Target owner**: intended owner after M2.
+- **Boundary**: how the layers communicate.
+
+## Subsystem ownership
+
+| Subsystem | Owner now | Target owner | Boundary / notes |
+|---|---|---|---|
+| Application init / window lifecycle | Electron main (JS, `src/main/main.js`) | Rattle core | Rattle owns browser state; Electron provides window handles. |
+| Browser state / tabs / tab groups | Electron main (JS, `BrowserWindowController`) | Rattle core | State lives in JS `tabs` map; should move to Rattle-owned store. |
+| Omnibox resolution | `rattle-core` Rust crate (mirrors `src/shared/url.js`) | Rattle (`.rt` in `rattle-core/rattle/src/lib.rt`) | Process boundary: Electron spawns `rattle-browser-core` binary (resolve/batch/self-test). |
+| Navigation requests / history | Electron `WebContents` + JS (`navigateTabResolved`, etc.) | Rattle core | Rattle should own URL classification + history entries; Chromium owns network fetch. |
+| Profiles | JS store (`src/main/store.js`) + Electron partitions | Rattle core | Profile isolation via Electron session partitions; Rattle owns selection/settings. |
+| Sessions (restore) | JS store (`profile.json`) | Rattle core | Persisted JSON; Rattle owns state transitions. |
+| Bookmarks | JS store + Chrome profile sync | Rattle core | Chrome profile sync is a bridge, not ownership. |
+| History (browsing) | JS store (`profile.json`) | Rattle core | |
+| Downloads | Electron `downloads` module + JS records | Rattle core | Rattle owns state; Chromium handles file transfer. |
+| Cookies / site storage | Chromium (Electron session) | Rattle core (policy) + Chromium (storage) | Rattle owns permission policy; Chromium owns cookie jar. |
+| Permissions | JS `decidePermission` (`src/main/main.js`) | Rattle core | |
+| Settings | JS store + `src/pages/settings.js` | Rattle core | |
+| Password vault | JS + encrypted vault (`src/main/password-vault.js`) | Rattle core (integration) | Vault encryption stays native. |
+| Ad blocking (DNR) | JS + Chromium DNR + worker bridge | Rattle core (policy) + Chromium (enforcement) | Rule compilation in JS; enforcement in Chromium. |
+| Translation | JS (`src/main/translate.js`) | Rattle core (policy) | Network via Chromium. |
+| AI Mode | JS (`src/main/ai-service.js`) | Rattle core (policy) | |
+| DevTools docking | Electron main (JS) | Electron (capability) | UI shell owns view layout; not browser logic. |
+| Rendering (HTML/CSS/JS) | Chromium (Electron) | Chromium (external) | Explicit boundary; Rattle does not render. |
+| GPU / media / WebRTC / DRM | Chromium (Electron/Castlabs ECS) | Chromium (external) | Explicit boundary. |
+| Extension management | JS + Chromium extensions | Rattle core (policy) + Chromium (runtime) | MV3 DNR + service workers in Chromium. |
+
+## Genuine Rattle execution status
+
+- Rattle source files: `rattle-core/rattle/src/lib.rt`, `rattle-core/rattle/src/main.rt` (generated from `rattle-core/src/core.rs` via `chrome-clone/scripts/sync-rattle.mjs`).
+- The real Rattle compiler is not available on this Windows host (requires x86-64 Linux, Bazelisk, multi-hour AnTT bootstrap). The identical code is compiled and unit-tested as ordinary Rust by `cargo test` in `rattle-core` (8/8 pass).
+- `npm run sync-rattle --check` passes after refresh.
+- Therefore, Rattle ownership is currently verified only at the Rust level, not by the Rattle compiler. Genuine Rattle compilation is blocked on toolchain availability.
