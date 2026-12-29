@@ -1026,6 +1026,7 @@ class Store {
           pinned: Boolean(tab.pinned),
           favicon: typeof tab.favicon === 'string' && tab.favicon.length <= 32000 ? tab.favicon : '',
         };
+        if (typeof tab.group === 'string' && /^[\w-]{1,40}$/.test(tab.group)) out.group = tab.group;
         const h = tab.history;
         if (h && Array.isArray(h.entries) && h.entries.length >= 2 && Number.isInteger(h.index)) {
           const entries = h.entries.slice(0, 40).filter((e) => e && typeof e.url === 'string' && e.url && e.url.length <= 4096)
@@ -1036,6 +1037,14 @@ class Store {
       }).filter((tab) => tab.url),
       activeIndex: Number.isInteger(session.activeIndex) ? session.activeIndex : 0,
       closed: (session.closed || []).slice(0, 25),
+      groups: (Array.isArray(session.groups) ? session.groups : []).slice(0, 24)
+        .filter((group) => group && typeof group.key === 'string' && /^[\w-]{1,40}$/.test(group.key))
+        .map((group) => ({
+          key: group.key,
+          title: typeof group.title === 'string' ? group.title.slice(0, 60) : '',
+          color: typeof group.color === 'string' ? group.color.slice(0, 16) : 'grey',
+          collapsed: Boolean(group.collapsed),
+        })),
     };
     this.save();
   }

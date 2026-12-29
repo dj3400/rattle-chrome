@@ -2985,3 +2985,34 @@ html[data-theme="dark"] .mock-search {
   left: 52px;
   margin-top: 0;
 }
+
+/* Tab groups: a colored strip along the top edge of grouped tabs. */
+.tab.grouped::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 3px;
+  background: var(--group-color, #5f6368);
+  border-radius: 9px 9px 0 0;
+  pointer-events: none;
+}
+.tab.grouped.group-first::before {
+  content: none;
+}
+.tab-group-title {
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.tab.grouped.group-first .tab-group-title:not(:empty) {
+  max-width: 110px;
+  margin-right: 2px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--group-color, #5f6368);
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+}

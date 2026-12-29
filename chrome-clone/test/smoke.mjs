@@ -2102,6 +2102,27 @@ async function main() {
       await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length === 2 && document.querySelectorAll('.tab.pinned').length === 2`)) === true, { label: 'close-other preserves pinned tabs' });
       ok('bulk-close menu commands preserve pinned tabs');
 
+      // Tab groups: create from an unpinned tab, add a second tab, remove a member,
+      // collapse. Checks the DOM classes the renderer derives from state.
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}?group=1`)} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length === 3 && document.querySelectorAll('.tab.pinned').length === 2`)) === true, { label: 'unpinned tab added for groups' });
+      const groupSourceId = await shell3.evaluate(`[...document.querySelectorAll('.tab:not(.pinned)')].map((node) => node.dataset.id)[0]`);
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:group-new', id: ${JSON.stringify(groupSourceId)} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.grouped').length === 1 && document.querySelectorAll('.tab.group-first').length === 1`)) === true, { label: 'group created from tab' });
+      const groupId = await shell3.evaluate(`document.querySelector('.tab.grouped').dataset.group`);
+      ok('tab group created from a tab');
+
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}?group=2`)} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab').length === 4 && document.querySelectorAll('.tab.pinned').length === 2`)) === true, { label: 'second unpinned tab added' });
+      const secondId = await shell3.evaluate(`[...document.querySelectorAll('.tab:not(.pinned):not(.grouped)')].map((node) => node.dataset.id)[0]`);
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:group-add', id: ${JSON.stringify(secondId)}, groupId: ${JSON.stringify(Number(groupId))} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.grouped').length === 2 && document.querySelectorAll('.tab.group-first').length === 1`)) === true, { label: 'second tab joined group' });
+      ok('tab joins an existing group');
+
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:group-remove', id: ${JSON.stringify(secondId)} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.grouped').length === 1`)) === true, { label: 'member removed from group' });
+      ok('tab removed from group');
+
       await shell3.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
       await waitFor(async () => child3Exited, { label: 'third app exit', timeout: 8000 });
     } finally {

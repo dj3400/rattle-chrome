@@ -4634,6 +4634,8 @@ function warmStartupNetworking(initialUrls, restore) {
   } catch { /* warming is optional */ }
 }
 
+const TAB_GROUP_COLORS = ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'];
+
 function isRestorableSessionTab(tab) {
   if (!tab || typeof tab.url !== 'string' || !tab.url) return false;
   return !/^rattle:\/\/(?:newtab|unknown)\/?/i.test(tab.url);
@@ -4658,6 +4660,8 @@ class BrowserWindowController {
     this.incognito = Boolean(options.incognito);
     this.tabs = new Map();
     this.tabOrder = [];
+    this.tabGroups = new Map();
+    this.tabGroupSeq = 0;
     this.activeTabId = null;
     this.tabSeq = 0;
     this.closedTabs = [];
@@ -4816,6 +4820,7 @@ class BrowserWindowController {
       broadcastExtensionEvent('windows.onRemoved', this.id);
       this.tabs.clear();
       this.tabOrder = [];
+      this.tabGroups.clear();
       this.activeTabId = null;
       if (this.findView) {
         try { this.findView.webContents.close(); } catch { /* ignore */ }
@@ -4976,6 +4981,7 @@ class BrowserWindowController {
         fromSession: true,
         history: savedTab.history || null,
       });
+      if (created && savedTab.group) this.restoreGroupMembership(created, savedTab.group, candidate.groups);
       if (created && i === activeIndex) activeId = created.id;
     }
     if (!activeId && this.tabOrder.length) {
@@ -5788,6 +5794,7 @@ class BrowserWindowController {
     const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
+    this.pruneEmptyGroups();
     removeExtensionTabMapping(tab);
     extensionInsertedCss.delete(extTabId);
     clearTabRegisteredScriptState(extTabId);
@@ -5902,6 +5909,120 @@ class BrowserWindowController {
     return resized.toDataURL();
   }
 
+  // ----- tab groups -----
+  // Chrome tab groups: a named, colored run of contiguous tabs. Membership is
+  // stored on the tab (tab.groupId); the group map holds the title and color.
+  groupIdOf(tab) {
+    if (!tab || !tab.groupId || !this.tabGroups.has(tab.groupId)) return -1;
+    return tab.groupId;
+  }
+
+  groupInfo(tab) {
+    const groupId = this.groupIdOf(tab);
+    if (groupId < 0) return null;
+    const group = this.tabGroups.get(groupId);
+    return { id: group.id, title: group.title, color: group.color, collapsed: Boolean(group.collapsed) };
+  }
+
+  groupSessionKey(tab) {
+    const groupId = this.groupIdOf(tab);
+    if (groupId < 0) return null;
+    return this.tabGroups.get(groupId).key;
+  }
+
+  sessionGroups() {
+    const out = [];
+    for (const group of this.tabGroups.values()) {
+      out.push({ key: group.key, title: group.title, color: group.color, collapsed: Boolean(group.collapsed) });
+    }
+    return out.slice(0, 24);
+  }
+
+  restoreGroupMembership(tab, key, groups) {
+    if (typeof key !== 'string' || !Array.isArray(groups)) return;
+    const saved = groups.find((group) => group && group.key === key);
+    if (!saved) return;
+    let group = [...this.tabGroups.values()].find((item) => item.key === key);
+    if (!group) {
+      group = {
+        id: ++this.tabGroupSeq,
+        key,
+        title: typeof saved.title === 'string' ? saved.title.slice(0, 60) : '',
+        color: TAB_GROUP_COLORS.includes(saved.color) ? saved.color : TAB_GROUP_COLORS[0],
+        collapsed: Boolean(saved.collapsed),
+      };
+      this.tabGroups.set(group.id, group);
+    }
+    tab.groupId = group.id;
+    this.gatherGroupTabs(group.id);
+  }
+
+  // Keep members contiguous: move each group's tabs next to its first member.
+  gatherGroupTabs(groupId) {
+    const members = this.tabOrder.filter((id) => {
+      const tab = this.tabs.get(id);
+      return tab && tab.groupId === groupId;
+    });
+    if (!members.length) return;
+    const first = this.tabOrder.indexOf(members[0]);
+    const rest = this.tabOrder.filter((id) => !members.includes(id));
+    const insertAt = rest.findIndex((id) => this.tabOrder.indexOf(id) >= first);
+    rest.splice(insertAt < 0 ? rest.length : insertAt, 0, ...members);
+    this.tabOrder = rest;
+  }
+
+  pruneEmptyGroups() {
+    const used = new Set();
+    for (const tab of this.tabs.values()) if (tab.groupId) used.add(tab.groupId);
+    for (const id of [...this.tabGroups.keys()]) if (!used.has(id)) this.tabGroups.delete(id);
+  }
+
+  createTabGroup(tabId) {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.isPinned) return null;
+    const group = {
+      id: ++this.tabGroupSeq,
+      key: `g${Date.now().toString(36)}${this.tabGroupSeq}`,
+      title: '',
+      color: TAB_GROUP_COLORS[this.tabGroups.size % TAB_GROUP_COLORS.length],
+      collapsed: false,
+    };
+    this.tabGroups.set(group.id, group);
+    tab.groupId = group.id;
+    this.afterGroupChange();
+    return group;
+  }
+
+  addTabToGroup(tabId, groupId) {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.isPinned || !this.tabGroups.has(groupId)) return;
+    tab.groupId = groupId;
+    this.gatherGroupTabs(groupId);
+    this.afterGroupChange();
+  }
+
+  removeTabFromGroup(tabId) {
+    const tab = this.tabs.get(tabId);
+    if (!tab || !tab.groupId) return;
+    tab.groupId = 0;
+    this.afterGroupChange();
+  }
+
+  updateTabGroup(groupId, patch = {}) {
+    const group = this.tabGroups.get(groupId);
+    if (!group) return;
+    if (typeof patch.title === 'string') group.title = patch.title.replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (TAB_GROUP_COLORS.includes(patch.color)) group.color = patch.color;
+    if (typeof patch.collapsed === 'boolean') group.collapsed = patch.collapsed;
+    this.afterGroupChange();
+  }
+
+  afterGroupChange() {
+    this.pruneEmptyGroups();
+    this.scheduleSessionSave();
+    this.notifyState();
+  }
+
   setPinned(id, pinned) {
     const tab = this.tabs.get(id);
     if (!tab || tab.isPinned === pinned) return;
@@ -5954,6 +6075,7 @@ class BrowserWindowController {
     const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
+    this.pruneEmptyGroups();
     removeExtensionTabMapping(tab);
     extensionInsertedCss.delete(extTabId);
     clearTabRegisteredScriptState(extTabId);
@@ -7411,6 +7533,7 @@ class BrowserWindowController {
         title: tab.title,
         pinned: tab.isPinned,
         favicon: tab.favicon && tab.favicon.length <= 32000 ? tab.favicon : '',
+        group: this.groupSessionKey(tab),
       });
       const history = tab.wc ? snapshotNavigationHistory(tab.wc)
         : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
@@ -7427,8 +7550,8 @@ class BrowserWindowController {
       && /^rattle:\/\/newtab\/?$/i.test(tabs[0].url || '')) {
       return;
     }
-    const payload = { tabs, activeIndex, closed: this.closedTabs };
-    const signature = JSON.stringify(tabs) + `#${activeIndex}#${JSON.stringify(this.closedTabs)}`;
+    const payload = { tabs, activeIndex, closed: this.closedTabs, groups: this.sessionGroups() };
+    const signature = JSON.stringify(tabs) + `#${activeIndex}#${JSON.stringify(this.closedTabs)}#${JSON.stringify(payload.groups)}`;
     // Tab switches/focus changes should not rewrite the whole profile (which
     // also contains cached favicons) when the persisted session is unchanged.
     if (signature === this._lastSessionSignature) return;
@@ -7456,6 +7579,8 @@ class BrowserWindowController {
       canGoBack: tab.canGoBack,
       canGoForward: tab.canGoForward,
       isPinned: tab.isPinned,
+      groupId: this.groupIdOf(tab),
+      group: this.groupInfo(tab),
       muted: tab.muted,
       isAudible: tab.isAudible,
       zoom: tab.zoom,
@@ -7481,6 +7606,7 @@ class BrowserWindowController {
       incognito: this.incognito,
       theme,
       activeTabId: this.activeTabId,
+      groups: [...this.tabGroups.values()].map((group) => ({ id: group.id, title: group.title, color: group.color, collapsed: Boolean(group.collapsed) })),
       tabs: this.tabOrder.map((id) => this.tabState(this.tabs.get(id))).filter(Boolean),
       canRestoreTabs: this.restorableTabCount() > 0,
       restoreTabsCount: this.restorableTabCount(),
@@ -8664,6 +8790,18 @@ class BrowserWindowController {
         break;
       case 'tab:pin':
         this.setPinned(payload.id, Boolean(payload.pinned));
+        break;
+      case 'tab:group-new':
+        this.createTabGroup(payload.id || this.activeTabId);
+        break;
+      case 'tab:group-add':
+        this.addTabToGroup(payload.id || this.activeTabId, Number(payload.groupId));
+        break;
+      case 'tab:group-remove':
+        this.removeTabFromGroup(payload.id || this.activeTabId);
+        break;
+      case 'tab:group-update':
+        this.updateTabGroup(Number(payload.groupId), payload);
         break;
       case 'tab:mute': {
         const target = payload.id ? this.tabs.get(payload.id) : active;

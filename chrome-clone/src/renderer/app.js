@@ -696,6 +696,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     node.classList.toggle('pinned', Boolean(tab.isPinned));
     node.classList.toggle('audible', Boolean(tab.isAudible));
     node.classList.toggle('muted', Boolean(tab.muted));
+    syncTabGroup(node, tab);
     if (node.title !== titleText) node.title = titleText;
     if (!tab.isPinned) {
       const displayTitle = titleText || hostOf(tab.url) || 'New Tab';
@@ -770,6 +771,30 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     }
   }
 
+  // Chrome-style group state on a tab node: a colored top stripe, plus a title
+  // pill on the first tab of each group. `group-first` is set by renderTabs.
+  const GROUP_COLORS = {
+    grey: '#5f6368', blue: '#1a73e8', red: '#d93025', yellow: '#f9ab00', green: '#1e8e3e',
+    pink: '#d01884', purple: '#9334e6', cyan: '#007b83', orange: '#fa903e',
+  };
+
+  function syncTabGroup(node, tab) {
+    const group = tab.group && !tab.isPinned ? tab.group : null;
+    node.classList.toggle('grouped', Boolean(group));
+    if (group) {
+      const color = GROUP_COLORS[group.color] || GROUP_COLORS.grey;
+      if (node.style.getPropertyValue('--group-color') !== color) node.style.setProperty('--group-color', color);
+      node.dataset.group = String(group.id);
+    } else {
+      node.style.removeProperty('--group-color');
+      delete node.dataset.group;
+    }
+    if (node._groupTitleEl) {
+      const text = group ? (group.title || '') : '';
+      if (node._groupTitleEl.textContent !== text) node._groupTitleEl.textContent = text;
+    }
+  }
+
   function buildTabNode(tab) {
     const tabId = tab.id;
     const node = el('div', 'tab');
@@ -781,6 +806,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
     node.appendChild(tabFaviconElement(tab));
     node._rattleFaviconKey = tabFaviconKey(tab);
+    const groupTitle = el('span', 'tab-group-title');
+    node.appendChild(groupTitle);
+    node._groupTitleEl = groupTitle;
 
     if (!tab.isPinned) {
       const titleEl = el('span', 'tab-title', tab.title || hostOf(tab.url) || 'New Tab');
@@ -890,6 +918,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     for (let index = 0; index < tabs.length; index += 1) {
       const tab = tabs[index];
       seen.add(tab.id);
+      const previousGroupId = index > 0 && tabs[index - 1].group && !tabs[index - 1].isPinned ? tabs[index - 1].group.id : null;
+      const groupFirst = Boolean(tab.group && !tab.isPinned && tab.group.id !== previousGroupId);
       let node = existing.get(tab.id) || null;
       const pinnedMatches = node && (node.dataset.pinned === '1') === Boolean(tab.isPinned);
       if (!node || !pinnedMatches) {
@@ -899,6 +929,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       } else {
         syncTabNode(node, tab);
       }
+      node.classList.toggle('group-first', groupFirst);
       const current = tabstrip.children[index] || null;
       if (current !== node) tabstrip.insertBefore(node, current);
     }
@@ -907,7 +938,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     }
     // Width/scroll geometry only depends on tab order, pinning, active tab and
     // window width. Skip forced layout reads while titles/favicons/audio change.
-    const layoutKey = `${window.innerWidth}|${state.activeTabId}|${tabs.map((tab) => `${tab.id}:${tab.isPinned ? 1 : 0}`).join(',')}`;
+    const layoutKey = `${window.innerWidth}|${state.activeTabId}|${tabs.map((tab) => `${tab.id}:${tab.isPinned ? 1 : 0}:${tab.group ? tab.group.id : 0}:${tab.group && tab.group.collapsed ? 1 : 0}`).join(',')}`;
     if (layoutKey !== tabLayoutKey) {
       tabLayoutKey = layoutKey;
       updateTabWidths();
@@ -2678,7 +2709,15 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       { label: tab.isPinned ? 'Unpin' : 'Pin', icon: 'i-bookmark', action: command({ type: 'tab:pin', id: tabId, pinned: !tab.isPinned }) },
       { label: tab.muted ? 'Unmute site' : 'Mute site', icon: 'i-volume', action: command({ type: 'tab:mute', id: tabId }) },
       { label: 'Move tab to new window', icon: 'i-window', action: command({ type: 'tab:detach', id: tabId, allowPinned: true }) },
-      { label: 'Add tab to new group', icon: 'i-plus', disabled: true },
+      { label: 'Add tab to new group', icon: 'i-plus', action: command({ type: 'tab:group-new', id: tabId }), disabled: tab.isPinned || Boolean(tab.group) },
+      ...(state.groups || []).filter((group) => !tab.group || group.id !== tab.group.id).map((group) => ({
+        label: `Add tab to ${group.title || 'group'}`,
+        icon: 'i-plus',
+        action: command({ type: 'tab:group-add', id: tabId, groupId: group.id }),
+        disabled: tab.isPinned,
+      })),
+      { label: 'Remove from group', icon: 'i-close', action: command({ type: 'tab:group-remove', id: tabId }), disabled: !tab.group },
+      ...(tab.group ? [{ label: tab.group.collapsed ? 'Expand group' : 'Collapse group', icon: 'i-chevron-down', action: command({ type: 'tab:group-update', groupId: tab.group.id, collapsed: !tab.group.collapsed }) }] : []),
       { label: 'Send to your devices', icon: 'i-share', disabled: true },
       { sep: true },
       { label: 'Close', icon: 'i-close', action: command({ type: 'tab:close', id: tabId }) },
