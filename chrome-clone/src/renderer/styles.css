@@ -305,6 +305,30 @@ html[data-theme="dark"] .app {
   cursor: pointer;
 }
 
+.qr-code-prompt {
+  width: 280px;
+  text-align: center;
+}
+
+.qr-code-image {
+  display: flex;
+  justify-content: center;
+  margin: 8px 0 10px;
+}
+
+.qr-code-image svg {
+  width: 240px;
+  height: 240px;
+  border-radius: 6px;
+  background: #fff;
+}
+
+.qr-code-url {
+  color: var(--text-muted, var(--text));
+  font-size: 12px;
+  word-break: break-all;
+}
+
 .shortcut-input {
   flex: 1;
   min-width: 0;

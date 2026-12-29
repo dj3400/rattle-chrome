@@ -269,6 +269,17 @@
       </div>
     </div>
 
+    <div id="qrCodePrompt" class="clear-data-prompt qr-code-prompt" role="dialog" aria-modal="false" aria-labelledby="qrCodeTitle" hidden>
+      <div class="clear-data-head">
+        <div id="qrCodeTitle" class="clear-data-title">QR code for this page</div>
+        <button id="qrCodeClose" class="restore-prompt-close" type="button" title="Close" aria-label="Close">
+          <svg class="icon icon-16"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div id="qrCodeImage" class="qr-code-image" role="img" aria-label="QR code"></div>
+      <div id="qrCodeUrl" class="qr-code-url"></div>
+    </div>
+
     <div id="createShortcutPrompt" class="clear-data-prompt" role="dialog" aria-modal="false" aria-labelledby="createShortcutTitle" hidden>
       <div class="clear-data-head">
         <div id="createShortcutTitle" class="clear-data-title">Create shortcut</div>

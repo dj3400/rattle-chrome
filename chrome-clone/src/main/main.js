@@ -57,6 +57,8 @@ const getChromeSyncTools = () => _chromeSyncTools || (_chromeSyncTools = require
 let _extensionCompat = null;
 const getExtensionCompat = () => _extensionCompat || (_extensionCompat = require('./extension-compat'));
 let _savePageTools = null;
+let _qrCodeTools = null;
+const getQrCodeTools = () => _qrCodeTools || (_qrCodeTools = require('qrcode'));
 const getSavePageTools = () => _savePageTools || (_savePageTools = require('./save-page'));
 
 // ---------------------------------------------------------------------------
@@ -7151,6 +7153,18 @@ class BrowserWindowController {
 
   // ----- actions -----
 
+  async openQrCodeForActivePage() {
+    const tab = this.activeTab();
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return;
+    let pageUrl = '';
+    try { pageUrl = tab.wc.getURL() || ''; } catch { return; }
+    if (!/^https?:\/\//i.test(pageUrl)) return;
+    try {
+      const svg = await getQrCodeTools().toString(pageUrl, { type: 'svg', margin: 1, width: 240, errorCorrectionLevel: 'M' });
+      this.sendToShell({ type: 'ui:qr-code-open', url: pageUrl, svg });
+    } catch { /* ignore: unencodable URL */ }
+  }
+
   printPage() {
     const tab = this.activeTab();
     if (!tab || !tab.wc) return;
@@ -8837,6 +8851,9 @@ class BrowserWindowController {
         break;
       case 'page:create-shortcut':
         if (!this.incognito) this.sendToShell({ type: 'ui:create-shortcut-open' });
+        break;
+      case 'page:qr-code':
+        await this.openQrCodeForActivePage();
         break;
       case 'clear-browsing-data:confirm':
         await this.clearBrowsingData(payload);

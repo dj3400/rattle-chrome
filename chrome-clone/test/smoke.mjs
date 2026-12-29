@@ -833,6 +833,17 @@ async function main() {
     await shell.evaluate(`(() => { document.querySelector('#createShortcutUrl').value = ${JSON.stringify(siteUrl)}; document.querySelector('#createShortcutConfirm').click(); return true; })()`);
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#createShortcutPrompt').hidden`)) === true, { label: 'create shortcut prompt closes after confirm' });
     ok('Create shortcut prompt prefills active tab, rejects non-web URL, and confirms valid URL');
+    // Cast, save, and share -> Create QR Code for this page shows an SVG code and the page URL; Escape closes it.
+    await shell.evaluate(`document.querySelector('#menuBtn').click()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#menu').hidden`)) === false, { label: 'main menu open for QR' });
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'Cast, save, and share'); item.click(); return true; })()`);
+    await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'Create QR Code for this page'); item.click(); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#qrCodePrompt').hidden`)) === false, { label: 'QR code prompt open' });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#qrCodeImage svg') !== null`)) === true, { label: 'QR code SVG rendered' });
+    assertEqual(await shell.evaluate(`document.querySelector('#qrCodeUrl').textContent`), siteUrl, 'QR code shows the active page URL');
+    await shell.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#qrCodePrompt').hidden`)) === true, { label: 'QR code prompt closes on Escape' });
+    ok('Create QR Code for this page renders an SVG with the page URL and closes on Escape');
     await shell.evaluate(`document.querySelector('#menuBtn').click()`);
     await waitFor(async () => (await shell.evaluate(`document.querySelector('#menu').hidden`)) === false, { label: 'main menu reopened' });
     await shell.evaluate(`(() => { const item = [...document.querySelectorAll('#menu .menu-item')].find((node) => node.querySelector('.menu-label')?.textContent === 'Settings'); item.click(); return true; })()`);

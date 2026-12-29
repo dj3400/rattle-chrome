@@ -76,6 +76,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const dangerPrompt = $('dangerPrompt');
   const clearDataPrompt = $('clearDataPrompt');
   const createShortcutPrompt = $('createShortcutPrompt');
+  const qrCodePrompt = $('qrCodePrompt');
+  const qrCodeImage = $('qrCodeImage');
+  const qrCodeUrl = $('qrCodeUrl');
   const createShortcutName = $('createShortcutName');
   const createShortcutUrl = $('createShortcutUrl');
   const clearDataRange = $('clearDataRange');
@@ -310,7 +313,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
       || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !siteInfoPanel.hidden || !permissionPrompt.hidden
-      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !createShortcutPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
+      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !createShortcutPrompt.hidden || !qrCodePrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
       || Boolean(restorePrompt && !restorePrompt.hidden);
   }
 
@@ -1672,6 +1675,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   $('clearDataClose').addEventListener('click', () => closeClearDataPrompt());
   $('clearDataCancel').addEventListener('click', () => closeClearDataPrompt());
   $('clearDataConfirm').addEventListener('click', () => confirmClearData());
+  $('qrCodeClose').addEventListener('click', () => closeQrCodePrompt());
   $('createShortcutClose').addEventListener('click', () => closeCreateShortcutPrompt());
   $('createShortcutCancel').addEventListener('click', () => closeCreateShortcutPrompt());
   $('createShortcutConfirm').addEventListener('click', () => confirmCreateShortcut());
@@ -1975,6 +1979,21 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     createShortcutName.select();
   }
 
+  function openQrCodePrompt(payload) {
+    if (!qrCodePrompt || !payload) return;
+    closePopups('qr-code');
+    closeDropdown();
+    updateSnapshotPosition();
+    qrCodeImage.innerHTML = typeof payload.svg === 'string' ? payload.svg : '';
+    qrCodeUrl.textContent = payload.url || '';
+    qrCodePrompt.hidden = false;
+    $('qrCodeClose').focus();
+  }
+
+  function closeQrCodePrompt() {
+    if (qrCodePrompt) qrCodePrompt.hidden = true;
+  }
+
   function closeCreateShortcutPrompt() {
     if (createShortcutPrompt) createShortcutPrompt.hidden = true;
   }
@@ -2076,7 +2095,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       ],
       share: [
         { label: 'Save page as…', icon: 'i-download', shortcut: 'Ctrl+S', action: 'save-page' },
-        { label: 'Create QR Code for this page', icon: 'i-share', disabled: true },
+        { label: 'Create QR Code for this page', icon: 'i-share', action: 'qr-code' },
       ],
       'more-tools': [
         { label: 'Save page as…', icon: 'i-download', shortcut: 'Ctrl+S', action: 'save-page' },
@@ -2354,6 +2373,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       case 'print': closePopups(); api.command({ type: 'window:print' }); return;
       case 'save-page': closePopups(); api.command({ type: 'window:save-page' }); return;
       case 'create-shortcut': api.command({ type: 'page:create-shortcut' }); return;
+      case 'qr-code': api.command({ type: 'page:qr-code' }); return;
       case 'clear-data': closePopups(); api.command({ type: 'page:clear-data' }); return;
       case 'devtools': closePopups(); api.command({ type: 'window:devtools' }); return;
       case 'bookmark-tab': closePopups(); api.command({ type: 'bookmark:toggle' }); return;
@@ -2818,6 +2838,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (createShortcutPrompt && !createShortcutPrompt.hidden && !createShortcutPrompt.contains(target)) {
       closeCreateShortcutPrompt();
     }
+    if (qrCodePrompt && !qrCodePrompt.hidden && !qrCodePrompt.contains(target)) {
+      closeQrCodePrompt();
+    }
   }, true);
 
   let resizeFrame = 0;
@@ -2971,7 +2994,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, createShortcutPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, createShortcutPrompt, qrCodePrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
     if (node) popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
@@ -3027,6 +3050,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       openClearDataPrompt();
     } else if (message.type === 'ui:create-shortcut-open') {
       openCreateShortcutPrompt();
+    } else if (message.type === 'ui:qr-code-open') {
+      openQrCodePrompt(message);
     } else if (message.type === 'ui:translate-state') {
       const info = message.state || {};
       translateResetSignature = null;
@@ -3072,6 +3097,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       event.preventDefault();
       event.stopPropagation();
       closeCreateShortcutPrompt();
+      return;
+    }
+    if (qrCodePrompt && !qrCodePrompt.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeQrCodePrompt();
       return;
     }
     if (dangerRequest && !dangerPrompt.hidden) {
