@@ -301,6 +301,24 @@
       </div>
     </div>
 
+    <div id="groupEditPrompt" class="clear-data-prompt group-edit-prompt" role="dialog" aria-modal="false" aria-labelledby="groupEditTitle" hidden>
+      <div class="clear-data-head">
+        <div id="groupEditTitle" class="clear-data-title">Edit group</div>
+        <button id="groupEditClose" class="restore-prompt-close" type="button" title="Close" aria-label="Close">
+          <svg class="icon icon-16"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <label class="clear-data-row" for="groupEditName">
+        <span>Name</span>
+        <input id="groupEditName" class="shortcut-input" type="text" maxlength="60" spellcheck="false" autocomplete="off">
+      </label>
+      <div id="groupEditColors" class="clear-data-row group-edit-colors" role="radiogroup" aria-label="Group color"></div>
+      <div class="clear-data-actions">
+        <button id="groupEditCancel" class="permission-btn" type="button">Cancel</button>
+        <button id="groupEditConfirm" class="permission-btn primary" type="button">Save</button>
+      </div>
+    </div>
+
     <div id="tabSearchPanel" class="tab-search-panel" hidden>
       <div class="tab-search-header">
         <svg class="icon icon-18"><use href="#i-search"/></svg>

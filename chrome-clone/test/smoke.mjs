@@ -2123,6 +2123,41 @@ async function main() {
       await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.grouped').length === 1`)) === true, { label: 'member removed from group' });
       ok('tab removed from group');
 
+      await shell3.evaluate(`window.browserAPI.command({ type: 'tab:group-add', id: ${JSON.stringify(secondId)}, groupId: ${JSON.stringify(Number(groupId))} }); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelectorAll('.tab.grouped').length === 2`)) === true, { label: 'second tab rejoined group for rename' });
+      await shell3.evaluate(`(() => {
+        const node = document.querySelector('.tab.grouped');
+        const rect = node.getBoundingClientRect();
+        node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: rect.left + 60, clientY: rect.top + 16, button: 2 }));
+        return true;
+      })()`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('#tabContextMenu').hidden`)) === false, { label: 'group context menu open' });
+      await shell3.evaluate(`(() => {
+        const item = [...document.querySelectorAll('#tabContextMenu .context-item')].find((node) => node.textContent.trim().startsWith('Edit group'));
+        item.click();
+        return true;
+      })()`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('#groupEditPrompt').hidden`)) === false, { label: 'group edit prompt open' });
+      const swatchCount = await shell3.evaluate(`document.querySelectorAll('#groupEditColors .group-edit-swatch').length`);
+      assertEqual(swatchCount, 9, 'group edit offers every tab group color');
+      await shell3.evaluate(`(() => { document.querySelector('#groupEditName').value = 'Work'; document.querySelector('#groupEditColors .group-edit-swatch[data-color="red"]').click(); document.querySelector('#groupEditConfirm').click(); return true; })()`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('#groupEditPrompt').hidden`)) === true, { label: 'group edit prompt closes after confirm' });
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('.tab.grouped .tab-group-title').textContent === 'Work' && document.querySelector('.tab.grouped').style.getPropertyValue('--group-color') === '#d93025'`)) === true, { label: 'group renamed and recolored' });
+      ok('tab group edit dialog renames and recolors');
+
+      await shell3.evaluate(`(() => {
+        const node = document.querySelector('.tab.grouped');
+        const rect = node.getBoundingClientRect();
+        node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: rect.left + 60, clientY: rect.top + 16, button: 2 }));
+        [...document.querySelectorAll('#tabContextMenu .context-item')].find((item) => item.textContent.trim().startsWith('Edit group')).click();
+        return true;
+      })()`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('#groupEditPrompt').hidden`)) === false, { label: 'group edit prompt reopened' });
+      await shell3.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true`);
+      await waitFor(async () => (await shell3.evaluate(`document.querySelector('#groupEditPrompt').hidden`)) === true, { label: 'group edit prompt closes on Escape' });
+      ok('tab group edit dialog closes on Escape');
+
+
       await shell3.evaluate(`window.browserAPI.command({ type: 'window:exit' }); true`).catch(() => {});
       await waitFor(async () => child3Exited, { label: 'third app exit', timeout: 8000 });
     } finally {

@@ -79,6 +79,11 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const qrCodePrompt = $('qrCodePrompt');
   const qrCodeImage = $('qrCodeImage');
   const qrCodeUrl = $('qrCodeUrl');
+  const groupEditPrompt = $('groupEditPrompt');
+  const groupEditName = $('groupEditName');
+  const groupEditColors = $('groupEditColors');
+  let groupEditId = null;
+  let groupEditColor = 'grey';
   const createShortcutName = $('createShortcutName');
   const createShortcutUrl = $('createShortcutUrl');
   const clearDataRange = $('clearDataRange');
@@ -313,7 +318,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   function popupVisible() {
     return !menu.hidden || !extensionsMenu.hidden || !omniboxDropdown.hidden || !downloadsBubble.hidden
       || !mediaBubble.hidden || !tabSearchPanel.hidden || !tabContextMenu.hidden || !siteInfoPanel.hidden || !permissionPrompt.hidden
-      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !createShortcutPrompt.hidden || !qrCodePrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
+      || !dangerPrompt.hidden || !clearDataPrompt.hidden || !createShortcutPrompt.hidden || !qrCodePrompt.hidden || !groupEditPrompt.hidden || !translateBubble.hidden || !bookmarkOverflowMenu.hidden
       || Boolean(restorePrompt && !restorePrompt.hidden);
   }
 
@@ -1710,6 +1715,15 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   $('createShortcutClose').addEventListener('click', () => closeCreateShortcutPrompt());
   $('createShortcutCancel').addEventListener('click', () => closeCreateShortcutPrompt());
   $('createShortcutConfirm').addEventListener('click', () => confirmCreateShortcut());
+  $('groupEditClose').addEventListener('click', () => closeGroupEditPrompt());
+  $('groupEditCancel').addEventListener('click', () => closeGroupEditPrompt());
+  $('groupEditConfirm').addEventListener('click', () => confirmGroupEdit());
+  groupEditName.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      confirmGroupEdit();
+    }
+  });
   for (const input of [createShortcutName, createShortcutUrl]) {
     if (!input) continue;
     input.addEventListener('keydown', (event) => {
@@ -2027,6 +2041,53 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   function closeCreateShortcutPrompt() {
     if (createShortcutPrompt) createShortcutPrompt.hidden = true;
+  }
+
+  // Rename a tab group and pick its color. Saves through tab:group-update.
+  function openGroupEditPrompt(group) {
+    if (!groupEditPrompt || !group) return;
+    closePopups('group-edit');
+    closeDropdown();
+    updateSnapshotPosition();
+    groupEditId = group.id;
+    groupEditColor = GROUP_COLORS[group.color] ? group.color : 'grey';
+    groupEditName.value = group.title || '';
+    groupEditColors.textContent = '';
+    for (const name of Object.keys(GROUP_COLORS)) {
+      const swatch = el('button', 'group-edit-swatch');
+      swatch.type = 'button';
+      swatch.dataset.color = name;
+      swatch.title = name;
+      swatch.setAttribute('aria-label', name);
+      swatch.setAttribute('role', 'radio');
+      swatch.style.setProperty('--swatch', GROUP_COLORS[name]);
+      swatch.addEventListener('click', () => selectGroupEditColor(name));
+      groupEditColors.appendChild(swatch);
+    }
+    selectGroupEditColor(groupEditColor);
+    groupEditPrompt.hidden = false;
+    groupEditName.focus();
+    groupEditName.select();
+  }
+
+  function selectGroupEditColor(name) {
+    groupEditColor = name;
+    for (const swatch of groupEditColors.children) {
+      const selected = swatch.dataset.color === name;
+      swatch.classList.toggle('selected', selected);
+      swatch.setAttribute('aria-checked', String(selected));
+    }
+  }
+
+  function closeGroupEditPrompt() {
+    if (groupEditPrompt) groupEditPrompt.hidden = true;
+    groupEditId = null;
+  }
+
+  function confirmGroupEdit() {
+    if (groupEditId === null) return closeGroupEditPrompt();
+    api.command({ type: 'tab:group-update', groupId: groupEditId, title: groupEditName.value, color: groupEditColor });
+    closeGroupEditPrompt();
   }
 
   function confirmCreateShortcut() {
@@ -2717,6 +2778,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         disabled: tab.isPinned,
       })),
       { label: 'Remove from group', icon: 'i-close', action: command({ type: 'tab:group-remove', id: tabId }), disabled: !tab.group },
+      ...(tab.group ? [{ label: 'Edit group', icon: 'i-tune', action: () => openGroupEditPrompt(tab.group) }] : []),
       ...(tab.group ? [{ label: tab.group.collapsed ? 'Expand group' : 'Collapse group', icon: 'i-chevron-down', action: command({ type: 'tab:group-update', groupId: tab.group.id, collapsed: !tab.group.collapsed }) }] : []),
       { label: 'Send to your devices', icon: 'i-share', disabled: true },
       { sep: true },
@@ -2880,6 +2942,9 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (qrCodePrompt && !qrCodePrompt.hidden && !qrCodePrompt.contains(target)) {
       closeQrCodePrompt();
     }
+    if (groupEditPrompt && !groupEditPrompt.hidden && !groupEditPrompt.contains(target)) {
+      closeGroupEditPrompt();
+    }
   }, true);
 
   let resizeFrame = 0;
@@ -3033,7 +3098,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   // Boot
   // ---------------------------------------------------------------------
   const popupObserver = new MutationObserver(() => { syncPageOverlay(); });
-  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, createShortcutPrompt, qrCodePrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
+  for (const node of [menu, extensionsMenu, omniboxDropdown, downloadsBubble, siteInfoPanel, mediaBubble, tabSearchPanel, tabContextMenu, permissionPrompt, dangerPrompt, clearDataPrompt, createShortcutPrompt, qrCodePrompt, groupEditPrompt, translateBubble, bookmarkOverflowMenu, restorePrompt]) {
     if (node) popupObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
   }
 
@@ -3136,6 +3201,11 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       event.preventDefault();
       event.stopPropagation();
       closeCreateShortcutPrompt();
+      return;
+    }
+    if (groupEditPrompt && !groupEditPrompt.hidden) {
+      event.preventDefault();
+      closeGroupEditPrompt();
       return;
     }
     if (qrCodePrompt && !qrCodePrompt.hidden) {
