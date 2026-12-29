@@ -1076,7 +1076,7 @@ app. The end-to-end smoke test also writes screenshots of the running app to
   a previous session is available after a default New Tab startup (Restore / dismiss, with
   legacy "Continue" profiles migrated once while keeping their saved tabs for Restore), closed-tab
   stack (last 25), and a JSON profile that survives restarts.
-- Print, Save page as, View source, View page source in the context menu, detached DevTools,
+- Print, Save page as, View source, View page source in the context menu, docked DevTools (bottom strip, bound to the active tab; removed when that tab is left, closed or discarded),
   full screen, zoom (25 %–500 %, persisted per site), page context menu, copy link, "Search
   Google for …", and "Search image with Google Lens" on images.
 - Single-instance behaviour: launching again with a URL opens it in a tab of the running
@@ -1296,7 +1296,7 @@ and [Site compatibility notes (Amazon sign-in)](#site-compatibility-notes-amazon
   Chrome's save-page format chooser.
 - Zoom is persisted per origin (http/https and `file://`) in `profile.json`; Incognito keeps it
   in memory only. Chrome's zoom UI and per-origin defaults are otherwise similar.
-- DevTools open detached; Chrome docks them inside the window by default.
+- DevTools open docked inside the window (bottom strip) via Inspect, F12/Ctrl+Shift+I, Ctrl+Shift+J, Ctrl+Shift+C and window:devtools; the strip is removed when the bound tab is left, closed or discarded.
 - Window caption buttons come from Windows through Electron's title-bar overlay
   (Windows-only); window corner rounding and shadow are the system's.
 - The user agent, Client Hints and `navigator.userAgentData` present

@@ -240,7 +240,7 @@ the product.
 | Save page as | Approximation | `Ctrl+S` or menu triggers `webContents.downloadURL` on the current http(s) URL; no HTML/single-file format chooser. |
 | Print | Approximation | `Ctrl+P` opens Electron's `webContents.print` system print dialog, not Chrome's print preview. |
 | View source | Approximation | `Ctrl+U` / context menu open `view-source:<url>` in a new tab for http(s) pages; relies on Chromium, not covered by automated tests. |
-| DevTools | Approximation | `F12` / `Ctrl+Shift+I` open detached DevTools; Chrome docks them by default. |
+| DevTools | Implemented (docked) | `F12` / `Ctrl+Shift+I` / `Ctrl+Shift+J` / `Ctrl+Shift+C` / Inspect open DevTools docked to the bottom of the page, bound to the active tab; the docked strip is removed when that tab is left, closed or discarded. |
 | Error pages | Approximation | `rattle://error/` shows Chromium's error code/description with a Retry button; one generic layout instead of Chrome's per-error pages. Covers main-frame load failures and renderer crashes. |
 | Zoom | Implemented | Per-site zoom 25 %–500 % via `Ctrl` +/−/0, `Ctrl`+wheel and zoom chip; persisted per http/https origin (and `file://`) in `profile.json` `zoomLevels` and restored on navigation. Incognito keeps zoom in memory. |
 | Theme | Implemented | Light, dark, system, applied consistently to chrome, internal pages and native title-bar overlay. "Customize Chrome" does not change NTP background/theme colors. |
@@ -257,7 +257,7 @@ every tab. "Ctrl" also matches Cmd (`input.meta`) on macOS.
 |---|---|---|
 | `F5` | Reload | `Ctrl+F5` reloads ignoring the cache. |
 | `F11` | Toggle full screen | |
-| `F12`, `Ctrl+Shift+I` | Open DevTools | Detached window. |
+| `F12`, `Ctrl+Shift+I` | Open DevTools | Docked bottom strip for the active tab. |
 | `Alt+Left` / `Alt+Right` | Back / Forward | |
 | `Alt+Home` | Open homepage | Uses the `homepage` setting (default `chrome://newtab/`). |
 | `Escape` | Close find overlay, else stop loading | Only when a tab has focus; the shell uses Escape for its own popups/dropdown. |
