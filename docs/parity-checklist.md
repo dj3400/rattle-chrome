@@ -1,0 +1,74 @@
+# Rattle Chrome - Chrome 1:1 Parity Checklist
+
+Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
+
+- **Implemented** - works as described, covered by tests where noted.
+- **Implemented with differences** - present and usable, but a deliberate simplification.
+- **Approximation** - present and usable but simpler or visibly different from Chrome.
+- **Not implemented** - absent from the product.
+
+## UI feature matrix (condensed from `docs/chrome-ui-reverse-engineering.md` section 4)
+
+| Area | Status | Details |
+|---|---|---|
+| Window frame, caption buttons | Implemented (Windows) | Native Windows caption buttons via Electron `titleBarOverlay` in the tab-strip color; 40 px strip. No custom rounded corners or Mica. |
+| Tab strip visuals | Implemented | Measured colors, 240x34 px tabs, active tab in toolbar color with 9 px top radius, hover states, favicons, loading ring, close button, audio indicator. |
+| Tab management | Implemented with differences | New, close, activate, drag reorder, pin/unpin (context menu), mute/unmute, duplicate, close others, close to the right, reopen closed (up to 25), tab-search popover. Unpinned tabs compress from 240 px to 46 px before the strip scrolls; tab-strip editing is not implemented. Dragging a tab off the strip tears it off into a new window, preserving its history stack. |
+| Overflow / tab scrolling | Approximation | Tabs compress before horizontal scrolling. Cross-window drops use the target tab strip's actual DOM rectangles and show live before/after or empty-strip indicators; scrolling beyond the compressed-tab layout remains an approximation. |
+| Drag to pin / drag out of window | Implemented with differences | Pinning is available via the tab context menu (not by dragging onto the pinned region); dragging a tab off the strip tears it off into a new window. Same-profile cross-window drops insert at the measured tab position; cross-incognito drops fall back to tear-off. |
+| Incognito windows | Implemented | Ctrl+Shift+N, separate in-memory partition, dark Incognito chrome, no history/session persistence; downloads are still written to disk. |
+| Omnibox resolution | Implemented | Rattle-dialect core binary verified asynchronously against a parity-tested JS twin; URL / search / internal-page classification, scheme defaulting, UTF-8 percent encoding. |
+| Omnibox suggestions | Approximation | Local history and bookmarks ranked together (match tier + frecency, dedup, 10-row cap), typed search row first, then Google Suggest merged in; arrow/Tab/Enter/Escape navigation. Simpler ranking; no rich suggestions, site chips or history thumbnails. |
+| Omnibox security chip | Approximation | Icon varies by scheme; opens a measured site-info card (secure/insecure, cookies, site data, settings actions). No certificate viewer, cookies dialog or per-site permission controls. |
+| AI Mode | Implemented (bring-your-own-key AI) | Chip inside the focused New Tab omnibox; More tools -> AI Mode opens the AI Mode page. No separate Ask Gemini title-bar pill. |
+| Media controls | Implemented | Toolbar media button appears only while a tab is playing; bubble lists playing tabs with mute/pause/switch. Autoplay follows Chrome media-engagement policy. |
+| Autoplay / new tabs | Implemented | Background media tabs stay paused until activated (engaged origins resume); unfamiliar origins and Incognito stay blocked until a gesture. |
+| Profile pill / sign-in | Implemented (sign-in + direct Chrome profile sync) | Real Google sign-in flow; account detection; Settings -> You and Google has Chrome bookmark/extension sync ("Sync now"). Profile switching, full Chrome profile migration, OneDrive sync and Google's proprietary cross-device sync service are not implemented. |
+| Toolbar controls | Implemented | Back, forward, reload/stop, bookmark star, zoom chip reset, downloads badge; correct enable/disable states. |
+| Main menu | Approximation | Three-dot menu with profile row, New tab/window/Incognito, History/Downloads/Bookmarks and lists/Extensions submenus, zoom row, Print, Cast-save-share, More tools, Edit, Help, Settings, Exit. |
+| Page context menu | Approximation | Open link in new tab/window, copy link, edit roles, copy / search Google for selection, back/forward/reload, Save as, Print, View page source, Inspect; on images: open image in new tab, copy image address, "Search image with Google Lens". No media or cast entries. |
+| Bookmark bar | Implemented | 34 px bar, chips with favicons, middle-click to open in background tab, chip context menu (open in new tab/window, remove), toggle with Ctrl+Shift+B and in Settings. |
+| Bookmarks manager | Approximation | List, search, add, edit, delete; live mirroring with an installed Google Chrome profile. No folder tree UI, no manual export, no reading list. |
+| History | Approximation | Day-grouped list, search, delete entry, clear all. No "Tabs from other devices". |
+| Downloads | Implemented with gaps | Real Chromium downloads; bubble and chrome://downloads with progress, pause/resume/cancel, open, show in folder, remove, clear. Executable file types are quarantined with Keep/Discard. No drag-out. |
+| Settings | Approximation | Theme (system/light/dark), bookmarks bar, search engine (Google only), on-startup, clear browsing data, Incognito note, download folder picker, reset, about/version, extensions link. Not Chrome's settings set (no autofill, passwords, privacy sandbox, languages, default browser, site settings). |
+| New Tab page | Approximation | Logo, white search field (Mic/Lens only focus it), shortcuts (editable), Add shortcut dialog, Gmail/Images links, Google apps grid, Customize Chrome button. No Discover feed, doodles or real sign-in. |
+| Internal page URLs | Approximation | chrome://newtab/, history, downloads, bookmarks, settings, extensions, password-manager, ai-mode, safe-browsing, version are served from rattle://<page>/ and displayed as chrome://<page>/. Unknown hosts show a "This page isn't available" page. |
+| Extensions | Implemented with limits | List, toggle, remove, load unpacked, install from Web Store link/ID. CRX signatures not verified; APIs limited to Electron support. Store extensions restored at startup. |
+| Translate | Implemented with limits | Pick one of 12 languages, translate visible text nodes (up to 80 per pass) via translate.googleapis.com; "Show original" restores. No full-page detection/offer bar, shadow DOM or iframe translation. |
+| Password Manager | Implemented with limits | Add/edit/delete/search, reveal/copy, OS-encryption status. No generator, breach check, autofill or import. |
+| AI Mode | Implemented with limits | Bring-your-own-key chat (Gemini or OpenAI-compatible); encrypted key storage, suggestions, chat bubbles, per-tab conversation. Not Google's AI Mode service. |
+| Safe Browsing | Implemented with limits | Local blocklist from <userData>/threat-list.json + OpenPhish feed refresh; pre-load warning page. Not Google's Safe Browsing API. |
+| Update service | Implemented with limits | chrome://version/ checks a JSON update feed (settings.updateFeed or RATTLE_UPDATE_FEED), downloads installer with optional SHA-256. No hosted update server. |
+| Google Lens | Approximation | Page context menu on an image opens https://lens.google.com/uploadbyurl?url=<image>. No in-browser Lens crop/selection UI or results panel. |
+| Find in page | Implemented | Live match count, next/previous, Enter/Shift+Enter/F3, Ctrl+G / Ctrl+Shift+G, Escape; cleared on navigation. |
+| Save page as | Approximation | Ctrl+S or menu triggers webContents.downloadURL on the current http(s) URL; no HTML/single-file format chooser. |
+| Print | Approximation | Ctrl+P opens Electron's system print dialog, not Chrome's print preview. |
+| View source | Approximation | Ctrl+U / context menu open view-source:<url> in a new tab. |
+| DevTools | Implemented (docked) | F12 / Ctrl+Shift+I / Ctrl+Shift+J / Ctrl+Shift+C / Inspect open DevTools docked to the bottom of the page, bound to the active tab; the strip is removed when that tab is left, closed or discarded. |
+| Error pages | Approximation | One generic error page (code/description + Retry) instead of Chrome's per-error pages. |
+| Zoom | Implemented | Per-site zoom 25 %-500 % via Ctrl+ -/0, Ctrl+wheel and zoom chip; persisted per origin; Incognito in-memory. |
+| Theme | Implemented | Light, dark, system, applied to chrome, internal pages and native title-bar overlay. |
+| Session restore | Implemented | Default startup opens a single New Tab; Restore pages? prompt restores up to 24 tabs; closed-tab stack restored. Per-tab back/forward history not restored. |
+
+## Explicitly not implemented (cannot be reproduced in this architecture)
+
+These require Google proprietary services or Chromium components that are not available in the Castlabs ECS / Electron runtime:
+
+- Cast device discovery/streaming (Chrome Cast protocol).
+- Chrome's in-window print preview (print uses the OS print dialog).
+- Full Chrome profile migration; profile switching.
+- Cross-device sync: "Tabs from other devices", "Send to your devices", "Reading list" menu entries, OneDrive sync.
+- Tab-strip editing (edge dragging/reordering gestures).
+- Bookmarks folder tree UI, manual export; reading list UI.
+- Per-site permission controls, cookies dialog, certificate viewer.
+- Full Chrome settings set (autofill, passwords, privacy sandbox, languages, default browser, site settings).
+- Omnibox rich suggestions, site chips, history thumbnails; New Tab Discover feed, doodles.
+- Per-error pages.
+- Save page as format chooser.
+- Google's Safe Browsing API; hosted update server.
+- In-browser Google Lens crop/selection UI.
+- CRX signature verification for Web Store installs.
+- Drag-out of downloads.
+
+Rattle-specific functionality that is preserved: Rattle omnibox resolver, ad blocking (DNR + blocklists), AI Mode, password vault, translation, existing optimizations.
