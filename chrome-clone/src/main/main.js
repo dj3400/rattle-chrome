@@ -3912,6 +3912,7 @@ const TRANSIENT_RETRY_DELAYS_MS = [700, 1500, 3000];
 const BLUR_RAF_CAP_MS = 16;
 const HEAVY_BLUR_RAF_CAP_MS = 150;
 const BLUR_GPU_GUARD_CORES = 1.0;
+const DEVTOOLS_DOCK_RATIO = 0.2;
 
 function heavyExtensionsReady() {
   return Boolean(heavyExtensionController && heavyExtensionController.ready);
@@ -4693,6 +4694,8 @@ class BrowserWindowController {
     this._gpuGuardHighSamples = 0;
     this._blurRafCapTabId = null;
     this._blurRafCapMs = 0;
+    this.devtoolsView = null;
+    this.devtoolsTabId = null;
     this.overlayOpen = false;
     this._overlayDesired = false;
     this._overlayToken = 0;
@@ -4826,6 +4829,8 @@ class BrowserWindowController {
         try { this.findView.webContents.close(); } catch { /* ignore */ }
         this.findView = null;
       }
+      this.devtoolsTabId = null;
+      this.devtoolsView = null;
     });
 
     this.shellWebContentsId = this.win.webContents.id;
@@ -5015,15 +5020,25 @@ class BrowserWindowController {
     // (F11) both let the page cover the whole window, hiding the custom tab
     // strip and toolbar just like Chrome.
     const pageTop = this.win.isFullScreen() ? 0 : chromeHeight;
+    // Docked DevTools (Chrome's default) takes the bottom part of the page area.
+    const pageHeight = Math.max(0, height - pageTop);
+    const devtoolsShown = this.isDevToolsDockedFor(tab);
+    const devtoolsHeight = devtoolsShown ? Math.min(pageHeight, Math.max(120, Math.round(pageHeight * DEVTOOLS_DOCK_RATIO))) : 0;
     if (tab && tab.view) {
       const palette = chromePalette(currentTheme(this), this.incognito);
       tab.view.setBounds({
         x: 0,
         y: pageTop,
         width,
-        height: Math.max(0, height - pageTop),
+        height: Math.max(0, pageHeight - devtoolsHeight),
       });
       try { tab.view.setBackgroundColor(palette.page); } catch { /* ignore */ }
+    }
+    if (this.devtoolsView) {
+      if (devtoolsShown) {
+        this.devtoolsView.setBounds({ x: 0, y: height - devtoolsHeight, width, height: devtoolsHeight });
+      }
+      this.devtoolsView.setVisible(devtoolsShown);
     }
     if (this.findView) {
       const fw = Math.min(390, Math.max(280, width - 24));
@@ -5481,6 +5496,7 @@ class BrowserWindowController {
 
   discardTabView(tab, reason = 'memory') {
     if (!tab || !this.tabs.has(tab.id) || tab.id === this.activeTabId) return false;
+    if (tab.id === this.devtoolsTabId) this.closeDockedDevTools();
     if (!tab.wc || !tab.view) return false;
     if (tab.isAudible || tab.error || tab.showingSafety) return false;
     // Live-connection sites (Discord, Meet, Slack...) must never be discarded:
@@ -5719,6 +5735,7 @@ class BrowserWindowController {
     if (this.htmlFullscreenTabId && this.htmlFullscreenTabId !== id) {
       this.exitHtmlFullscreenForTab(this.tabs.get(this.htmlFullscreenTabId));
     }
+    if (this.devtoolsTabId && this.devtoolsTabId !== id) this.closeDockedDevTools();
     // Any shell popup is dismissed by a tab switch. Closing the overlay first
     // re-attaches the previously hidden native view so the normal remove/add
     // logic below works on a consistent child list.
@@ -5786,6 +5803,7 @@ class BrowserWindowController {
   closeTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    if (this.devtoolsTabId === id) this.closeDockedDevTools();
     const closedHistory = tab.wc ? snapshotNavigationHistory(tab.wc)
       : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, tab.actualUrl || tab.targetUrl) : null);
     if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
@@ -6070,6 +6088,7 @@ class BrowserWindowController {
   closeTabSilently(id) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    if (this.devtoolsTabId === id) this.closeDockedDevTools();
     if (this.htmlFullscreenTabId === id) this.exitHtmlFullscreenForTab(tab);
     const wasActive = this.activeTabId === id;
     const extTabId = getExtensionTabId(this, tab);
@@ -7160,7 +7179,7 @@ class BrowserWindowController {
     }
     template.push(
       { type: 'separator' },
-      { label: 'Inspect', enabled: Boolean(tab.wc), click: () => { if (tab.wc) tab.wc.openDevTools({ mode: 'detach' }); } },
+      { label: 'Inspect', enabled: Boolean(tab.wc), click: () => { if (tab.wc) this.openDockedDevTools(tab); } },
     );
     const menu = Menu.buildFromTemplate(template);
     this._pageContextMenu = menu;
@@ -7171,6 +7190,42 @@ class BrowserWindowController {
   }
 
   // ----- find in page -----
+
+  // ----- docked DevTools (Chrome default: docked to the bottom of the page) -----
+
+  isDevToolsDockedFor(tab) {
+    return Boolean(this.devtoolsView && tab && tab.id === this.devtoolsTabId && tab.wc && !tab.wc.isDestroyed()
+      && this.devtoolsView.webContents && !this.devtoolsView.webContents.isDestroyed());
+  }
+
+  openDockedDevTools(tab) {
+    if (!tab || !tab.wc || tab.wc.isDestroyed() || !this.win || this.win.isDestroyed()) return;
+    if (!this.devtoolsView || this.devtoolsView.webContents.isDestroyed()) {
+      this.devtoolsView = new WebContentsView({
+        webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+      });
+      this.devtoolsView.setVisible(false);
+    }
+    this.devtoolsTabId = tab.id;
+    try {
+      if (!this.win.contentView.children.includes(this.devtoolsView)) this.win.contentView.addChildView(this.devtoolsView);
+    } catch { /* ignore */ }
+    try { tab.wc.setDevToolsWebContents(this.devtoolsView.webContents); } catch { /* ignore */ }
+    try { tab.wc.openDevTools({ mode: 'right' }); } catch { /* ignore */ }
+    this.layout();
+  }
+
+  closeDockedDevTools() {
+    const view = this.devtoolsView;
+    const tab = this.devtoolsTabId ? this.tabs.get(this.devtoolsTabId) : null;
+    if (tab && tab.wc && !tab.wc.isDestroyed()) {
+      try { tab.wc.closeDevTools(); } catch { /* ignore */ }
+    }
+    this.devtoolsTabId = null;
+    if (view) {
+      try { if (this.win && !this.win.isDestroyed() && this.win.contentView.children.includes(view)) this.win.contentView.removeChildView(view); } catch { /* ignore */ }
+    }
+  }
 
   ensureFindView() {
     if (this.findView) return;
@@ -8517,7 +8572,7 @@ class BrowserWindowController {
     }
     if (key === 'f12' || (ctrl && shift && key === 'i')) {
       consume();
-      if (once() && active && active.wc) active.wc.openDevTools({ mode: 'detach' });
+      if (once() && active && active.wc) this.openDockedDevTools(active);
       return;
     }
     if (key === 'f10' || (alt && key === 'f')) {
@@ -8565,13 +8620,13 @@ class BrowserWindowController {
       // Ctrl+Shift+C: inspect element (opens DevTools on the active page).
       consume();
       if (!once() || !active || !active.wc) return;
-      try { active.wc.inspectElement(0, 0); } catch { active.wc.openDevTools({ mode: 'detach' }); }
+      try { active.wc.inspectElement(0, 0); } catch { this.openDockedDevTools(active); }
       return;
     }
     if (shift && key === 'j') {
       // Ctrl+Shift+J: DevTools console.
       consume();
-      if (once() && active && active.wc) active.wc.openDevTools({ mode: 'detach' });
+      if (once() && active && active.wc) this.openDockedDevTools(active);
       return;
     }
     if (key === 'g') {
@@ -8949,7 +9004,7 @@ class BrowserWindowController {
         this.toggleFullscreen();
         break;
       case 'window:devtools':
-        if (active && active.wc) active.wc.openDevTools({ mode: 'detach' });
+        if (active && active.wc) this.openDockedDevTools(active);
         break;
       case 'window:print':
         this.printPage();
