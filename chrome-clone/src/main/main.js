@@ -5582,12 +5582,29 @@ class BrowserWindowController {
         history: savedTab.history || null,
       });
       if (created && savedTab.group) this.restoreGroupMembership(created, savedTab.group, candidate.groups);
+      const savedPartner = savedTab.splitPartner;
+      if (created && savedPartner && typeof savedPartner.url === 'string' && savedPartner.url) {
+        const partner = this.createTab({
+          url: normalizeForLoad(savedPartner.url),
+          title: savedPartner.title || '',
+          activate: false,
+          focusOmnibox: false,
+          fromSession: true,
+          splitPartnerOf: created.id,
+          history: savedPartner.history || null,
+        });
+        if (partner) created.splitPartnerId = partner.id;
+      }
       if (created && i === activeIndex) activeId = created.id;
     }
     if (!activeId && this.tabOrder.length) {
       activeId = this.tabOrder[Math.max(0, Math.min(activeIndex, this.tabOrder.length - 1))];
     }
     if (activeId) this.activateTab(activeId, { focusOmnibox: false });
+    // A restored host may already be the active tab (activateTab then skips
+    // its layout block), leaving a discarded split partner unwoken. Layout
+    // unconditionally so restored panes (and split partners) settle.
+    this.layout();
     this.notifyState();
     this.scheduleSessionSave();
   }
@@ -5895,6 +5912,11 @@ class BrowserWindowController {
     const host = this.activeTab();
     const partner = host ? this.splitPartnerFor(host) : null;
     const show = Boolean(partner && !this.win.isFullScreen());
+    // A restored partner starts discarded (lazy); wake and load it when
+    // its pane becomes visible, exactly like an activated restored tab.
+    if (show && partner && !partner.wc) {
+      try { this.ensureTabView(partner, { initialLoad: true }); } catch { /* ignore */ }
+    }
     for (const tab of this.tabs.values()) {
       if (!tab.isSplitPartner || !tab.view) continue;
       try { tab.view.setVisible(Boolean(show && tab.id === partner.id)); } catch { /* ignore */ }
@@ -8834,6 +8856,28 @@ class BrowserWindowController {
     this._sessionTimer = setTimeout(() => this.persistSessionNow(), 300);
   }
 
+  // Session history for a tab: the stack comes from the core (the
+  // owner); entry titles are merged from the Chromium snapshot because
+  // the core stores URLs only. Falls back to the snapshot/discarded
+  // record when no core cache exists yet (degraded mode, or a tab that
+  // has not navigated this session).
+  _sessionHistoryFor(tab, url) {
+    if (tab._rattleHistory && Array.isArray(tab._rattleHistory.urls) && tab._rattleHistory.urls.length) {
+      const rh = tab._rattleHistory;
+      const snap = tab.wc ? snapshotNavigationHistory(tab.wc) : null;
+      const snapEntries = snap && Array.isArray(snap.entries) ? snap.entries : [];
+      return {
+        entries: rh.urls.map((entryUrl, i) => ({
+          url: entryUrl,
+          title: i === rh.index ? tab.title : ((snapEntries[i] && snapEntries[i].title) || ''),
+        })),
+        index: Math.min(Math.max(Number(rh.index) || 0, 0), rh.urls.length - 1),
+      };
+    }
+    return tab.wc ? snapshotNavigationHistory(tab.wc)
+      : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
+  }
+
   persistSessionNow({ immediate = false } = {}) {
     if (this.incognito) return;
     if (this._sessionTimer) {
@@ -8850,9 +8894,8 @@ class BrowserWindowController {
     for (const id of this.tabOrder) {
       const tab = this.tabs.get(id);
       if (!tab) continue;
-      // Split partners are view state of their host, not session tabs:
-      // restoring a session brings the host back alone (documented v1
-      // limitation vs Chrome, which restores the pairing).
+      // Split partners are not session tabs of their own; the pairing is
+      // persisted on the host entry (splitPartner) and recreated with it.
       if (tab.isSplitPartner) continue;
       if (tab.id === this.activeTabId) activeIndex = tabs.length;
       const url = tab.error && tab.error.url ? tab.error.url : tab.actualUrl;
@@ -8863,28 +8906,20 @@ class BrowserWindowController {
         favicon: tab.favicon && tab.favicon.length <= 32000 ? tab.favicon : '',
         group: this.groupSessionKey(tab),
       });
-      // History stacks come from the core (the owner); entry titles are
-      // merged from the Chromium snapshot because the core stores URLs
-      // only. Falls back to the snapshot/discarded record when no core
-      // cache exists yet (degraded mode, or a tab that has not navigated
-      // this session).
-      let history = null;
-      if (tab._rattleHistory && Array.isArray(tab._rattleHistory.urls) && tab._rattleHistory.urls.length) {
-        const rh = tab._rattleHistory;
-        const snap = tab.wc ? snapshotNavigationHistory(tab.wc) : null;
-        const snapEntries = snap && Array.isArray(snap.entries) ? snap.entries : [];
-        history = {
-          entries: rh.urls.map((entryUrl, i) => ({
-            url: entryUrl,
-            title: i === rh.index ? tab.title : ((snapEntries[i] && snapEntries[i].title) || ''),
-          })),
-          index: Math.min(Math.max(Number(rh.index) || 0, 0), rh.urls.length - 1),
-        };
-      } else {
-        history = tab.wc ? snapshotNavigationHistory(tab.wc)
-          : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
-      }
+      const history = this._sessionHistoryFor(tab, url);
       if (history) tabs[tabs.length - 1].history = history;
+      // Split pairing rides along with the host entry so session restore
+      // recreates both panes, like Chrome.
+      const partner = tab.splitPartnerId ? this.tabs.get(tab.splitPartnerId) : null;
+      if (partner && partner.isSplitPartner) {
+        const partnerUrl = partner.error && partner.error.url ? partner.error.url : partner.actualUrl;
+        if (partnerUrl) {
+          const entry = { url: partnerUrl, title: partner.title || '' };
+          const partnerHistory = this._sessionHistoryFor(partner, partnerUrl);
+          if (partnerHistory) entry.history = partnerHistory;
+          tabs[tabs.length - 1].splitPartner = entry;
+        }
+      }
     }
     // While the startup New Tab page is untouched and the Restore prompt is
     // still available, keep the previous session in profile.json so closing

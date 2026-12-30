@@ -1120,11 +1120,25 @@ class Store {
           favicon: typeof tab.favicon === 'string' && tab.favicon.length <= 32000 ? tab.favicon : '',
         };
         if (typeof tab.group === 'string' && /^[\w-]{1,40}$/.test(tab.group)) out.group = tab.group;
-        const h = tab.history;
-        if (h && Array.isArray(h.entries) && h.entries.length >= 2 && Number.isInteger(h.index)) {
+        const cleanHistory = (h) => {
+          if (!h || !Array.isArray(h.entries) || h.entries.length < 2 || !Number.isInteger(h.index)) return null;
           const entries = h.entries.slice(0, 40).filter((e) => e && typeof e.url === 'string' && e.url && e.url.length <= 4096)
             .map((e) => ({ url: e.url, title: typeof e.title === 'string' ? e.title.slice(0, 300) : '' }));
-          if (entries.length >= 2 && h.index >= 0 && h.index < h.entries.length) out.history = { entries, index: Math.min(h.index, entries.length - 1) };
+          return entries.length >= 2 && h.index >= 0 && h.index < h.entries.length
+            ? { entries, index: Math.min(h.index, entries.length - 1) } : null;
+        };
+        const clean = cleanHistory(tab.history);
+        if (clean) out.history = clean;
+        // Split pairing rides on the host entry (see persistSessionNow).
+        const sp = tab.splitPartner;
+        if (sp && typeof sp.url === 'string' && sp.url) {
+          const spUrl = normalizeSessionUrl(sp.url);
+          if (spUrl) {
+            const spOut = { url: spUrl, title: typeof sp.title === 'string' ? sp.title.slice(0, 300) : '' };
+            const spHistory = cleanHistory(sp.history);
+            if (spHistory) spOut.history = spHistory;
+            out.splitPartner = spOut;
+          }
         }
         return out;
       }).filter((tab) => tab.url),
