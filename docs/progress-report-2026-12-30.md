@@ -1,11 +1,13 @@
 # Rattle Chrome — progress report (2026-12-30)
 
-Status at this report: implementation paused at the user's request. The code
-commits below were already pushed to `origin/main`
-(`https://github.com/dj3400/rattle-chrome.git`); this report is the only file
-added by the report commit itself. The currently running Rattle Chrome
-instance was not closed or disturbed, the installed Google Chrome profile was
-never modified, and unrelated untracked files in the workspace (timer files,
+Status at this report: the current update is finished and pushed to
+`origin/main` (`https://github.com/dj3400/rattle-chrome.git`). Since the
+previous version of this report: the Task Manager page, the main-menu Edit
+submenu completion, the in-browser Google Lens crop page, and registration
+of print/save-page/lens in the Rattle-owned internal-host table all shipped
+and were probe-verified. The currently running Rattle Chrome instance was
+not closed or disturbed, the installed Google Chrome profile was never
+modified, and unrelated untracked files in the workspace (timer files,
 `tools/`) were deliberately excluded from git.
 
 ## Foundation: genuine Rattle ownership (done)
@@ -60,6 +62,31 @@ never modified, and unrelated untracked files in the workspace (timer files,
   not draw spellcheck markers inside `<textarea>` (works in input and
   contenteditable); documented, not faked.
 - **Bookmarks export/import** (Netscape HTML), verified round-trip.
+- **Task Manager**: `chrome://task-manager/` (More tools menu) lists
+  Chromium processes from `app.getAppMetrics()` with tab titles matched by
+  OS pid, CPU %, select + Refresh, and End process for tab renderers only
+  (the browser process is never endable; ending a tab shows
+  `ERR_RENDERER_GONE` and the browser survives). Memory comes from the OS
+  working set (`tasklist`) merged by pid — Electron's own metrics report
+  0 KB in this build — async-cached (5 s TTL) and restricted to this app's
+  own executable. The page updates live from main broadcasts.
+- **Main-menu Edit submenu**: Undo/Redo/Delete added (Delete via synthetic
+  Delete key event), completing the submenu alongside Cut/Copy/Paste/
+  Select all.
+- **Google Lens crop page**: image context menu "Search image with Google
+  Lens" opens a same-tab `rattle://lens/` page — drag a selection rectangle
+  over the image (whole-image default, Esc/click resets), Search opens
+  Google Lens `uploadbyurl` in a new tab, Back returns to the source page.
+  The crop rectangle is selection UI only: the full image URL is sent to
+  Google Lens (no cropped re-upload, no results panel), and the page says
+  so. The stored image URL is validated (http(s) + same-origin allowlist)
+  before use in `lens.info`/`lens.search`.
+- **Internal-host table completed**: `print`, `save-page`, and `lens` are now
+  registered in the Rattle core resolver (`core.rs`, 14 → 17 hosts), the JS
+  twin (`url.js`), and the regenerated `lib.rt`, with the genuine Rattle
+  binary rebuilt. `chrome://print/`, `chrome://save-page/`, and
+  `chrome://lens/` resolve through the same Rattle-owned table (expired-
+  state pages when no source is stored).
 
 ## Performance / packaging
 
@@ -76,10 +103,14 @@ never modified, and unrelated untracked files in the workspace (timer files,
   including end-to-end tests against the real compiled Rattle binaries
   (allocation, close-successor, history seeding, resolver parity between JS,
   Rust, and genuine Rattle builds).
-- `npm run smoke` — **118/118 pass** at the spellcheck commit.
+- `npm run smoke` — **118/118 pass** (re-run at the final hosts commit).
 - Per-feature CDP probes (spellcheck, print, save-page, site-info,
   recently-closed, New Tab tools, tab overflow, core restart, packaged
-  candidate) all reported ALL PASS at their respective commits.
+  candidate, task-manager, lens) all reported ALL PASS at their respective
+  commits. The Lens probe invokes the real native menu item via UI
+  Automation, draws a crop rectangle on the in-tab page, and verifies the
+  Google Lens navigation and the return-to-source Back behavior against
+  the rebuilt Rattle core.
 
 ## Not done / external blockers (honest list)
 
@@ -95,17 +126,24 @@ never modified, and unrelated untracked files in the workspace (timer files,
 - **Linux/WSL2 Rattle toolchain** remains broken; Windows is the working path.
 - Chrome `v20` app-bound passwords cannot be decrypted outside Chrome.
 
-## Next planned (not yet implemented)
+## Remaining work (external or user-directed)
 
-- A `chrome://task-manager/` page backed by `app.getAppMetrics()` (process
-  list with PID/CPU/memory, End-process for tab renderers), registered in
-  both the Rattle core resolver (genuine Rattle + Rust twin + JS twin) and
-  the main menu's More tools submenu.
-- Main-menu Edit submenu completion with Undo/Redo/Delete (main already
-  supports undo/redo; Delete needs a synthetic key event).
+- **Discord live acceptance** and **production install + VMP signing** (see
+  blockers above) — these need the user/vendor, not more code here.
+- Everything else in the parity checklist marked "Approximation" is either
+  proprietary-Google-service-bound (New Tab Discover feed, doodles, real
+  sign-in internals, Cast) or documented with-gaps behavior (print/save-page
+  hidden-window reload trade-off, spellcheck `<textarea>` markers). No
+  further in-scope code items are queued; new work should come from a fresh
+  side-by-side pass against installed Chrome 159.
 
 ## Recent commits
 
+- `8dc6303` Register print/save-page/lens in Rattle internal-host table
+- `84125d8` In-browser Google Lens crop page (`rattle://lens/`)
+- `5f2bbb1` Task Manager memory: OS working-set via tasklist merged by pid
+- `7e29940` Task Manager page + Edit submenu Undo/Redo/Delete
+- `90283fe` Progress report 2026-12-30 (previous version)
 - `0416d2e` Spellcheck parity (bundled dictionaries, Settings wiring)
 - `cd81164` Tab strip wheel scrolling
 - `37bcf5e` New Tab Lens and voice search
