@@ -19,3 +19,6 @@ cargo-rattle run
 The program creates two tabs, activates tab 1, navigates it three times,
 finishes loading, then steps back twice, and prints the resulting active
 tab index.
+
+Tests (`cargo-rattle test`): `two_tabs_are_created`, `go_back_step_and_forward`,
+`active_tab_is_tracked` — all pass.

@@ -37,3 +37,6 @@ resolve "example.com"  →  url		https://example.com	example.com
 
    Generated files are kept in lockstep with `rattle-core/src/{core,main}.rs`
    by `chrome-clone/scripts/sync-rattle.mjs` (`npm run sync-rattle`).
+
+7. First vertical slice (`browser-slice/`): `cargo-rattle test` → `3 passed; 0 failed`
+   (tests: `two_tabs_are_created`, `go_back_step_and_forward`, `active_tab_is_tracked`).

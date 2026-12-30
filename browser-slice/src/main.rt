@@ -159,3 +159,39 @@ fn main() {
     b.go_back_active();
     println!("active index after 2x go_back: {:?}", b.active_index());
 }
+
+#[test]
+fn two_tabs_are_created() {
+    let mut b = Browser::new();
+    b.create_tab(1, String::from("Tab 1"));
+    b.create_tab(2, String::from("Tab 2"));
+    assert!(b.tabs.len() == 2);
+}
+
+#[test]
+fn go_back_step_and_forward() {
+    let mut b = Browser::new();
+    b.create_tab(1, String::from("Tab 1"));
+    b.activate(1);
+    b.navigate_active(String::from("https://example.com/"));
+    b.navigate_active(String::from("https://example.com/a"));
+    b.navigate_active(String::from("https://example.com/a/b"));
+    assert!(b.active_index() == Some(2));
+    b.go_back_active();
+    assert!(b.active_index() == Some(1));
+    b.go_back_active();
+    assert!(b.active_index() == Some(0));
+    b.go_forward_active();
+    assert!(b.active_index() == Some(1));
+}
+
+#[test]
+fn active_tab_is_tracked() {
+    let mut b = Browser::new();
+    b.create_tab(1, String::from("Tab 1"));
+    b.create_tab(2, String::from("Tab 2"));
+    b.activate(2);
+    assert!(b.active_id() == Some(2));
+    b.activate(1);
+    assert!(b.active_id() == Some(1));
+}
