@@ -11180,7 +11180,29 @@ function captureLiveFormState(wc) {
       if (type === 'file' || type === 'button' || type === 'submit' || type === 'reset' || type === 'image') return { ...base, skip: true };
       return { ...base, value: el.value != null ? String(el.value) : '' };
     });
-    return { fields };
+    // Scroll state rides along: re-applying it in the hidden render window
+    // puts lazy-loaded content (IntersectionObserver-gated sections) into
+    // view so it loads before print/save captures the page, and inner
+    // scroll containers keep the user's position. Elements are addressed
+    // by an nth-of-type path from the root (ids are not required).
+    const pathOf = (el) => {
+      const parts = [];
+      let node = el;
+      while (node && node.nodeType === 1 && parts.length < 12) {
+        let index = 1;
+        let sib = node.previousElementSibling;
+        while (sib) { if (sib.tagName === node.tagName) index += 1; sib = sib.previousElementSibling; }
+        parts.unshift(node.tagName.toLowerCase() + ':nth-of-type(' + index + ')');
+        node = node.parentElement;
+      }
+      return parts.join('>');
+    };
+    const els = [];
+    for (const el of document.querySelectorAll('*')) {
+      if (els.length >= 50) break;
+      if (el.scrollTop > 0 || el.scrollLeft > 0) els.push({ path: pathOf(el), top: el.scrollTop, left: el.scrollLeft });
+    }
+    return { fields, scroll: { x: window.scrollX || 0, y: window.scrollY || 0, els } };
   })()`, true).catch(() => null);
 }
 
@@ -11196,7 +11218,7 @@ async function applyLiveFormState(wc, state) {
   if (!wc || wc.isDestroyed() || !state || !Array.isArray(state.fields)) return;
   const payload = JSON.stringify(state).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   try {
-    await wc.executeJavaScript(`(() => {
+    await wc.executeJavaScript(`(async () => {
       const state = ${payload};
       const controls = Array.from(document.querySelectorAll('input,textarea,select'));
       const byId = new Map();
@@ -11230,6 +11252,34 @@ async function applyLiveFormState(wc, state) {
         } else {
           setValue(el, f.value);
         }
+      }
+      if (state.scroll) {
+        const resolvePath = (path) => {
+          let node = document.documentElement;
+          const parts = String(path || '').split('>').filter(Boolean);
+          const rootTag = document.documentElement.tagName.toLowerCase();
+          for (let i = 0; i < parts.length; i += 1) {
+            const m = /^([a-z0-9]+):nth-of-type\\((\\d+)\\)$/i.exec(parts[i]);
+            if (!m) return null;
+            const tag = m[1].toLowerCase();
+            const idx = Number(m[2]) || 1;
+            if (i === 0 && tag === rootTag) { continue; }
+            const parent = i === 0 ? document : node;
+            if (!parent) return null;
+            const matches = Array.prototype.filter.call(parent.children || [], (c) => c.tagName && c.tagName.toLowerCase() === tag);
+            node = matches[idx - 1] || null;
+            if (!node) return null;
+          }
+          return node;
+        };
+        for (const s of state.scroll.els || []) {
+          const el = resolvePath(s.path);
+          if (el) { try { el.scrollTop = s.top; el.scrollLeft = s.left; } catch {} }
+        }
+        try { window.scrollTo(state.scroll.x || 0, state.scroll.y || 0); } catch {}
+        // Give IntersectionObserver-gated lazy content a chance to load
+        // into view before the caller rasterizes/saves the page.
+        await new Promise((resolve) => setTimeout(resolve, 450));
       }
       return true;
     })()`, true);
