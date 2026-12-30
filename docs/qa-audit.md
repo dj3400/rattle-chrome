@@ -1090,3 +1090,19 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 | Regression | Full suite after the change. | `npm test` 182/182; `npm run smoke` 116/116; `cargo test` (rattle-core) 8/8. |
 
 - Honest limits: the signature takes effect on the next launch of the packaged build; the currently running Rattle Chrome instance was launched before the signing and will need a relaunch to load the production VMP signature. The `.sig` file lives under gitignored `dist/` and is not tracked in git — re-sign after every repackage (`npm.cmd run package` + `npm.cmd run sign`).
+
+## Fix pass 25 — Netflix "code not a link" (honest limit, verified)
+
+**Scope:** user goal — "netflix asks for a code not a link".
+
+**Verified state (read-only, running app untouched):**
+
+- Packaged build signature is valid and present: `python -m castlabs_evs.vmp verify-pkg "dist/Rattle Chrome-win32-x64"` → `- Signature is valid: streaming, 1296 days left`; `Rattle Chrome.exe.sig` present (1,418 bytes).
+- Regression suite after the signing: `npm test` 182/182; `npm run smoke` 116/116.
+- No Netflix-specific code/link handling exists in the codebase (grep of `src/`, `test-output/README.working.md`, `docs/qa-audit.md`): Netflix appears only for media warmth (`isMediaTabUrl`), cookie/session flush, fullscreen, silent permissions (`storage-access`/`top-level-storage-access`), HTTP/media cache, and Widevine `ensureProtectedContentReady`. The only "code sign-in" helper is the Prime Video / Amazon SSO one (`installAmazonCodeSigninHelper`), which is Amazon-only and self-disables elsewhere — it is not a Netflix helper.
+
+**Read-only live probe (throwaway profile, dev build, netflix.com):** the sign-in page shows `Enter your info to sign in` with a single `userLoginId` (email/mobile) input, a `password` input, a `Continue` button, and a Google reCAPTCHA notice — NOT a device/email code screen. Headings: `Enter your info to sign in` / `Or get started with a new account.` / privacy-preference items. Code-word count: 0; link-word count: 0 in the rendered body. The standard fresh-profile flow is email/password + Continue, which Rattle Chrome renders and drives normally.
+
+**Root cause / honest limit:** Netflix's sign-in/device-verification flow is controlled by Netflix's own server and JS (which flow — email code vs link/continue — the account, region, and risk assessment get), not by anything Rattle Chrome injects. Rattle Chrome does not, and cannot, choose between a Netflix "code" screen and a "link" screen — adding a fabricated Netflix code/link handler would be a made-up feature, not a fix. The genuine blocker for production playback was the missing production VMP signature (E100 "not available to watch instantly"), which pass 24 fixed. Netflix's sign-in/session handling (cookies, flush, reCAPTCHA allowlist, Widevine) is already Chrome-compatible in Rattle Chrome.
+
+**What is required to finish:** the currently running Rattle Chrome instance was launched before the production signature was applied — it will not load the production VMP signature until relaunched. Relaunch the packaged build (`dist/Rattle Chrome-win32-x64/Rattle Chrome.exe`) and confirm on netflix.com: sign-in, title page, and playback. The `.sig` lives under gitignored `dist/` and is not tracked in git — re-sign after every repackage (`npm.cmd run package` + `npm.cmd run sign`).
