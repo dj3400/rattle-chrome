@@ -1106,3 +1106,24 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 **Root cause / honest limit:** Netflix's sign-in/device-verification flow is controlled by Netflix's own server and JS (which flow — email code vs link/continue — the account, region, and risk assessment get), not by anything Rattle Chrome injects. Rattle Chrome does not, and cannot, choose between a Netflix "code" screen and a "link" screen — adding a fabricated Netflix code/link handler would be a made-up feature, not a fix. The genuine blocker for production playback was the missing production VMP signature (E100 "not available to watch instantly"), which pass 24 fixed. Netflix's sign-in/session handling (cookies, flush, reCAPTCHA allowlist, Widevine) is already Chrome-compatible in Rattle Chrome.
 
 **What is required to finish:** the currently running Rattle Chrome instance was launched before the production signature was applied — it will not load the production VMP signature until relaunched. Relaunch the packaged build (`dist/Rattle Chrome-win32-x64/Rattle Chrome.exe`) and confirm on netflix.com: sign-in, title page, and playback. The `.sig` lives under gitignored `dist/` and is not tracked in git — re-sign after every repackage (`npm.cmd run package` + `npm.cmd run sign`).
+
+## Fix pass 26 — screen-share picker crashed and never appeared
+
+**Scope:** the user-consent screen-share flow (chip → Allow → picker → pick a source) was broken in two places: the renderer crashed before the picker could show, and the main process could not resolve the requesting tab in this Electron build.
+
+**Root causes:**
+
+1. `renderPickerSource()` in the renderer reassigned a `const thumb` (`thumb = placeholder`) whenever a source had no thumbnail — always the tab case — throwing `Assignment to constant variable`. The picker's title/detail were set but `hidden` stayed `true`, so the picker never showed and the request silently hung.
+2. `showDisplayMediaPicker` read `frame.webContents` — `WebFrameMain` in this Electron build (Castlabs ECS 45.5.0) carries no `webContents` accessor, so the controller was never found and the picker never showed.
+3. The picker waited for `desktopCapturer.getSources()` before showing anything; in environments where capture enumeration is slow or unsupported, the user never got a choice. The `.catch` path also silently denied the request.
+
+**Fixes:**
+
+- Renderer: `let thumb`; placeholder now carries `aria-hidden`; picker preserves the user's selection and confirm-button state across same-request updates (async source arrival) and re-applies the highlight after rebuilding the list.
+- Main: the controller and requesting tab are found by matching the requesting frame's `top.routingId` against the tabs' `mainFrame.routingId` (`findControllerAndTabForFrame`). The picker shows immediately with tab sources (`sources: []`); screen/window sources are added in place via `updateDisplayMediaPickerSources()` when enumeration resolves, and enumeration failure leaves the picker open with tabs instead of denying the request. `req.wcId` is now the requesting tab's webContents id, so active-share bookkeeping and Stop sharing work.
+- Main: `settleDisplayMediaRequest` no longer advances the picker queue when the share started — the picker stays in the sharing state (Stop button) until the share ends via `stopScreenShare()`, which advances the queue and notifies the shell. Previously the `picker: null` message hid the sharing state immediately, leaving the user no way to stop the share from the picker.
+- Smoke test (`/api/screenshare` route, trusted click via CDP): asserts chip → Allow → picker shows origin context, tabs and disabled Share; cancel dismisses the picker and the page's `getDisplayMedia` resolves to a denial, never a silent capture.
+
+**Verification:** `npm test` 194/194; `npm run smoke` 117/117 (screen-share flow included); probe confirms pick → Share → granted → Stop → hidden. Live Discord acceptance (voice, camera, screen/window/tab share, audio, stop/restart) still requires a real Discord session driven by the user — not faked here.
+
+**Honest limits:** tab capture uses the tab's `mainFrame` as the video source (Electron captures the whole webContents for a frame source); screen/window thumbnails arrive asynchronously; Stop sharing relies on Electron's native stream termination and only marks the share stopped.

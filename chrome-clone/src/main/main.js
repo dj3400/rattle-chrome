@@ -2299,8 +2299,14 @@ function settleDisplayMediaRequest(req, choice) {
   pendingDisplayMediaRequests.delete(req.id);
   const controller = req.controller;
   if (controller && controller.activeDisplayMediaRequest === req) {
-    controller.activeDisplayMediaRequest = null;
-    controller.advanceDisplayMediaPicker();
+    if (choice) {
+      // The share is now active — keep the picker in the sharing state (the
+      // renderer shows the Stop button). It is advanced when the share ends,
+      // not when the request settles.
+    } else {
+      controller.activeDisplayMediaRequest = null;
+      controller.advanceDisplayMediaPicker();
+    }
   } else if (controller && Array.isArray(controller.displayMediaQueue)) {
     controller.displayMediaQueue = controller.displayMediaQueue.filter((item) => item.req && item.req.id !== req.id);
   }
@@ -7775,6 +7781,11 @@ class BrowserWindowController {
     const share = activeScreenShares.get(active.wc.id);
     if (!share) return false;
     activeScreenShares.delete(active.wc.id);
+    // The share ended — advance the picker queue so a queued request can show,
+    // then notify the shell.
+    this.activeDisplayMediaRequest = null;
+    this.activeDisplayMediaPicker = null;
+    this.advanceDisplayMediaPicker();
     // The web content receives a stream termination via Electron's native flow;
     // we just mark the share as stopped and notify the shell.
     this.sendToShell({ type: 'ui:screen-share-stopped', wcId: active.wc.id });
