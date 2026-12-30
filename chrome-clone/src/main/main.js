@@ -5409,11 +5409,14 @@ class BrowserWindowController {
   // Send a tab/navigation state transition to the Rattle-compiled browser-slice
   // binary. The Rattle binary owns the Tab/Browser state transitions; the JS
   // tab/navigation logic remains as the fallback. Fire-and-forget: failures are
-  // logged but never block the UI.
+  // logged but never block the UI. Newlines are stripped so a title containing
+  // a line break can never split the line-delimited IPC protocol.
   _trackInRattle(command) {
     if (!browserCore || !browserCore.isRunning()) return;
+    const safe = String(command).replace(/[\r\n]+/g, ' ').trim();
+    if (!safe) return;
     try {
-      browserCore.send(command).catch(() => { /* logged by the class */ });
+      browserCore.send(safe).catch(() => { /* logged by the class */ });
     } catch { /* ignore */ }
   }
 
@@ -6479,6 +6482,7 @@ class BrowserWindowController {
     const existing = store.findBookmark(url);
     if (existing) {
       store.removeBookmark(existing.id);
+      this._trackInRattle(`bookmark_remove ${url}`);
     } else {
       let title = tab.title && tab.title !== url ? tab.title : hostOf(url);
       try {
@@ -6486,6 +6490,7 @@ class BrowserWindowController {
         title = (pasted || '').trim() || hostOf(url);
       } catch { /* ignore */ }
       store.addBookmark({ url, title });
+      this._trackInRattle(`bookmark_add ${url} ${title}`.trimEnd());
       if (!this.incognito) ensureSiteFavicon(url);
       this.sendToShell({ type: 'ui:toast', text: 'Bookmark added' });
     }
@@ -6514,6 +6519,7 @@ class BrowserWindowController {
       const url = tab.error ? tab.error.url : tab.actualUrl;
       if (/^https?:\/\//i.test(url) && !store.findBookmark(url)) {
         store.addBookmark({ url, title: tab.title || hostOf(url) });
+        this._trackInRattle(`bookmark_add ${url} ${tab.title || hostOf(url)}`.trimEnd());
         if (!this.incognito) ensureSiteFavicon(url);
         count += 1;
       }
@@ -8237,9 +8243,12 @@ class BrowserWindowController {
       case 'history.clear':
         if (!this.incognito) store.clearHistory();
         break;
-      case 'bookmarks.remove':
+      case 'bookmarks.remove': {
+        const existing = (store.data.bookmarks || []).find((item) => item.id === payload.id);
         store.removeBookmark(payload.id);
+        if (existing) this._trackInRattle(`bookmark_remove ${existing.url}`);
         break;
+      }
       case 'reading-list.add':
         try {
           store.addReadingListItem(payload || {});
@@ -8252,10 +8261,12 @@ class BrowserWindowController {
       case 'reading-list.remove':
         store.removeReadingListItem(payload.id);
         break;
-      case 'bookmarks.add':
-        store.addBookmark(payload);
+      case 'bookmarks.add': {
+        const added = store.addBookmark(payload);
+        if (added && added.url) this._trackInRattle(`bookmark_add ${added.url} ${added.title || ''}`.trimEnd());
         if (!this.incognito) ensureSiteFavicon(payload && payload.url);
         break;
+      }
       case 'account.refresh': {
         try {
           actionResult = await refreshGoogleAccount();

@@ -2,7 +2,7 @@
 
 **Status legend:** `done` = implemented and verified · `partial` = implemented with limits · `not started` = absent · `blocked` = blocked on an external dependency.
 
-**Baseline re-verified (this session):** `npm test` 192/192 · `npm run smoke` 116/116 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice 3/3 tests (WSL, see Blocked) · production VMP signature valid.
+**Baseline re-verified (this session):** `npm test` 193/193 · `npm run smoke` 116/116 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice exercised via npm e2e (4/4, see Blocked for WSL2 test runner) · production VMP signature valid.
 
 This is a plan, not a completion claim. Where a milestone is not met, it is marked so honestly.
 
@@ -12,11 +12,11 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 
 | Check | Result |
 |---|---|
-| `npm test` (chrome-clone) | 192/192 pass |
+| `npm test` (chrome-clone) | 193/193 pass |
 | `npm run smoke` | 116/116 checks pass |
 | `cargo test` (rattle-core) | 8/8 pass |
 | `sync-rattle --check` | up to date |
-| `cargo-rattle test` (browser-slice) | 3/3 pass (WSL2 toolchain; distro currently unavailable — see Blocked) |
+| `cargo-rattle test` (browser-slice) | not run on Windows (package limitation; WSL2 distro currently unavailable — see Blocked); Rattle binary exercised via npm e2e (4/4) |
 | `cargo-rattle build` (rattle-core .rt) | succeeds; CLI self-test `ok`, resolve prints 5-field record |
 | Production VMP signature (`dist/`) | valid: streaming, 1296 days left |
 | Discord live-socket repro | 0 gaps (from prior pass) |
@@ -35,7 +35,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Compile an actual `.rt` program | done | `browser-slice` compiles via `cargo-rattle`; rattle-core .rt compiles via `cargo-rattle build` |
 | Execute the compiled program | done | `cargo-rattle run` → `active index after 2x go_back: Some(0)` |
 | Integration with the Windows browser | done (Windows) / partial (Linux) | Electron prefers the genuinely-compiled Rattle binary: `rattle-browser-core.rattle.exe` (Windows x86_64) or `rattle-browser-core.rattle` (Linux x86_64); Rust stand-in remains as parity-tested fallback |
-| Automated tests prove Rattle execution | done | `cargo-rattle test` (browser-slice) 3/3; `cargo test` (rattle-core Rust stand-in) 8/8; `npm test` 192/192 (incl. RattleBrowserCore 3/3) |
+| Automated tests prove Rattle execution | done | `cargo-rattle test` (browser-slice) — not run on Windows (package limitation; WSL2 distro unavailable); `cargo test` (rattle-core Rust stand-in) 8/8; `npm test` 193/193 (incl. RattleBrowserCore 4/4) |
 
 **Critical-path dependency:** the WSL2 distro is currently unavailable (`This account is currently not available`), so the Rattle slice and .rt files cannot be re-verified right now. The previously verified evidence stands in `docs/rattle-compiler-verification.md`.
 
@@ -52,13 +52,14 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — Electron prefers the Rattle-compiled binary (`rattle-browser-core.rattle.exe` on Windows, `.rattle` on Linux); Rust stand-in remains as parity-tested fallback |
 | Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle owns Tab/Browser state transitions (create/activate/navigate/finish_load/go_back/go_forward); JS fallback for operations the slice cannot cover |
 | Profiles / sessions | JS store (`profile.json`) + Electron partitions | Rattle core | not started |
-| Bookmarks / history | JS store | Rattle core | not started |
+| Bookmarks | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle owns session-scoped bookmark state transitions (add/remove/has/count/list) via IPC; JS store remains the persistence/sync authority (tombstones, sync, indexes) |
+| History (browsing) | JS store | Rattle core | not started |
 | Downloads / cookies / permissions | Electron / JS | Rattle core (policy) + Chromium (storage) | not started |
 | Rendering / GPU / media / DRM | Chromium (external) | Chromium (external) | boundary explicit — NOT Rattle |
 
 **Architecture requirement:** Rattle owns state transitions; JavaScript/Rust remain only at documented native boundaries (OS, Electron shell, Chromium). No silent Rust stand-in for migrated logic.
 
-**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary owns Tab/Browser state transitions; the JS fallback remains for operations the slice cannot cover (closing tabs, pinning, tab groups). The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`.
+**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary owns Tab/Browser state transitions and the session-scoped bookmark state (add/remove/has/count/list); the JS fallback remains for operations the slice cannot cover (closing tabs, pinning, tab groups, persistence/sync). The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`.
 
 ---
 
@@ -137,7 +138,7 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 
 ## Milestone 9 — Quality assurance
 
-**Verified:** 192/192 unit, 116/116 smoke, 8/8 cargo, Discord live-socket repro, Rattle slice 3/3, RattleBrowserCore 3/3.
+**Verified:** 193/193 unit, 116/116 smoke, 8/8 cargo, Discord live-socket repro, RattleBrowserCore 4/4 (incl. bookmark round-trip).
 
 **Gaps:** visual regression (Chrome-vs-Rattle screenshots); long-session memory-leak test; crash recovery test; extension security test.
 

@@ -90,6 +90,15 @@ Evidence (this session):
    - `go_back` → `ok`; `state` → `active=1 tabs=2 index=0 loading=true`
    - `go_forward` → `ok`; `state` → `active=1 tabs=2 index=1 loading=true`
 9. The browser-slice IPC protocol is documented in `browser-slice/README.md` (line-delimited stdin/stdout, one command per line).
+10. The browser-slice now also owns session-scoped bookmark state (add/remove/has/count/list). The binary was rebuilt with `cargo-rattle build` (`Finished dev profile`, 0.11s) and exercised over the IPC protocol (this session):
+    - `bookmark_add https://example.com/ Example Site` → `ok`
+    - `bookmark_add https://example.com/ Example Site` (duplicate) → `exists`
+    - `bookmark_has https://example.com/` → `true`
+    - `bookmark_count` → `1`
+    - `bookmark_list` → `https://example.com/|Example Site`
+    - `bookmark_remove https://example.com/` → `ok`; repeat → `missing`
+    - `bookmark_has` → `false`; `bookmark_count` → `0`
+    The new binary is committed at `browser-slice/bin/browser_slice.exe`. The npm e2e test (`chrome-clone/test/rattle-browser-core.test.js`) drives the binary over the protocol and passes 4/4.
 
 Limitations (from the official README):
 - No proofs on Windows (the compiler has no model of Windows; nothing is proved).

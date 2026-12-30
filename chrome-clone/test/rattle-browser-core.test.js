@@ -6,7 +6,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { RattleBrowserCore } = require('../src/main/rattle-browser-core');
 
-const BROWSER_SLICE_EXE = path.resolve(__dirname, '..', '..', 'browser-slice', 'target', 'debug', 'browser_slice.exe');
+// Prefer the committed Rattle-compiled binary (present in fresh checkouts);
+// fall back to the local build.
+const CANDIDATES = [
+  path.resolve(__dirname, '..', '..', 'browser-slice', 'bin', 'browser_slice.exe'),
+  path.resolve(__dirname, '..', '..', 'browser-slice', 'target', 'debug', 'browser_slice.exe'),
+];
+const BROWSER_SLICE_EXE = CANDIDATES.find((candidate) => fs.existsSync(candidate)) || CANDIDATES[0];
 const HAVE_SLICE = fs.existsSync(BROWSER_SLICE_EXE);
 
 test('RattleBrowserCore parses state strings', () => {
@@ -51,6 +57,37 @@ test('RattleBrowserCore runs the browser-slice binary end-to-end', { skip: !HAVE
     await core.goForward();
     const afterForward = await core.state();
     assert.equal(core.parseState(afterForward).index, 1);
+  } finally {
+    await core.quit();
+  }
+});
+
+test('RattleBrowserCore bookmarks round-trip through the binary', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
+  const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
+  core.start();
+  try {
+    const first = await core.addBookmark('https://example.com/', 'Example');
+    assert.equal(first, 'ok');
+    // Duplicate add is a no-op, reported as "exists".
+    const second = await core.addBookmark('https://example.com/', 'Example Again');
+    assert.equal(second, 'exists');
+    const has = await core.hasBookmark('https://example.com/');
+    assert.equal(has, 'true');
+    const count = await core.bookmarkCount();
+    assert.equal(Number(count), 1);
+    const list = await core.bookmarkList();
+    const parsed = core.parseBookmarkList(list);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].url, 'https://example.com/');
+    assert.equal(parsed[0].title, 'Example');
+    const removed = await core.removeBookmark('https://example.com/');
+    assert.equal(removed, 'ok');
+    const missing = await core.removeBookmark('https://example.com/');
+    assert.equal(missing, 'missing');
+    const after = await core.hasBookmark('https://example.com/');
+    assert.equal(after, 'false');
+    const countAfter = await core.bookmarkCount();
+    assert.equal(Number(countAfter), 0);
   } finally {
     await core.quit();
   }

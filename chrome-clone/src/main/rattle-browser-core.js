@@ -16,7 +16,12 @@
 //   go_back              -> ok
 //   go_forward           -> ok
 //   state                -> active=<id> tabs=<n> index=<i> loading=<bool>
-//   quit                 -> (exits)
+//   bookmark_add <url> <title> -> ok | exists
+//   bookmark_remove <url>      -> ok | missing
+//   bookmark_has <url>         -> true | false
+//   bookmark_count             -> <n>
+//   bookmark_list              -> <url>|<title>;<url>|<title>;...
+//   quit                     -> (exits)
 //
 // The binary is produced by the genuine Rattle compiler (v0.1.0-preview.4).
 
@@ -127,6 +132,37 @@ class RattleBrowserCore {
 
   async state() {
     return this.send('state');
+  }
+
+  async addBookmark(url, title) {
+    return this.send(`bookmark_add ${url} ${title || ''}`.trimEnd());
+  }
+
+  async removeBookmark(url) {
+    return this.send(`bookmark_remove ${url}`);
+  }
+
+  async hasBookmark(url) {
+    return this.send(`bookmark_has ${url}`);
+  }
+
+  async bookmarkCount() {
+    return this.send('bookmark_count');
+  }
+
+  async bookmarkList() {
+    return this.send('bookmark_list');
+  }
+
+  parseBookmarkList(line) {
+    // url|title;url|title;... — best-effort session mirror; the JS store is
+    // the persistence/sync authority.
+    if (!line || line.trim() === '') return [];
+    return line.split(';').map((entry) => {
+      const pipe = entry.indexOf('|');
+      if (pipe < 0) return { url: entry, title: '' };
+      return { url: entry.slice(0, pipe), title: entry.slice(pipe + 1) };
+    });
   }
 
   parseState(line) {

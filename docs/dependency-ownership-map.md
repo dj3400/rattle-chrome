@@ -19,7 +19,7 @@ Legend:
 | Navigation requests / history | Electron `WebContents` + JS (`navigateTabResolved`, etc.) | Rattle core | Rattle should own URL classification + history entries; Chromium owns network fetch. |
 | Profiles | JS store (`src/main/store.js`) + Electron partitions | Rattle core | Profile isolation via Electron session partitions; Rattle owns selection/settings. |
 | Sessions (restore) | JS store (`profile.json`) | Rattle core | Persisted JSON; Rattle owns state transitions. |
-| Bookmarks | JS store + Chrome profile sync | Rattle core | Chrome profile sync is a bridge, not ownership. |
+| Bookmarks | JS store + Rattle (`browser-slice`, in-session) | Rattle core | Rattle owns the session-scoped bookmark state transitions (add/remove/has/count/list) via IPC (`rattle-browser-core.js`); JS store remains the persistence/sync authority (tombstones, sync, indexes). Chrome profile sync is a bridge, not ownership. |
 | History (browsing) | JS store (`profile.json`) | Rattle core | |
 | Downloads | Electron `downloads` module + JS records | Rattle core | Rattle owns state; Chromium handles file transfer. |
 | Cookies / site storage | Chromium (Electron session) | Rattle core (policy) + Chromium (storage) | Rattle owns permission policy; Chromium owns cookie jar. |
@@ -39,6 +39,6 @@ Legend:
 - Rattle source files: `rattle-core/rattle/src/lib.rt`, `rattle-core/rattle/src/main.rt` (generated from `rattle-core/src/core.rs` via `chrome-clone/scripts/sync-rattle.mjs`); `browser-slice/src/main.rt` (hand-written, IPC protocol).
 - The Rattle v0.1.0-preview.4 Windows x86_64 release is installed at `C:/Users/dj340/rattle-toolchain/` (archive sha256 verified) and runs natively in the Electron app. Evidence and commands: `docs/rattle-compiler-verification.md`.
 - `npm run sync-rattle --check` passes after refresh.
-- The first Rattle-native vertical slice (`browser-slice/`) compiles and runs with `cargo-rattle build` (Windows x86_64, v0.1.0-preview.4) and is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`): the Rattle binary owns Tab/Browser state transitions; JS fallback for operations the slice cannot cover.
+- The first Rattle-native vertical slice (`browser-slice/`) compiles and runs with `cargo-rattle build` (Windows x86_64, v0.1.0-preview.4) and is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`): the Rattle binary owns Tab/Browser state transitions and the session-scoped bookmark state (add/remove/has/count/list); JS fallback for operations the slice cannot cover (closing tabs, pinning, tab groups, persistence, sync).
 - The omnibox resolution core (`rattle-core/rattle/src/lib.rt` + `main.rt`) also compiles and runs with the real Rattle compiler: `cargo-rattle build` succeeds and the CLI prints `ok` for self-test and the 5-field protocol record for `resolve "example.com"` (see `docs/rattle-compiler-verification.md`).
 - The identical core code is still compiled and unit-tested as ordinary Rust by `cargo test` in `rattle-core` (8/8 pass).

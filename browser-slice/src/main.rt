@@ -57,14 +57,66 @@ impl Tab {
     }
 }
 
+struct Bookmark {
+    url: String,
+    title: String,
+}
+
+impl Drop for Bookmark {
+    fn drop(&mut self) {
+    }
+}
+
+impl Drop for Bookmarks {
+    fn drop(&mut self) {
+    }
+}
+
+struct Bookmarks {
+    items: Vec<Bookmark>,
+}
+
+impl Bookmarks {
+    fn new() -> Self {
+        Bookmarks { items: Vec::new() }
+    }
+
+    fn add(&mut self, url: String, title: String) -> bool {
+        if self.items.iter().any(|b| b.url == url) {
+            return false;
+        }
+        self.items.push(Bookmark { url: url, title: title });
+        true
+    }
+
+    fn remove(&mut self, url: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|b| b.url != url);
+        self.items.len() != before
+    }
+
+    fn has(&self, url: &str) -> bool {
+        self.items.iter().any(|b| b.url == url)
+    }
+
+    fn count(&self) -> usize {
+        self.items.len()
+    }
+
+    fn list(&self) -> String {
+        self.items.iter().map(|b| format!("{}|{}", b.url, b.title)).collect::<Vec<_>>().join(";")
+    }
+}
+
 struct Browser {
     tabs: Vec<Tab>,
     active: Option<u32>,
+    bookmarks: Bookmarks,
 }
 
 impl Browser {
     fn new() -> Self {
-        Browser { tabs: Vec::new(), active: None }
+        Browser { tabs: Vec::new(), active: None, bookmarks: Bookmarks::new() }
     }
 
     fn create_tab(&mut self, id: u32, title: String) {
@@ -237,6 +289,39 @@ fn run_ipc() {
             "state" => {
                 let _ = writeln!(out, "{}", b.state_string());
             }
+            "bookmark_add" => {
+                let mut cparts = arg.splitn(2, ' ');
+                let url = cparts.next().unwrap_or("");
+                let title = cparts.next().unwrap_or("");
+                let added = b.bookmarks.add(String::from(url), String::from(title));
+                if added {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "exists");
+                }
+            }
+            "bookmark_remove" => {
+                let removed = b.bookmarks.remove(arg.trim());
+                if removed {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "bookmark_has" => {
+                let has = b.bookmarks.has(arg.trim());
+                if has {
+                    let _ = writeln!(out, "true");
+                } else {
+                    let _ = writeln!(out, "false");
+                }
+            }
+            "bookmark_count" => {
+                let _ = writeln!(out, "{}", b.bookmarks.count());
+            }
+            "bookmark_list" => {
+                let _ = writeln!(out, "{}", b.bookmarks.list());
+            }
             _ => {
                 let _ = writeln!(out, "error unknown command: {}", cmd);
             }
@@ -279,4 +364,33 @@ fn active_tab_is_tracked() {
     assert!(b.active_id() == Some(2));
     b.activate(1);
     assert!(b.active_id() == Some(1));
+}
+
+#[test]
+fn bookmark_add_is_idempotent() {
+    let mut b = Browser::new();
+    assert!(b.bookmarks.add(String::from("https://example.com/"), String::from("Example")));
+    assert!(!b.bookmarks.add(String::from("https://example.com/"), String::from("Example again")));
+    assert!(b.bookmarks.count() == 1);
+}
+
+#[test]
+fn bookmark_remove_reports_missing() {
+    let mut b = Browser::new();
+    b.bookmarks.add(String::from("https://example.com/"), String::from("Example"));
+    assert!(b.bookmarks.has("https://example.com/"));
+    assert!(b.bookmarks.remove("https://example.com/"));
+    assert!(!b.bookmarks.has("https://example.com/"));
+    assert!(!b.bookmarks.remove("https://example.com/"));
+    assert!(b.bookmarks.count() == 0);
+}
+
+#[test]
+fn bookmark_list_joins_entries() {
+    let mut b = Browser::new();
+    b.bookmarks.add(String::from("https://example.com/a"), String::from("A"));
+    b.bookmarks.add(String::from("https://example.com/b"), String::from("B"));
+    let list = b.bookmarks.list();
+    assert!(list.contains("https://example.com/a|A"));
+    assert!(list.contains("https://example.com/b|B"));
 }
