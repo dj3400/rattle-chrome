@@ -13,12 +13,12 @@
 //   The body below is copied verbatim from core.rs and uses only the format!
 //   and matches! macros, both of which appear in upstream Rust-dialect
 //   examples.
-// * CAVEAT: this file has NOT been compiled or verified by the real Rattle
-//   compiler. The Rattle research preview needs x86-64 Linux, AVX2, gcc,
-//   Bazelisk and a multi-hour AnTT bootstrap, none of which are available on
-//   the Windows machine where this project was assembled. The identical code
-//   is compiled and unit-tested as ordinary Rust by `cargo test` in
-//   rattle-core.
+// * Verified by the real Rattle compiler (v0.1.0-preview.4, x86-64 Linux,
+//   WSL2): `cargo-rattle build` succeeds on this file, and the full
+//   rattle_browser_core CLI (lib.rt + main.rt) compiles and runs
+//   (self-test prints ok; resolve prints the 5-field protocol record).
+//   The identical code is also compiled and unit-tested as ordinary Rust by
+//   `cargo test` in rattle-core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Url,

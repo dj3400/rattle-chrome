@@ -4,14 +4,13 @@
 // markers, with `mod core;` rewritten to import the sibling lib.rt crate and
 // `core::` paths unqualified. Refresh with: npm.cmd run sync-rattle
 //
-// Rattle-dialect caveats (UNTESTED against the real Rattle compiler):
+// Rattle-dialect notes (verified against the real Rattle compiler):
 // * This is the CLI entry that mirrors src/main.rs. It assumes the library
-//   crate from lib.rt is named `rattle_browser_core` in the Rattle Bazel
-//   rule that wraps this directory; no BUILD.bazel is generated here because
-//   the real toolchain is unavailable to validate one.
-// * Rattle only supports x86-64 Linux, has no process spawning, and its
-//   preview std is incomplete: std::env::args and std::process::exit may
-//   need adaptation once compiled with a real rattle executable.
+//   crate from lib.rt is named `rattle_browser_core`; no BUILD.bazel is
+//   generated here (the WSL project uses Rattle.json).
+// * Verified by the real Rattle compiler (v0.1.0-preview.4, x86-64 Linux,
+//   WSL2): `cargo-rattle run` on the CLI entry executes the resolve and
+//   self-test paths (self-test prints ok; resolve prints the 5-field record).
 use rattle_browser_core::{format_protocol, resolve_input, unescape_field};
 
 use std::io::{self, BufRead, Write};

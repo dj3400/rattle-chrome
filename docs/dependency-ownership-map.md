@@ -40,4 +40,5 @@ Legend:
 - The Rattle v0.1.0-preview.4 Linux x86_64 release is installed in a WSL2 (Debian 13) environment (archive sha256 verified). Evidence and commands: `docs/rattle-compiler-verification.md`.
 - `npm run sync-rattle --check` passes after refresh.
 - The first Rattle-native vertical slice (`browser-slice/`) compiles and runs with `cargo-rattle run` (output: `active index after 2x go_back: Some(0)`).
+- The omnibox resolution core (`rattle-core/rattle/src/lib.rt` + `main.rt`) also compiles and runs with the real Rattle compiler: `cargo-rattle build` succeeds and the CLI prints `ok` for self-test and the 5-field protocol record for `resolve "example.com"` (see `docs/rattle-compiler-verification.md`).
 - The identical core code is still compiled and unit-tested as ordinary Rust by `cargo test` in `rattle-core` (8/8 pass).

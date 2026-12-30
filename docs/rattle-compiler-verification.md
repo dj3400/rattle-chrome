@@ -26,3 +26,14 @@ active index after 2x go_back: Some(0)
 So the real Rattle compiler compiles `.rt` source and the compiled program
 executes; Rattle now owns the tab/navigation slice (Milestone 2, first
 vertical slice).
+
+6. rattle-core (`rattle-core/rattle/src/lib.rt` + `main.rt`, the omnibox
+   resolution core): `cargo-rattle build` succeeds and the CLI entry runs:
+
+```
+self-test  →  ok
+resolve "example.com"  →  url		https://example.com	example.com	
+```
+
+   Generated files are kept in lockstep with `rattle-core/src/{core,main}.rs`
+   by `chrome-clone/scripts/sync-rattle.mjs` (`npm run sync-rattle`).
