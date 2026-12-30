@@ -255,6 +255,25 @@ test('RattleBrowserCore tab history and titles round-trip', { skip: !HAVE_SLICE 
   }
 });
 
+test('RattleBrowserCore seedTabHistory restores a whole stack', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
+  const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
+  core.start();
+  try {
+    await core.createTab(1, 1, 'A');
+    const seeded = await core.seedTabHistory(1, ['https://example.com/', 'https://example.com/a', 'https://example.com/b'], 1);
+    assert.equal(seeded.historyLen, 3);
+    assert.equal(seeded.index, 1);
+    assert.equal(seeded.canBack, true);
+    assert.equal(seeded.canForward, true);
+    assert.equal(seeded.loading, false);
+    const history = await core.tabHistory(1);
+    assert.deepEqual(history.urls, ['https://example.com/', 'https://example.com/a', 'https://example.com/b']);
+    assert.equal(await core.seedTabHistory(99, ['https://example.com/'], 0), null);
+  } finally {
+    await core.quit();
+  }
+});
+
 test('RattleBrowserCore bookmarks round-trip through the binary', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
   const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
   core.start();

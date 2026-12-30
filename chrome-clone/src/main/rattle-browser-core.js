@@ -30,6 +30,7 @@
 //   move_tab <id> <pos>        -> tab-state | missing (pos counts same-window tabs)
 //   set_title <id> <title>     -> tab-state | missing
 //   close <id>                 -> ok|<successor|none> | missing
+//   seed_tab_history <id> <i> <url>... -> tab-state | missing (restore stack)
 //   tab_state <id>             -> id|index|len|can_back|can_forward|loading | missing
 //   tab_history <id>           -> <index>\t<url>\t... | missing
 //   tab_title <id>             -> title:<title> | missing
@@ -228,6 +229,12 @@ class RattleBrowserCore {
 
   async closeTab(id) {
     return this.parseCloseResult(await this.send(`close ${id}`));
+  }
+
+  async seedTabHistory(id, urls, index) {
+    const list = (Array.isArray(urls) ? urls : []).map((u) => oneLine(u)).filter(Boolean);
+    const at = Math.max(0, Math.floor(Number(index) || 0));
+    return parseTabStateLine(await this.send(`seed_tab_history ${id} ${at} ${list.join(' ')}`.trimEnd()));
   }
 
   async tabState(id) {

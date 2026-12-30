@@ -24,6 +24,8 @@
 //                                 chosen here: next same-window tab, else the
 //                                 previous one, else none)
 //   tab_state <id>             -> id|index|len|can_back|can_forward|loading | missing
+//   seed_tab_history <id> <i> <url>... -> tab-state | missing (restore a
+//                                 tab's whole stack, e.g. session restore)
 //   tab_history <id>           -> <index>\t<url>\t<url>... | missing
 //   tab_title <id>             -> title:<title> | missing
 //   tabs <window>              -> id|idx|len|canB|canF|loading|active;... | none
@@ -108,6 +110,19 @@ impl Tab {
 
     fn set_title(&mut self, title: String) {
         self.title = title;
+    }
+
+    fn seed_history(&mut self, urls: Vec<String>, index: usize) {
+        let len = urls.len();
+        self.history = urls;
+        if len == 0 {
+            self.index = 0;
+        } else if index >= len {
+            self.index = len - 1;
+        } else {
+            self.index = index;
+        }
+        self.loading = false;
     }
 
     fn current_url(&self) -> Option<String> {
@@ -590,6 +605,15 @@ impl Browser {
         }
     }
 
+    fn seed_tab_history(&mut self, id: u32, urls: Vec<String>, index: usize) -> bool {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.seed_history(urls, index);
+            true
+        } else {
+            false
+        }
+    }
+
     fn tab_history(&self, id: u32) -> Option<String> {
         if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
             let mut text = t.index.to_string();
@@ -857,6 +881,25 @@ fn run_ipc() {
                 let state = b.tab_state(id);
                 if let Some(text) = state {
                     let _ = writeln!(out, "{}", text);
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "seed_tab_history" => {
+                let mut parts = arg.splitn(3, ' ');
+                let id: u32 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let index: usize = parts.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                let rest = parts.next().unwrap_or("");
+                let mut urls: Vec<String> = Vec::new();
+                for piece in rest.split(' ') {
+                    let url = piece.trim();
+                    if !url.is_empty() {
+                        urls.push(String::from(url));
+                    }
+                }
+                let ok = b.seed_tab_history(id, urls, index);
+                if ok {
+                    let _ = writeln!(out, "{}", b.state_line(id));
                 } else {
                     let _ = writeln!(out, "missing");
                 }
@@ -1232,6 +1275,21 @@ fn history_seed_remove_and_rename() {
     assert!(b.history.list().contains("https://example.com/|Final|3"));
     assert!(b.history.remove("https://example.com/"));
     assert!(!b.history.remove("https://example.com/"));
+}
+
+#[test]
+fn seed_tab_history_restores_stack() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("A"));
+    let mut urls: Vec<String> = Vec::new();
+    urls.push(String::from("https://example.com/"));
+    urls.push(String::from("https://example.com/a"));
+    urls.push(String::from("https://example.com/b"));
+    assert!(b.seed_tab_history(1, urls, 1));
+    assert!(b.tab_history(1) == Some(String::from("1\thttps://example.com/\thttps://example.com/a\thttps://example.com/b")));
+    let text = b.tab_state(1).unwrap();
+    assert!(text.contains("true|true"));
+    assert!(!b.seed_tab_history(99, Vec::new(), 0));
 }
 
 #[test]
