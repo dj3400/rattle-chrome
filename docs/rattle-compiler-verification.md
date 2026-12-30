@@ -81,7 +81,7 @@ Evidence (this session):
 5. `cargo-rattle build` on `browser-slice/` → `Finished dev profile` (0.12s); binary at `target/debug/browser_slice.exe`
 6. Rattle-compiled browser-slice binary: `active index after 2x go_back: Some(0)` — same output as the Linux build
 7. The Rattle-compiled rattle-core binary was copied to `rattle-core/bin/rattle-browser-core.rattle.exe` and is preferred by the Electron app on Windows (see `getCoreExecutable()` in `chrome-clone/src/main/main.js`).
-8. The Rattle-compiled browser-slice binary (`browser-slice/bin/browser_slice.exe`, committed) is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The IPC protocol: one command per line (create/activate/navigate/finish_load/go_back/go_forward/state/quit), one response per line (`ok` or the state string). Evidence (this session):
+8. The Rattle-compiled browser-slice binary (`browser-slice/bin/browser_slice.exe`, committed) is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The IPC protocol: one command per line (create/activate/navigate/finish_load/go_back/go_forward/close/tab_state/state/bookmark_*/history_*/quit), one response per line (`ok` or the state string). The committed `bin/` copy is a copy of the build output (`target/debug/browser_slice.exe`) and must be refreshed after every build (`cp target/debug/browser_slice.exe bin/browser_slice.exe`); the npm e2e test prefers `bin/`, so a stale `bin/` copy silently masks the real build. Evidence (this session):
    - `create 1 Tab One` → `ok`
    - `create 2 Tab Two` → `ok`
    - `activate 1` → `ok`
