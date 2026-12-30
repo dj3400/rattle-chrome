@@ -3005,17 +3005,29 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     return row;
   }
 
-  function showSiteInfo() {
-    const tab = activeTab();
-    if (!tab) return;
-    const url = tab.actualUrl || tab.url || '';
-    const secure = /^https:/i.test(url);
-    const insecure = /^http:/i.test(url);
-    const origin = siteInfoOrigin(tab);
-    siteInfoPanel.textContent = '';
+  function positionSiteInfoPanel() {
+    const rect = siteControlsBtn.getBoundingClientRect();
+    if (!siteInfoPanel.style.left) siteInfoPanel.style.left = `${Math.max(4, rect.left - 4)}px`;
+    if (!siteInfoPanel.style.top) siteInfoPanel.style.top = `${Math.max(4, rect.bottom + 2)}px`;
+    const panelRect = siteInfoPanel.getBoundingClientRect();
+    const left = Math.max(4, Math.min(Number.parseFloat(siteInfoPanel.style.left) || rect.left, window.innerWidth - panelRect.width - 6));
+    const top = Math.max(4, Math.min(Number.parseFloat(siteInfoPanel.style.top) || rect.bottom + 2, window.innerHeight - panelRect.height - 6));
+    siteInfoPanel.style.left = `${left}px`;
+    siteInfoPanel.style.top = `${top}px`;
+  }
 
+  function siteInfoHead(tab, title, onBack) {
     const head = el('div', 'site-info-head');
-    head.appendChild(el('span', 'site-info-origin', origin));
+    if (onBack) {
+      const back = el('button', 'site-info-back');
+      back.type = 'button';
+      back.title = 'Back';
+      back.setAttribute('aria-label', 'Back to site information');
+      back.appendChild(svgIcon('i-chevron-left', 'icon icon-18'));
+      back.addEventListener('click', onBack);
+      head.appendChild(back);
+    }
+    head.appendChild(el('span', 'site-info-origin', title || siteInfoOrigin(tab)));
     const close = el('button', 'site-info-close');
     close.type = 'button';
     close.title = 'Close';
@@ -3026,9 +3038,156 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       siteInfoPanel.hidden = true;
     });
     head.appendChild(close);
-    siteInfoPanel.appendChild(head);
+    return head;
+  }
 
-    if (secure || insecure) {
+  function siteInfoField(label, value, badge) {
+    const field = el('div', 'site-info-field');
+    field.appendChild(el('span', 'site-info-field-label', label));
+    field.appendChild(el('span', 'site-info-field-value', String(value == null ? '' : value)));
+    if (badge) field.appendChild(el('span', 'site-info-badge', badge));
+    return field;
+  }
+
+  function siteInfoNavRow(label, icon, trailing, action) {
+    const row = el('button', 'site-info-row');
+    row.type = 'button';
+    row.appendChild(svgIcon(icon, 'icon icon-18'));
+    row.appendChild(el('span', 'site-info-row-label', label));
+    row.appendChild(svgIcon(trailing, 'icon icon-16 site-info-row-trailing'));
+    row.addEventListener('click', action);
+    return row;
+  }
+
+  function siteInfoStillCurrent(tab) {
+    const active = activeTab();
+    return siteInfoOpen && active && active.id === tab.id;
+  }
+
+  async function showCertificateView(tab, url) {
+    siteInfoPanel.textContent = '';
+    siteInfoPanel.appendChild(siteInfoHead(tab, 'Certificate', () => showSiteInfo()));
+    siteInfoPanel.appendChild(el('div', 'site-info-note', 'Loading certificate…'));
+    positionSiteInfoPanel();
+    const cert = (await api.siteCertificate(url).catch(() => null)) || {};
+    if (!siteInfoStillCurrent(tab)) return;
+    siteInfoPanel.textContent = '';
+    siteInfoPanel.appendChild(siteInfoHead(tab, 'Certificate', () => showSiteInfo()));
+    if (cert.error) {
+      siteInfoPanel.appendChild(el('div', 'site-info-note', `Certificate unavailable: ${cert.error}`));
+      positionSiteInfoPanel();
+      return;
+    }
+    const now = Date.now();
+    const from = Date.parse(cert.validFrom);
+    const to = Date.parse(cert.validTo);
+    let badge = '';
+    if (Number.isFinite(to) && now > to) badge = 'Expired';
+    else if (Number.isFinite(from) && now < from) badge = 'Not yet valid';
+    siteInfoPanel.appendChild(siteInfoField('Issued to', [cert.subjectCN, cert.subjectO].filter(Boolean).join(' ') || '(unknown)'));
+    siteInfoPanel.appendChild(siteInfoField('Issued by', [cert.issuerCN, cert.issuerO].filter(Boolean).join(' ') || '(unknown)'));
+    siteInfoPanel.appendChild(siteInfoField('Valid from', cert.validFrom));
+    siteInfoPanel.appendChild(siteInfoField('Valid until', cert.validTo, badge));
+    if (cert.subjectAltName) siteInfoPanel.appendChild(siteInfoField('Subject alternative names', cert.subjectAltName.replace(/DNS:/g, '').trim()));
+    if (cert.fingerprint256) siteInfoPanel.appendChild(siteInfoField('SHA-256 fingerprint', cert.fingerprint256));
+    if (cert.protocol) siteInfoPanel.appendChild(siteInfoField('TLS protocol', cert.protocol));
+    const trust = cert.authorized
+      ? 'This certificate is trusted by the system store.'
+      : `The certificate chain could not be fully verified${cert.authorizationError ? ` (${cert.authorizationError})` : ''}.`;
+    siteInfoPanel.appendChild(el('div', 'site-info-note', trust));
+    positionSiteInfoPanel();
+  }
+
+  async function showCookiesView(tab) {
+    siteInfoPanel.textContent = '';
+    siteInfoPanel.appendChild(siteInfoHead(tab, 'Cookies and site data', () => showSiteInfo()));
+    siteInfoPanel.appendChild(el('div', 'site-info-note', 'Loading cookies…'));
+    positionSiteInfoPanel();
+    const render = async () => {
+      const cookies = await api.siteCookies(tab.id).catch(() => []);
+      if (!siteInfoStillCurrent(tab)) return;
+      siteInfoPanel.textContent = '';
+      siteInfoPanel.appendChild(siteInfoHead(tab, 'Cookies and site data', () => showSiteInfo()));
+      if (!cookies.length) {
+        siteInfoPanel.appendChild(el('div', 'site-info-note', 'No cookies for this site.'));
+      } else {
+        for (const cookie of cookies) {
+          const row = el('div', 'site-info-cookie-row');
+          const main = el('div', 'site-info-cookie-main');
+          main.appendChild(el('div', 'site-info-cookie-name', cookie.name));
+          main.appendChild(el('div', 'site-info-cookie-meta', `${cookie.domain}${cookie.path || ''}${cookie.httpOnly ? ' · HttpOnly' : ''}${cookie.secure ? ' · Secure' : ''}`));
+          row.appendChild(main);
+          const remove = el('button', 'site-info-cookie-remove');
+          remove.type = 'button';
+          remove.title = `Remove ${cookie.name}`;
+          remove.setAttribute('aria-label', `Remove cookie ${cookie.name}`);
+          remove.appendChild(svgIcon('i-close', 'icon icon-16'));
+          remove.addEventListener('click', async () => {
+            await api.siteCookieRemove({ tabId: tab.id, name: cookie.name, domain: cookie.domain, path: cookie.path, secure: cookie.secure }).catch(() => {});
+            render();
+          });
+          row.appendChild(remove);
+          siteInfoPanel.appendChild(row);
+        }
+        const clearAll = el('button', 'site-info-row');
+        clearAll.type = 'button';
+        clearAll.appendChild(svgIcon('i-cookie', 'icon icon-18'));
+        clearAll.appendChild(el('span', 'site-info-row-label', `Delete all ${cookies.length} cookie${cookies.length === 1 ? '' : 's'} for this site`));
+        clearAll.addEventListener('click', async () => {
+          for (const cookie of cookies) {
+            await api.siteCookieRemove({ tabId: tab.id, name: cookie.name, domain: cookie.domain, path: cookie.path, secure: cookie.secure }).catch(() => {});
+          }
+          render();
+        });
+        siteInfoPanel.appendChild(clearAll);
+      }
+      positionSiteInfoPanel();
+    };
+    render();
+  }
+
+  async function showPermissionsView(tab) {
+    siteInfoPanel.textContent = '';
+    siteInfoPanel.appendChild(siteInfoHead(tab, 'Site settings', () => showSiteInfo()));
+    siteInfoPanel.appendChild(el('div', 'site-info-note', 'Loading site settings…'));
+    positionSiteInfoPanel();
+    const rows = await api.sitePermissions(tab.id).catch(() => []);
+    if (!siteInfoStillCurrent(tab)) return;
+    siteInfoPanel.textContent = '';
+    siteInfoPanel.appendChild(siteInfoHead(tab, 'Site settings', () => showSiteInfo()));
+    for (const row of rows) {
+      const line = el('div', 'site-info-perm-row');
+      line.appendChild(el('span', 'site-info-perm-label', row.label));
+      const select = document.createElement('select');
+      select.className = 'site-info-perm-select';
+      for (const [value, label] of [['ask', 'Ask'], ['allow', 'Allow'], ['block', 'Block']]) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        if (value === row.value) opt.selected = true;
+        select.appendChild(opt);
+      }
+      select.addEventListener('change', () => {
+        api.sitePermissionSet({ tabId: tab.id, permission: row.permission, value: select.value }).catch(() => {});
+      });
+      line.appendChild(select);
+      siteInfoPanel.appendChild(line);
+    }
+    if (!rows.length) siteInfoPanel.appendChild(el('div', 'site-info-note', 'Site settings are not available for this page.'));
+    positionSiteInfoPanel();
+  }
+
+  function showSiteInfo() {
+    const tab = activeTab();
+    if (!tab) return;
+    const url = tab.actualUrl || tab.url || '';
+    const secure = /^https:/i.test(url);
+    const insecure = /^http:/i.test(url);
+    const webPage = secure || insecure;
+    siteInfoPanel.textContent = '';
+    siteInfoPanel.appendChild(siteInfoHead(tab));
+
+    if (webPage) {
       if (insecure) {
         const warning = el('div', 'site-info-warning');
         warning.appendChild(svgIcon('i-warning-filled', 'icon icon-18 site-info-warning-icon'));
@@ -3044,28 +3203,22 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         warning.appendChild(copy);
         siteInfoPanel.appendChild(warning);
       } else {
-        siteInfoPanel.appendChild(siteInfoRow('Connection is secure', 'i-lock', 'i-chevron-right', () => openSiteSettings('privacy')));
+        siteInfoPanel.appendChild(siteInfoNavRow('Connection is secure', 'i-lock', 'i-chevron-right', () => showCertificateView(tab, url)));
       }
+      siteInfoPanel.appendChild(siteInfoNavRow('Cookies and site data', 'i-cookie', 'i-chevron-right', () => showCookiesView(tab)));
+      siteInfoPanel.appendChild(siteInfoNavRow('Site settings', 'i-settings', 'i-chevron-right', () => showPermissionsView(tab)));
     } else if (/^chrome:\/\//i.test(url) || /^rattle:\/\//i.test(url)) {
       siteInfoPanel.appendChild(el('div', 'site-info-note', 'This page is built into Rattle Chrome and does not load from the web.'));
     } else {
       siteInfoPanel.appendChild(el('div', 'site-info-note', 'This file is stored on your computer.'));
     }
 
-    siteInfoPanel.appendChild(siteInfoRow('Cookies and site data', 'i-cookie', 'i-chevron-right', () => openSiteSettings('privacy')));
-    siteInfoPanel.appendChild(siteInfoRow('Site settings', 'i-settings', 'i-open-in-new', () => openSiteSettings('privacy')));
-
-    const rect = siteControlsBtn.getBoundingClientRect();
     siteInfoPanel.classList.toggle('site-info-insecure', insecure);
-    siteInfoPanel.style.left = `${Math.max(4, rect.left - 4)}px`;
-    siteInfoPanel.style.top = `${Math.max(4, rect.bottom + 2)}px`;
+    siteInfoPanel.style.left = '';
+    siteInfoPanel.style.top = '';
     siteInfoPanel.hidden = false;
     siteInfoOpen = true;
-    const panelRect = siteInfoPanel.getBoundingClientRect();
-    const left = Math.max(4, Math.min(Number.parseFloat(siteInfoPanel.style.left) || rect.left, window.innerWidth - panelRect.width - 6));
-    const top = Math.max(4, Math.min(Number.parseFloat(siteInfoPanel.style.top) || rect.bottom + 2, window.innerHeight - panelRect.height - 6));
-    siteInfoPanel.style.left = `${left}px`;
-    siteInfoPanel.style.top = `${top}px`;
+    positionSiteInfoPanel();
   }
 
   // ---------------------------------------------------------------------

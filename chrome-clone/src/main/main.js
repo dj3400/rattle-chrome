@@ -23,6 +23,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const https = require('node:https');
+const tls = require('node:tls');
 const { execFile, execFileSync } = require('node:child_process');
 
 const { Store } = require('./store');
@@ -2184,6 +2185,31 @@ function buildExtensionWorkerHandlers() {
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)
 const permissionDecisions = new Map(); // `${partition}|${origin}|${permission}` -> 'allow' | 'deny'
+// Persisted site-permission decisions (Chrome keeps these across restarts).
+// store.data.sitePermissions mirrors the Map; loaded lazily once, written
+// through on every change.
+const sessionPartitionKeys = new WeakMap(); // Electron Session -> partition key
+let permissionDecisionsLoaded = false;
+function loadPermissionDecisions() {
+  if (permissionDecisionsLoaded) return;
+  permissionDecisionsLoaded = true;
+  try {
+    const saved = (store && store.data && store.data.sitePermissions) || {};
+    for (const [key, value] of Object.entries(saved)) {
+      if (typeof key === 'string' && (value === 'allow' || value === 'deny')) {
+        permissionDecisions.set(key, value);
+      }
+    }
+  } catch { /* empty decisions are a safe default */ }
+}
+function persistPermissionDecisions() {
+  try {
+    if (!store || !store.data) return;
+    loadPermissionDecisions();
+    store.data.sitePermissions = Object.fromEntries(permissionDecisions);
+    store.save();
+  } catch { /* persistence is best-effort; in-memory decisions still apply */ }
+}
 
 // Bookmark/history ownership lives in the Rattle browser-slice core: the
 // JS store is its persisted projection (see the tripwire below and the
@@ -2210,6 +2236,7 @@ function rememberPermissionDecision(key, value) {
     if (oldest) permissionDecisions.delete(oldest);
   }
   permissionDecisions.set(key, value);
+  persistPermissionDecisions();
 }
 
 function findControllerForWebContents(wc) {
@@ -3092,6 +3119,8 @@ function ensureSession(partition) {
   const ses = partition ? session.fromPartition(partition) : session.defaultSession;
   if (configuredSessions.has(ses)) return ses;
   configuredSessions.add(ses);
+  loadPermissionDecisions();
+  sessionPartitionKeys.set(ses, partition || 'default');
   try {
     ses.protocol.handle('rattle', handleRattleProtocol);
   } catch (error) {
@@ -3344,7 +3373,8 @@ function ensureSession(partition) {
   // Chrome prompts before a site may use the camera/microphone, notifications,
   // location, pointer lock, etc. Only capabilities that never need a prompt in
   // Chrome (fullscreen and sanitized clipboard writes) are granted silently.
-  // Decisions are remembered per origin + permission for the session only.
+  // Decisions are remembered per origin + permission and persisted in the
+  // store projection (store.data.sitePermissions), like Chrome site settings.
   // Storage Access API requests happen during normal sign-in/embed flows on
   // sites like Google and Netflix. Chrome does not surface a prompt for these
   // in its default cookie mode, so grant them quietly instead of showing one.
@@ -3409,15 +3439,17 @@ function ensureSession(partition) {
       callback(true);
       return;
     }
-    if (defaultBlockedPermissions.has(permission)) {
-      callback(false);
-      return;
-    }
     const originInfo = permissionOriginInfo(wc, details);
     const key = originInfo.key ? `${partitionKey}|${originInfo.key}|${permission}` : null;
+    // An explicit remembered decision (prompt answer or site-settings
+    // toggle) wins over the quiet default-deny for notifications.
     const remembered = key ? permissionDecisions.get(key) : null;
     if (remembered) {
       callback(remembered === 'allow');
+      return;
+    }
+    if (defaultBlockedPermissions.has(permission)) {
+      callback(false);
       return;
     }
     const controller = findControllerForWebContents(wc);
@@ -3455,10 +3487,12 @@ function ensureSession(partition) {
   ses.setPermissionRequestHandler((wc, permission, callback, details) => decidePermission(wc, permission, details, callback));
   ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
     if (silentPermissions.has(permission)) return true;
-    if (defaultBlockedPermissions.has(permission)) return false;
     const origin = normalizePermissionOrigin(requestingOrigin || (wc && wc.getURL()) || '');
     if (!origin) return false;
-    return permissionDecisions.get(`${partitionKey}|${origin}|${permission}`) === 'allow';
+    const remembered = permissionDecisions.get(`${partitionKey}|${origin}|${permission}`);
+    if (remembered) return remembered === 'allow';
+    if (defaultBlockedPermissions.has(permission)) return false;
+    return false;
   });
 
   // getDisplayMedia (Discord, Meet, Teams screen share) needs a handler that
@@ -10586,6 +10620,130 @@ function registerIpc() {
     const controller = controllerByShell.get(event.sender.id);
     if (!controller) return false;
     return controller.stopScreenShare();
+  });
+
+  // --- Site-info panel data (certificate / cookies / permissions) ---------
+  const SITE_PERMISSION_ROWS = [
+    { permission: 'videoCapture', label: 'Camera' },
+    { permission: 'audioCapture', label: 'Microphone' },
+    { permission: 'notifications', label: 'Notifications' },
+    { permission: 'geolocation', label: 'Location' },
+    { permission: 'clipboard-read', label: 'Clipboard' },
+    { permission: 'display-capture', label: 'Screen sharing' },
+  ];
+  const findTabForSiteInfo = (tabId) => {
+    for (const entry of tabRegistry.values()) {
+      if (entry && entry.tab && entry.tab.id === String(tabId || '')) return entry.tab;
+    }
+    return null;
+  };
+  // Same normalization as the permission handlers' origin key (kept in sync
+  // deliberately: scheme://host[:port], file:// for local files, null else).
+  const normalizeSiteOrigin = (rawUrl) => {
+    try {
+      if (!rawUrl) return null;
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'file:') return 'file://';
+      if (!parsed.origin || parsed.origin === 'null') return null;
+      return parsed.origin;
+    } catch { return null; }
+  };
+  const sitePermissionKey = (tab, permission) => {
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return null;
+    loadPermissionDecisions();
+    const origin = normalizeSiteOrigin(tab.wc.getURL() || tab.actualUrl || '');
+    if (!origin) return null;
+    const partitionKey = sessionPartitionKeys.get(tab.wc.session) || 'default';
+    return `${partitionKey}|${origin}|${permission}`;
+  };
+
+  ipcMain.handle('shell:site-certificate', async (_event, rawUrl) => {
+    let parsed;
+    try { parsed = new URL(String(rawUrl || '')); } catch { return { error: 'Invalid URL' }; }
+    if (parsed.protocol !== 'https:') return { error: 'Certificates are only available for HTTPS sites' };
+    const host = parsed.hostname;
+    const port = parsed.port ? Number(parsed.port) : 443;
+    return await new Promise((resolve) => {
+      let settled = false;
+      const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+      const socket = tls.connect({ host, port, servername: host, rejectUnauthorized: false, timeout: 6000 }, () => {
+        try {
+          const cert = socket.getPeerCertificate(true);
+          const fmt = (name) => (name || {}).CN || '';
+          done({
+            subjectCN: fmt(cert.subject),
+            subjectO: (cert.subject && cert.subject.O) || '',
+            issuerCN: fmt(cert.issuer),
+            issuerO: (cert.issuer && cert.issuer.O) || '',
+            validFrom: cert.valid_from || '',
+            validTo: cert.valid_to || '',
+            subjectAltName: cert.subjectaltname || '',
+            fingerprint256: cert.fingerprint256 || '',
+            protocol: socket.getProtocol() || '',
+            authorized: Boolean(socket.authorized),
+            authorizationError: socket.authorizationError ? String(socket.authorizationError) : '',
+          });
+        } catch (error) {
+          done({ error: String(error && error.message || error) });
+        } finally {
+          try { socket.end(); } catch { /* ignore */ }
+        }
+      });
+      socket.on('timeout', () => { try { socket.destroy(); } catch {} done({ error: 'Connection timed out' }); });
+      socket.on('error', (error) => done({ error: String(error && error.message || error) }));
+    });
+  });
+
+  ipcMain.handle('shell:site-cookies', async (_event, tabId) => {
+    const tab = findTabForSiteInfo(tabId);
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return [];
+    try {
+      const url = tab.wc.getURL() || tab.actualUrl || '';
+      const cookies = await tab.wc.session.cookies.get({ url });
+      return cookies.map((c) => ({
+        name: c.name, domain: c.domain, path: c.path,
+        secure: Boolean(c.secure), httpOnly: Boolean(c.httpOnly),
+        session: Boolean(c.session), expirationDate: c.expirationDate || null,
+      }));
+    } catch { return []; }
+  });
+
+  ipcMain.handle('shell:site-cookie-remove', async (_event, payload = {}) => {
+    const tab = findTabForSiteInfo(payload.tabId);
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return false;
+    try {
+      const domain = String(payload.domain || '').replace(/^\./, '');
+      const cookieUrl = `${payload.secure ? 'https' : 'http'}://${domain}${payload.path || '/'}`;
+      await tab.wc.session.cookies.remove(cookieUrl, String(payload.name || ''));
+      return true;
+    } catch { return false; }
+  });
+
+  ipcMain.handle('shell:site-permissions', async (_event, tabId) => {
+    const tab = findTabForSiteInfo(tabId);
+    if (!tab) return [];
+    return SITE_PERMISSION_ROWS.map(({ permission, label }) => {
+      const key = sitePermissionKey(tab, permission);
+      const value = key ? permissionDecisions.get(key) : null;
+      return { permission, label, value: value === 'allow' || value === 'deny' ? value : 'ask' };
+    });
+  });
+
+  ipcMain.handle('shell:site-permission-set', async (_event, payload = {}) => {
+    const tab = findTabForSiteInfo(payload.tabId);
+    const permission = String(payload.permission || '');
+    if (!tab || !SITE_PERMISSION_ROWS.some((r) => r.permission === permission)) return false;
+    const key = sitePermissionKey(tab, permission);
+    if (!key) return false;
+    if (payload.value === 'ask') {
+      permissionDecisions.delete(key);
+      persistPermissionDecisions();
+    } else if (payload.value === 'allow' || payload.value === 'deny') {
+      rememberPermissionDecision(key, payload.value);
+    } else {
+      return false;
+    }
+    return true;
   });
 
   ipcMain.handle(IPC.INTERNAL_BOOTSTRAP, (event) => {

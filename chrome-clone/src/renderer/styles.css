@@ -3250,3 +3250,24 @@ html[data-theme="dark"] .screen-share-picker-confirm {
 html[data-theme="dark"] .screen-share-picker-stop {
   color: #fff;
 }
+
+/* Site-info sub-views: certificate viewer, cookies, site permissions */
+.site-info-back {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border: 0; border-radius: 50%;
+  background: transparent; color: inherit; cursor: pointer; flex: none; margin-left: -6px;
+}
+.site-info-back:hover { background: var(--hover, rgba(0,0,0,0.08)); }
+.site-info-field { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 7px 16px; border-top: 1px solid var(--border-light, rgba(0,0,0,0.08)); }
+.site-info-field-label { font-size: 11px; font-weight: 600; color: var(--text-secondary, #5f6368); min-width: 118px; }
+.site-info-field-value { font-size: 12px; word-break: break-all; flex: 1; }
+.site-info-badge { font-size: 10px; font-weight: 700; color: #b3261e; background: rgba(179,38,30,0.12); border-radius: 8px; padding: 1px 7px; }
+.site-info-cookie-row { display: flex; align-items: center; gap: 8px; padding: 7px 16px; border-top: 1px solid var(--border-light, rgba(0,0,0,0.08)); }
+.site-info-cookie-main { flex: 1; min-width: 0; }
+.site-info-cookie-name { font-size: 12.5px; font-weight: 500; overflow-wrap: anywhere; }
+.site-info-cookie-meta { font-size: 11px; color: var(--text-secondary, #5f6368); overflow-wrap: anywhere; }
+.site-info-cookie-remove { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; flex: none; }
+.site-info-cookie-remove:hover { background: var(--hover, rgba(0,0,0,0.08)); }
+.site-info-perm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px; border-top: 1px solid var(--border-light, rgba(0,0,0,0.08)); }
+.site-info-perm-label { font-size: 12.5px; }
+.site-info-perm-select { padding: 4px 6px; border: 1px solid var(--border, #dadce0); border-radius: 6px; background: var(--surface, #fff); color: inherit; font-size: 12px; }
