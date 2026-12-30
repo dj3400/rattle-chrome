@@ -1608,6 +1608,27 @@ async function main() {
       enabled: true,
       loadedAt: Date.now(),
     }];
+    // Give one saved tab a deterministic 2-entry back/forward stack so the
+    // restore phase below can prove navigation history (not just tab URLs)
+    // survives a restart, like Chrome's session restore.
+    const historyProbeIndex = profile.session.tabs.findIndex((tab) => /^https?:\/\//i.test(tab.url || ''));
+    assert(historyProbeIndex >= 0, 'a restorable http tab exists for the session-history restore check');
+    // Unique query markers: the restored session holds several plain /second
+    // tabs, so the seeded tab must be findable by an unambiguous URL.
+    const historyBackUrl = `${siteUrl}?sessionhist=back`;
+    const historyFrontUrl = `${siteUrl}second?sessionhist=front`;
+    profile.session.tabs[historyProbeIndex] = {
+      ...profile.session.tabs[historyProbeIndex],
+      url: historyFrontUrl,
+      title: 'Smoke Second',
+      history: {
+        entries: [
+          { url: historyBackUrl, title: 'Local Smoke Site' },
+          { url: historyFrontUrl, title: 'Smoke Second' },
+        ],
+        index: 1,
+      },
+    };
     fs.writeFileSync(path.join(PROFILE_DIR, 'profile.json'), JSON.stringify(profile, null, 2));
     const cdpPort2 = await freePort();
     const child2 = spawn(ELECTRON, [APP_DIR, `--remote-debugging-port=${cdpPort2}`, `--user-data-dir=${PROFILE_DIR}`], {
@@ -1648,6 +1669,28 @@ async function main() {
       await waitFor(async () => (await shell2.evaluate(`document.querySelectorAll('.tab').length`)) === restorableSaved, { label: 'previous session restored', timeout: 10000 });
       await waitFor(async () => (await shell2.evaluate(`document.querySelector('#restorePrompt').hidden`)) === true, { label: 'restore prompt hidden after restore' });
       ok('default startup opens New Tab and the top-right Restore prompt restores previous tabs', `${restorableSaved} tabs restored`);
+
+      // The seeded tab must come back on its front entry with the full stack:
+      // Back enabled, Back -> home, Forward -> /second. Assert on the active
+      // tab node (not the omnibox): a synthetic CDP click leaves DOM focus in
+      // the shell, which legitimately freezes the omnibox text (see tear-off
+      // Back check above, which drives #backBtn the same way).
+      const activeTabUrl = async () => shell2.evaluate(`document.querySelector('.tab.active')?.dataset.url || ''`);
+      await shell2.evaluate(`(() => { document.querySelector('#omniboxInput')?.blur(); const node = [...document.querySelectorAll('.tab')].find((item) => item.dataset.url === ${JSON.stringify(historyFrontUrl)}); if (!node) return false; node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); node.click(); return true; })()`);
+      await waitFor(async () => (await activeTabUrl()) === historyFrontUrl, { label: 'restored history tab active on front entry', timeout: 10000 });
+      await waitFor(async () => (await shell2.evaluate(`document.querySelector('#backBtn').disabled`)) === false, { label: 'Back enabled after session restore', timeout: 10000 });
+      await shell2.evaluate(`document.querySelector('#backBtn').click(); true`);
+      try {
+        await waitFor(async () => (await activeTabUrl()) === historyBackUrl, { label: 'Back traverses restored stack', timeout: 10000 });
+      } catch (error) {
+        const dump = await shell2.evaluate(`JSON.stringify({ active: document.querySelector('.tab.active')?.dataset.url || '', omni: document.querySelector('#omniboxInput')?.value || '', tabs: [...document.querySelectorAll('.tab')].map((n) => n.dataset.url) })`);
+        console.log(`    diagnostic after Back: ${dump}`);
+        throw error;
+      }
+      await waitFor(async () => (await shell2.evaluate(`document.querySelector('#forwardBtn').disabled`)) === false, { label: 'Forward enabled after restored Back', timeout: 10000 });
+      await shell2.evaluate(`document.querySelector('#forwardBtn').click(); true`);
+      await waitFor(async () => (await activeTabUrl()) === historyFrontUrl, { label: 'Forward traverses restored stack', timeout: 10000 });
+      ok('restored tab keeps its back/forward history across restart');
 
       await waitFor(async () => extensionEvents.some((event) => event.type === 'extension-download' || event.type === 'extension-download-error'), { label: 'extension download API response', timeout: 15000 });
       const extensionDownloadEvent = extensionEvents.find((event) => event.type === 'extension-download' || event.type === 'extension-download-error');

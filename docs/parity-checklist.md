@@ -51,7 +51,7 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 | Error pages | Implemented with differences | Per-error copy for ERR_INTERNET_DISCONNECTED, ERR_NAME_NOT_RESOLVED, ERR_CONNECTION_REFUSED, ERR_TIMED_OUT, ERR_CONNECTION_CLOSED, ERR_EMPTY_RESPONSE, ERR_CERT/ERR_SSL, ERR_RENDERER_GONE, ERR_ABORTED, ERR_FILE_NOT_FOUND, ERR_UNSAFE_PORT, plus a generic fallback. Certificate errors show a Chrome-style interstitial with Advanced/Proceed. |
 | Zoom | Implemented | Per-site zoom 25 %-500 % via Ctrl+ -/0, Ctrl+wheel and zoom chip; persisted per origin; Incognito in-memory. |
 | Theme | Implemented | Light, dark, system, applied to chrome, internal pages and native title-bar overlay. |
-| Session restore | Implemented | Default startup opens a single New Tab; Restore pages? prompt restores up to 24 tabs; closed-tab stack restored. Per-tab back/forward history not restored. |
+| Session restore | Implemented | Default startup opens a single New Tab; Restore pages? prompt restores up to 24 tabs; closed-tab stack restored. Per-tab back/forward history restored too (last 40 entries per tab, seeded into the Rattle core on restore; smoke-tested end to end). |
 
 ## Explicitly not implemented (cannot be reproduced in this architecture)
 
