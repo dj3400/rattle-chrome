@@ -7038,6 +7038,27 @@ class BrowserWindowController {
     if (target) this.activateTab(target.id);
   }
 
+  moveActiveTabBy(delta) {
+    // Chrome Ctrl+Shift+PageUp/PageDown: move the active tab one slot.
+    // Operates on strip-visible order (split partners excluded) and
+    // delegates to moveTab, which clamps the result to the tab's
+    // pinned/unpinned segment and syncs the Rattle core.
+    const id = this.activeTabId;
+    const tab = id && this.tabs.get(id);
+    if (!tab || tab.isSplitPartner) return;
+    const visible = this.tabOrder.filter((x) => {
+      const t = this.tabs.get(x);
+      return t && !t.isSplitPartner;
+    });
+    const vis = visible.indexOf(id);
+    if (vis < 0) return;
+    const targetVis = Math.max(0, Math.min(visible.length - 1, vis + delta));
+    if (targetVis === vis) return;
+    const targetId = visible[targetVis];
+    const rawIndex = this.tabOrder.indexOf(targetId) + (delta > 0 ? 1 : 0);
+    this.moveTab(id, rawIndex);
+  }
+
   // ----- navigation -----
 
   navigateTab(tab, targetUrl, displayUrl = null) {
@@ -10667,6 +10688,15 @@ class BrowserWindowController {
     if (key === 'tab') {
       consume();
       this.cycleTab(shift ? -1 : 1);
+      return;
+    }
+    if (key === 'pageup' || key === 'pagedown') {
+      // Chrome: Ctrl+PageUp/PageDown switch tabs; adding Shift moves the
+      // active tab one slot instead.
+      consume();
+      const dir = key === 'pageup' ? -1 : 1;
+      if (shift) this.moveActiveTabBy(dir);
+      else this.cycleTab(dir);
       return;
     }
     if (/^[1-9]$/.test(key) && !shift) {
