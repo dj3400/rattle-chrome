@@ -1,0 +1,136 @@
+.tm-top {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 24px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--divider);
+  flex-wrap: wrap;
+}
+
+.tm-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.tm-brand-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tm-top-spacer {
+  flex: 1 1 auto;
+}
+
+.tm-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 24px 32px 64px 24px;
+  max-width: 1040px;
+}
+
+.tm-main-head {
+  margin-bottom: 14px;
+}
+
+.tm-main-head h1 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.tm-main-head .muted {
+  font-size: 13px;
+}
+
+.tm-error {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.tm-table-card {
+  overflow-x: auto;
+}
+
+.tm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.tm-table th,
+.tm-table td {
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--divider);
+  white-space: nowrap;
+}
+
+.tm-table thead th {
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.tm-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.tm-table tbody tr {
+  cursor: pointer;
+}
+
+.tm-table tbody tr:hover {
+  background: var(--hover);
+}
+
+.tm-table tbody tr.tm-selected {
+  background: var(--accent-soft);
+}
+
+.tm-table .tm-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-col-name {
+  min-width: 220px;
+}
+
+.tm-name-cell {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-type-cell {
+  color: var(--text-secondary);
+  text-transform: capitalize;
+}
+
+@media (max-width: 760px) {
+  .tm-main {
+    padding: 20px 16px 56px;
+  }
+  .tm-top {
+    padding: 8px 14px;
+  }
+}

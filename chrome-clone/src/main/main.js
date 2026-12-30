@@ -282,6 +282,7 @@ const INTERNAL_PAGE_FILES = {
   'reading-list': 'reading-list.html',
   print: 'print.html',
   'save-page': 'save-page.html',
+  'task-manager': 'task-manager.html',
 };
 
 const PAGES = Object.values(INTERNAL_PAGE_FILES);
@@ -8190,6 +8191,49 @@ class BrowserWindowController {
     this.sendToShell({ type: 'ui:clear-data-open' });
   }
 
+  // Task Manager (chrome://task-manager): one row per Chromium process from
+  // app.getAppMetrics(). Tab renderers are matched by OS pid so the page can
+  // label them with their tab title; the browser process itself can never be
+  // ended from here (Chrome offers no End process for it either).
+  taskManagerProcesses() {
+    let metrics = [];
+    try { metrics = app.getAppMetrics() || []; } catch { metrics = []; }
+    const tabByPid = new Map();
+    for (const tab of this.tabs.values()) {
+      try {
+        if (tab.wc && !tab.wc.isDestroyed()) tabByPid.set(tab.wc.getOSProcessId(), tab);
+      } catch { /* renderer gone */ }
+    }
+    return metrics.map((m) => {
+      const tab = tabByPid.get(m.pid);
+      const isTab = Boolean(tab);
+      return {
+        pid: m.pid,
+        type: String(m.type || 'Unknown'),
+        name: isTab ? (tab.title || tab.displayUrl || 'Tab') : `Rattle Chrome — ${m.type || 'process'}`,
+        tabId: isTab ? tab.id : null,
+        tabTitle: isTab ? (tab.title || '') : '',
+        cpuPercent: typeof m.cpu === 'number' && Number.isFinite(m.cpu) ? m.cpu : 0,
+        memoryKB: typeof m.memory === 'number' && Number.isFinite(m.memory) ? m.memory : 0,
+        endable: isTab,
+      };
+    });
+  }
+
+  endTaskManagerProcess(pid) {
+    const id = Number(pid);
+    if (!Number.isInteger(id) || id === process.pid) return false;
+    for (const tab of this.tabs.values()) {
+      try {
+        if (tab.wc && !tab.wc.isDestroyed() && tab.wc.getOSProcessId() === id) {
+          tab.wc.forcefullyCrashRenderer();
+          return true;
+        }
+      } catch { /* renderer gone */ }
+    }
+    return false;
+  }
+
   // options: { range: 'hour'|'day'|'week'|'four-weeks'|'all', history, cookies, cache }
   async clearBrowsingData(options = {}) {
     if (this.incognito) return;
@@ -8877,6 +8921,8 @@ class BrowserWindowController {
       }
       case 'downloads':
         return { downloads: this._internalDownloadsData() };
+      case 'task-manager':
+        return { processes: this.taskManagerProcesses() };
       case 'extensions':
         return { extensions: extensionShellList() };
       case 'passwords': {
@@ -8985,6 +9031,14 @@ class BrowserWindowController {
       case 'reading-list.remove':
         store.removeReadingListItem(payload.id);
         break;
+      case 'taskmanager.list':
+        actionResult = { processes: this.taskManagerProcesses() };
+        break;
+      case 'taskmanager.end': {
+        const ended = this.endTaskManagerProcess(payload && payload.pid);
+        if (!ended) actionError = 'That process cannot be ended from Task Manager.';
+        break;
+      }
       case 'bookmarks.add': {
         if (rattleRunning() && payload && payload.url) {
           try { await browserCore.addBookmark(payload.url, payload.title || ''); } catch { /* degraded */ }
@@ -10330,6 +10384,14 @@ class BrowserWindowController {
       case 'edit:redo':
         if (active && active.wc) active.wc.redo();
         break;
+      case 'edit:delete':
+        if (active && active.wc && !active.wc.isDestroyed()) {
+          try {
+            active.wc.sendInputEvent({ type: 'keyDown', keyCode: 'Delete', windowsVirtualKeyCode: 46, nativeVirtualKeyCode: 46 });
+            active.wc.sendInputEvent({ type: 'keyUp', keyCode: 'Delete', windowsVirtualKeyCode: 46, nativeVirtualKeyCode: 46 });
+          } catch { /* renderer gone */ }
+        }
+        break;
       case 'window:fullscreen':
         this.toggleFullscreen();
         break;
@@ -10569,6 +10631,8 @@ function internalPageSignature(host, data, controller) {
       return `c${store.collectionsVersion}:f${store.faviconsVersion}:${JSON.stringify(data.shortcuts)}`;
     case 'downloads':
       return controller && controller.incognito ? `i${JSON.stringify(data.downloads)}` : `d${store.downloadsVersion}`;
+    case 'task-manager':
+      return JSON.stringify(data.processes || []);
     case 'extensions':
       return currentExtensionShellSignature;
     case 'passwords':

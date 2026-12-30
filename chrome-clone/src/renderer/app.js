@@ -2383,11 +2383,16 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         { label: 'Clear browsing data…', icon: 'i-trash', shortcut: 'Ctrl+Shift+Del', action: 'clear-data' },
         { sep: true },
         { label: 'Developer tools', icon: 'i-code', shortcut: 'Ctrl+Shift+I', action: 'devtools' },
+        { label: 'Task Manager', icon: 'i-tune', action: 'task-manager' },
       ],
       edit: [
+        { label: 'Undo', icon: 'i-reload', shortcut: 'Ctrl+Z', action: 'edit-undo' },
+        { label: 'Redo', icon: 'i-reload', shortcut: 'Ctrl+Y', action: 'edit-redo' },
+        { sep: true },
         { label: 'Cut', icon: 'i-cut', shortcut: 'Ctrl+X', action: 'edit-cut' },
         { label: 'Copy', icon: 'i-copy', shortcut: 'Ctrl+C', action: 'edit-copy' },
         { label: 'Paste', icon: 'i-paste', shortcut: 'Ctrl+V', action: 'edit-paste' },
+        { label: 'Delete', icon: 'i-trash', action: 'edit-delete' },
         { sep: true },
         { label: 'Select all', icon: 'i-window', shortcut: 'Ctrl+A', action: 'edit-select-all' },
       ],
@@ -2662,6 +2667,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       case 'edit-copy': closePopups(); api.command({ type: 'edit:copy' }); return;
       case 'edit-paste': closePopups(); api.command({ type: 'edit:paste' }); return;
       case 'edit-select-all': closePopups(); api.command({ type: 'edit:select-all' }); return;
+      case 'edit-undo': closePopups(); api.command({ type: 'edit:undo' }); return;
+      case 'edit-redo': closePopups(); api.command({ type: 'edit:redo' }); return;
+      case 'edit-delete': closePopups(); api.command({ type: 'edit:delete' }); return;
+      case 'task-manager': closePopups(); api.command({ type: 'nav:go', input: 'chrome://task-manager/' }); return;
       case 'exit': closePopups(); api.command({ type: 'window:exit' }); return;
       case 'close-window': closePopups(); api.command({ type: 'window:close' }); return;
       default: closePopups();

@@ -37,7 +37,7 @@ pub struct Resolution {
     pub query: String,
 }
 
-const INTERNAL_HOSTS: [(&str, &str); 13] = [
+const INTERNAL_HOSTS: [(&str, &str); 14] = [
     ("newtab", "newtab"),
     ("new-tab-page", "newtab"),
     ("history", "history"),
@@ -51,6 +51,7 @@ const INTERNAL_HOSTS: [(&str, &str); 13] = [
     ("passwords", "passwords"),
     ("ai-mode", "ai-mode"),
     ("safe-browsing", "safe-browsing"),
+    ("task-manager", "task-manager"),
 ];
 
 fn internal_suffix(suffix: &str) -> String {

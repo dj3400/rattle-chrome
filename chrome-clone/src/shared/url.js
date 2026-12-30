@@ -21,6 +21,7 @@ const INTERNAL_PAGES = new Map([
   ['passwords', 'passwords'],
   ['ai-mode', 'ai-mode'],
   ['safe-browsing', 'safe-browsing'],
+  ['task-manager', 'task-manager'],
 ]);
 
 const INTERNAL_TITLES = {
@@ -36,6 +37,7 @@ const INTERNAL_TITLES = {
   passwords: 'Password Manager',
   'ai-mode': 'AI Mode',
   'safe-browsing': 'Safety warning',
+  'task-manager': 'Task Manager',
 };
 
 const INTERNAL_HOSTS = Object.keys(INTERNAL_TITLES);
