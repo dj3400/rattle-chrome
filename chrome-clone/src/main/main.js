@@ -282,6 +282,7 @@ const INTERNAL_PAGE_FILES = {
   'reading-list': 'reading-list.html',
   print: 'print.html',
   'save-page': 'save-page.html',
+  lens: 'lens.html',
   'task-manager': 'task-manager.html',
 };
 
@@ -7840,8 +7841,8 @@ class BrowserWindowController {
         { label: 'Copy image', click: () => { try { if (tab.wc && !tab.wc.isDestroyed()) tab.wc.copyImageAt(params.x, params.y); } catch { /* ignore */ } } },
         { label: 'Copy image address', click: () => clipboard.writeText(srcUrl) },
         {
-          label: 'Search image with Google',
-          click: () => this.createTab({ url: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(srcUrl)}`, activate: true, blockAudibleAutoplay: true }),
+          label: 'Search image with Google Lens',
+          click: () => this.searchImageWithLens(tab, srcUrl),
         },
         { type: 'separator' },
       );
@@ -8165,6 +8166,25 @@ class BrowserWindowController {
       return;
     }
     this.navigateTab(tab, 'rattle://save-page/');
+  }
+
+  // Google Lens (Chrome's "Search image with Google Lens"): same-tab
+  // rattle://lens/ crop UI. The image URL is stored on the tab (validated
+  // http(s) + same-origin allowlist by the caller); the page draws a crop
+  // rectangle over the image and Search opens Google Lens uploadbyurl in a
+  // new tab. Back from the lens page returns to the source page (navigateTab
+  // pushes history, like print/savepage). The old direct behaviour (open
+  // Lens in a new tab with no crop) is kept as an explicit page action.
+  searchImageWithLens(tab, imageUrl) {
+    const url = String(imageUrl || '');
+    if (!tab || !/^https?:\/\//i.test(url) || !isAllowedUrlFrom(tab.actualUrl, url)) return;
+    tab._lensImageUrl = url;
+    try { tab._lensSourceUrl = tab.actualUrl || ''; } catch { tab._lensSourceUrl = ''; }
+    this.navigateTab(tab, 'rattle://lens/');
+  }
+
+  lensSearchUrl(imageUrl) {
+    return `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(String(imageUrl || ''))}`;
   }
 
   async _saveSourceContents(tab) {
@@ -9640,6 +9660,45 @@ class BrowserWindowController {
         break;
       }
       case 'print.close': {
+        const tab = senderTab;
+        if (tab && tab.wc && !tab.wc.isDestroyed()) {
+          let wentBack = false;
+          try {
+            if (tab.wc.navigationHistory.canGoBack()) {
+              rattleExpectBackForward(tab);
+              tab.wc.navigationHistory.goBack();
+              wentBack = true;
+            }
+          } catch { /* fall through to close */ }
+          if (!wentBack) this.closeTab(tab.id);
+        } else if (tab) {
+          this.closeTab(tab.id);
+        }
+        break;
+      }
+      case 'lens.info': {
+        const infoUrl = senderTab && senderTab._lensImageUrl;
+        actionResult = infoUrl && /^https?:\/\//i.test(infoUrl) && isAllowedUrlFrom(senderTab.actualUrl, infoUrl)
+          ? { url: infoUrl, sourceUrl: senderTab._lensSourceUrl || '' }
+          : { expired: true };
+        break;
+      }
+      case 'lens.search': {
+        const imageUrl = senderTab && senderTab._lensImageUrl;
+        if (!imageUrl || !/^https?:\/\//i.test(imageUrl) || !isAllowedUrlFrom(senderTab.actualUrl, imageUrl)) {
+          actionError = 'This Lens search has expired. Right-click the image and choose Search image with Google Lens again.';
+          break;
+        }
+        const target = this.lensSearchUrl(imageUrl);
+        this.createTab({ url: target, activate: true, blockAudibleAutoplay: true });
+        actionResult = { opened: true };
+        break;
+      }
+      case 'lens.open-page':
+        this.createTab({ url: 'https://lens.google.com/', activate: true, blockAudibleAutoplay: true });
+        actionResult = { opened: true };
+        break;
+      case 'lens.close': {
         const tab = senderTab;
         if (tab && tab.wc && !tab.wc.isDestroyed()) {
           let wentBack = false;

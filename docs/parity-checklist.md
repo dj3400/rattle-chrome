@@ -41,7 +41,7 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 | AI Mode | Implemented with limits | Bring-your-own-key chat (Gemini or OpenAI-compatible); encrypted key storage, suggestions, chat bubbles, per-tab conversation. Not Google's AI Mode service. |
 | Safe Browsing | Implemented with limits | Local blocklist from <userData>/threat-list.json + OpenPhish feed refresh; pre-load warning page. Not Google's Safe Browsing API. |
 | Update service | Implemented with limits | chrome://version/ checks a JSON update feed (settings.updateFeed or RATTLE_UPDATE_FEED), downloads installer with optional SHA-256. No hosted update server. |
-| Google Lens | Approximation | Page context menu on an image opens https://lens.google.com/uploadbyurl?url=<image>. No in-browser Lens crop/selection UI or results panel. |
+| Google Lens | Implemented with differences | Page context menu "Search image with Google Lens" opens an in-tab `rattle://lens/` crop page (drag a selection rectangle over the image; whole-image default; Esc resets). Search opens a new tab at https://lens.google.com/uploadbyurl?url=<image> — the crop rectangle is selection UI only (the full image URL is sent to Google Lens; there is no cropped re-upload and no in-browser results panel). Back returns to the source page. The stored image URL is validated (http(s) + same-origin allowlist) before use. |
 | Find in page | Implemented | Live match count, next/previous, Enter/Shift+Enter/F3, Ctrl+G / Ctrl+Shift+G, Escape; cleared on navigation. |
 | Spell check | Implemented with gaps | Chromium hunspell underlines misspellings in text fields; right-click offers corrections (applied via replaceMisspelling). Settings > Languages toggle and preferred language drive per-session webPreferences and setSpellCheckerLanguages. Nine hunspell dictionaries are bundled (with their licenses) and seeded into the profile's Dictionaries/Hunspell folders at runtime, because this build's default CDN dictionary download never fires. Verified end-to-end (default-on squiggles, spellcheck="false" control clean, toggle-off clean, persisted off across relaunch). Gaps: this Chromium build does not draw spellcheck markers inside <textarea> elements (single-line inputs and contenteditable are verified working, including right-click suggestions); languages with no dictionary in this build (ja, zh-CN, ar) fall back to en-US. |
 | Save page as | Implemented with gaps | Ctrl+S opens an in-tab save dialog (rattle://save-page/) with Chrome's format chooser — Webpage Complete (HTMLComplete + resources), Webpage Single File (MHTML), HTML Only — using native webContents.savePage from a hidden rendering window; filename defaults from the page title; Cancel returns to the page. Gap: the page is reloaded in the hidden window (live interaction state not carried over), same trade-off as print preview. |
@@ -58,19 +58,12 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 These require Google proprietary services or Chromium components that are not available in the Castlabs ECS / Electron runtime:
 
 - Cast device discovery/streaming (Chrome Cast protocol).
-- Chrome's in-window print preview (print uses the OS print dialog).
 - Full Chrome profile migration (settings/passwords beyond the documented subset); profile switching.
 - Cross-device sync: "Tabs from other devices", "Send to your devices", "Reading list" menu entries, OneDrive sync.
 - Tab-strip editing (edge dragging/reordering gestures).
-- Manual export; reading list UI.
-- Per-site permission controls, cookies dialog, certificate viewer.
-- Full Chrome settings set (autofill, passwords, privacy sandbox, languages, default browser, site settings).
+- Manual export.
 - Omnibox rich suggestions, site chips, history thumbnails; New Tab Discover feed, doodles.
-- Per-error pages.
-- Save page as format chooser.
 - Google's Safe Browsing API; hosted update server.
-- In-browser Google Lens crop/selection UI.
 - CRX signature verification for Web Store installs.
-- Drag-out of downloads.
 
 Rattle-specific functionality that is preserved: Rattle omnibox resolver, ad blocking (DNR + blocklists), AI Mode, password vault, translation, existing optimizations.

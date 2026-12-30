@@ -1,0 +1,23 @@
+.lens-page { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font-family: var(--font); }
+.lens-top {
+  position: sticky; top: 0; z-index: 10; min-height: 56px; display: flex; align-items: center;
+  gap: 10px; padding: 8px 16px; background: var(--bg); border-bottom: 1px solid var(--divider);
+}
+.lens-title { font-size: 16px; font-weight: 500; }
+.lens-spacer { flex: 1 1 auto; }
+.lens-main { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+.lens-hint { font-size: 13px; color: var(--text-secondary); margin: 0 0 8px; }
+.lens-status { font-size: 12px; color: var(--danger); min-height: 16px; margin-bottom: 6px; }
+.lens-stage {
+  position: relative; display: inline-block; max-width: 100%; line-height: 0;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden; touch-action: none; user-select: none; cursor: crosshair;
+}
+.lens-img { display: block; max-width: 100%; max-height: 70vh; width: auto; height: auto; pointer-events: none; }
+.lens-crop {
+  position: absolute; box-sizing: border-box; border: 2px solid var(--accent);
+  background: rgba(11, 87, 208, 0.12); box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
+  cursor: move; pointer-events: none;
+}
+.lens-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--text-secondary); line-height: 1.4; }
+.lens-source { font-size: 12px; color: var(--text-secondary); word-break: break-all; margin-top: 10px; }

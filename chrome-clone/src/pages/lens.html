@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data: https: http:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Search with Google Lens</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="lens.css">
+</head>
+<body class="lens-page">
+  <header class="lens-top">
+    <button id="lensBackBtn" class="btn icon" type="button" aria-label="Back" title="Back">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+    </button>
+    <span class="lens-title">Search with Google Lens</span>
+    <span class="lens-spacer"></span>
+    <button id="lensFullSearchBtn" class="btn tonal" type="button">Search whole image</button>
+    <button id="lensSearchBtn" class="btn primary" type="button" disabled>Search</button>
+  </header>
+
+  <main class="lens-main">
+    <p class="lens-hint">Drag on the image to select the area you want to search. The whole image is selected by default. Search sends the image to Google Lens in a new tab.</p>
+    <div id="lensStatus" class="lens-status" role="status"></div>
+    <div id="lensStage" class="lens-stage" aria-label="Image to search">
+      <img id="lensImg" class="lens-img" alt="Image to search with Google Lens" draggable="false">
+      <div id="lensCrop" class="lens-crop" hidden></div>
+      <div id="lensLoading" class="lens-loading">Loading image…</div>
+    </div>
+    <div id="lensSource" class="lens-source"></div>
+  </main>
+
+  <script src="pages-common.js"></script>
+  <script src="lens.js"></script>
+</body>
+</html>
