@@ -9,6 +9,10 @@
   const addBtn = document.getElementById('pwAddBtn');
   const importBtn = document.getElementById('pwImportBtn');
   const importInput = document.getElementById('pwImportFile');
+  const checkBtn = document.getElementById('pwCheckBtn');
+  // id -> breach count, filled by an explicit on-demand check; in-memory
+  // only (re-check after reloading this page).
+  const compromisedIds = new Map();
   const listEl = document.getElementById('pwList');
   const declinedSection = document.getElementById('pwDeclined');
   const declinedListEl = document.getElementById('pwDeclinedList');
@@ -227,6 +231,11 @@
       const notesChip = P.el('span', 'chip pw-notes-chip', 'Notes');
       notesChip.title = 'This password has notes. Choose Edit to view them.';
       siteLine.appendChild(notesChip);
+    }
+    if (compromisedIds.has(id)) {
+      const chip = P.el('span', 'pw-compromised-chip', 'Compromised');
+      chip.title = `This password appeared in known data breaches (${compromisedIds.get(id)} times). Change it on ${site} and update it here.`;
+      siteLine.appendChild(chip);
     }
     main.appendChild(siteLine);
 
@@ -576,6 +585,7 @@
         return;
       }
       setData(updated);
+      if (editing) compromisedIds.delete(editing); // password changed; stale verdict dropped
       render();
       if (updated.actionError) {
         showError(str(updated.actionError));
@@ -656,6 +666,53 @@
     }
     if (!modal.hidden && !saving) closeModal();
   });
+
+  // ----- compromised-password check -----
+  // Asks main to assess every saved password via the Have I Been Pwned
+  // range API (k-anonymity: only a 5-char hash prefix leaves the device).
+  // Results flag rows with a "Compromised" chip until the page reloads.
+  if (checkBtn) {
+    checkBtn.addEventListener('click', async () => {
+      clearBanner();
+      checkBtn.disabled = true;
+      const label = checkBtn.querySelector('.pw-check-label');
+      const previous = label ? label.textContent : '';
+      if (label) label.textContent = 'Checking…';
+      try {
+        const updated = await bridge.action('passwords.breach-check', {});
+        if (!updated || typeof updated !== 'object') {
+          showBanner('Couldn’t check your passwords. Please try again.');
+          return;
+        }
+        setData(updated);
+        if (updated.actionError) {
+          showBanner(str(updated.actionError));
+          return;
+        }
+        const r = updated.actionResult || {};
+        const list = Array.isArray(r.compromised) ? r.compromised : [];
+        compromisedIds.clear();
+        for (const item of list) {
+          if (item && item.id) compromisedIds.set(str(item.id), Number(item.count) || 0);
+        }
+        render();
+        const unknownNote = r.unknown ? ` ${r.unknown} couldn’t be checked (network problem).` : '';
+        if (list.length) {
+          const names = list.map((item) => str(item.site) || str(item.username) || 'a site').join(', ');
+          showBanner(`⚠ ${list.length} compromised ${list.length === 1 ? 'password' : 'passwords'} found (${names}). Change ${list.length === 1 ? 'it' : 'them'} on the site${list.length === 1 ? '' : 's'} and update ${list.length === 1 ? 'it' : 'them'} here.${unknownNote}`);
+        } else if (entries().length === 0) {
+          toast('No saved passwords to check yet');
+        } else {
+          toast(`No compromised passwords found (checked ${r.checked ?? entries().length}).${unknownNote}`);
+        }
+      } catch {
+        showBanner('Couldn’t check your passwords. Check your connection and try again.');
+      } finally {
+        checkBtn.disabled = false;
+        if (label) label.textContent = previous;
+      }
+    });
+  }
 
   // ----- search + bridge wiring -----
 

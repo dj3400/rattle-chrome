@@ -35,6 +35,7 @@ const { parseCoreOutput, isCoreInputCacheable } = require('../shared/core-protoc
 const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
 const { PasswordVault, normalizeOrigin: normalizePasswordOrigin } = require('./password-vault');
+const { checkPasswordBreach, sha1Hex: breachSha1Hex } = require('./breach-check');
 const { PaymentVault } = require('./payment-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
@@ -303,6 +304,8 @@ protocol.registerSchemesAsPrivileged([
 
 let store = null;
 let passwordVault = null;
+// Session cache for breach checks: full SHA-1 hex -> breach count.
+const breachCheckCache = new Map();
 let paymentVault = null;
 let aiConfig = aiTools.DEFAULT_CONFIG;
 let aiApiKey = '';
@@ -9543,6 +9546,40 @@ class BrowserWindowController {
             ? 'That file does not look like a passwords CSV export (expected columns like name,url,username,password,note).'
             : error.message;
         }
+        break;
+      }
+      case 'passwords.breach-check': {
+        // On-demand compromised-password assessment (Password Manager
+        // "Check compromised" button). Uses the HIBP range API in
+        // k-anonymity mode: only the first 5 hex chars of each password's
+        // SHA-1 leave the device (see breach-check.js). Results are cached
+        // by full hash for the app session so repeat checks are free, and
+        // only ids/counts (never passwords) are returned to the page.
+        if (this.incognito) { actionError = 'Password checking is not available in an Incognito window.'; break; }
+        if (!passwordVault) { actionError = 'Password vault unavailable.'; break; }
+        const entries = passwordVault.list();
+        const compromised = [];
+        let unknown = 0;
+        const queue = entries.map((entry) => ({ entry, hash: breachSha1Hex(entry.password) }));
+        const worker = async () => {
+          while (queue.length) {
+            const { entry, hash } = queue.shift();
+            let count = breachCheckCache.get(hash);
+            if (count === undefined) {
+              try {
+                count = (await checkPasswordBreach(entry.password)).count;
+                if (breachCheckCache.size >= 5000) breachCheckCache.clear();
+                breachCheckCache.set(hash, count);
+              } catch {
+                unknown += 1;
+                continue;
+              }
+            }
+            if (count > 0) compromised.push({ id: entry.id, site: entry.site, username: entry.username, count });
+          }
+        };
+        await Promise.all([worker(), worker(), worker(), worker()]);
+        actionResult = { checked: entries.length - unknown, unknown, compromised };
         break;
       }
       case 'passwords.touch': {

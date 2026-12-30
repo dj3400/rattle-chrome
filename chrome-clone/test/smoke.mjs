@@ -1679,6 +1679,14 @@ async function main() {
       await shell2.evaluate(`(() => { document.querySelector('#omniboxInput')?.blur(); const node = [...document.querySelectorAll('.tab')].find((item) => item.dataset.url === ${JSON.stringify(historyFrontUrl)}); if (!node) return false; node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); node.click(); return true; })()`);
       await waitFor(async () => (await activeTabUrl()) === historyFrontUrl, { label: 'restored history tab active on front entry', timeout: 10000 });
       await waitFor(async () => (await shell2.evaluate(`document.querySelector('#backBtn').disabled`)) === false, { label: 'Back enabled after session restore', timeout: 10000 });
+      // The restored tab wakes lazily on activation; wait until its restored
+      // page has actually committed before traversing, otherwise the Back
+      // click can land while navigationHistory.restore() is still pending
+      // and be superseded by the restore completing (button/state already
+      // reflect the seeded core stack, so only the page load is pending).
+      const historyFrontTarget = await tabTarget(cdpPort2, (item) => item.url === historyFrontUrl, 'restored history tab page');
+      const historyFrontCdp = track(await connectTarget(historyFrontTarget, 'restored history page'));
+      await waitFor(async () => (await historyFrontCdp.evaluate(`document.querySelector('#second-title')?.textContent || ''`)) === 'The second local page', { label: 'restored history tab finished loading', timeout: 10000 });
       await shell2.evaluate(`document.querySelector('#backBtn').click(); true`);
       try {
         await waitFor(async () => (await activeTabUrl()) === historyBackUrl, { label: 'Back traverses restored stack', timeout: 10000 });
