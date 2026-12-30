@@ -138,14 +138,31 @@ test('RattleBrowserCore reports per-tab navigation state', { skip: !HAVE_SLICE &
     assert.equal(nav.canBack, true);
     assert.equal(nav.canForward, false);
     assert.equal(nav.loading, false);
-    await core.goBack();
+    await core.goBack(1);
     nav = core.parseTabState(await core.tabState(1));
     assert.equal(nav.index, 0);
     assert.equal(nav.canBack, false);
     assert.equal(nav.canForward, true);
-    // A tab that does not exist reports "missing".
+    // A background tab's back/forward must not touch the active tab. The
+    // binary answers with a state string for an existing tab, not "missing".
+    const tab2Nav = core.parseTabState(await core.tabState(2));
+    assert.ok(tab2Nav, 'background tab reports state');
+    await core.goForward(2);
+    const tab2After = core.parseTabState(await core.tabState(2));
+    assert.equal(tab2After.index, 0, 'background tab forward is a no-op');
+    const tab1After = core.parseTabState(await core.tabState(1));
+    // tab1 is index 0 with canForward=true; a background go_forward must not
+    // move or lock it.
+    assert.equal(tab1After.index, 0, 'active tab untouched by background go_forward');
+    assert.notEqual(tab1After.loading, undefined, 'active tab loading flag readable');
+    // Per-tab go_forward on the active tab 1 works (index 0 -> 1).
+    await core.goForward(1);
+    const tab1Fwd = core.parseTabState(await core.tabState(1));
+    assert.equal(tab1Fwd.index, 1, 'per-tab go_forward on tab 1');
+    // A tab that does not exist reports "missing" for tab_state and go_back.
     nav = core.parseTabState(await core.tabState(99));
     assert.equal(nav, null);
+    assert.equal(await core.goBack(99), 'missing');
   } finally {
     await core.quit();
   }

@@ -10,7 +10,8 @@ Implements (in Rattle, via the genuine Rattle compiler `cargo-rattle`):
   tab is cleared when its owning tab is removed), per-tab navigation
   (loading state and history pushed onto the target tab, not the active
   tab), per-tab loading-state finalization, and back/forward stepping for
-  the active tab. `tab_state <id>` reports a per-tab navigation record.
+  the active tab (`go_back`/`go_forward`) or a specific tab (`go_back <id>` /
+  `go_forward <id>`). `tab_state <id>` reports a per-tab navigation record.
 - `Bookmarks`: session-scoped in-memory bookmark state — add (idempotent
   per URL), remove (by URL), existence check, count and a best-effort
   list. The Electron store remains the persistence/sync authority
@@ -54,8 +55,10 @@ one response per line:
 | `navigate <id> <url>` | `ok` or `missing` (tab not present) |
 | `finish_load <id>` | `ok` or `missing` (tab not present) |
 | `tab_state <id>` | `id|index|len|can_back|can_forward|loading` or `missing` |
-| `go_back` | `ok` |
-| `go_forward` | `ok` |
+| `go_back` | `ok` (active tab) |
+| `go_back <id>` | `ok` or `missing` (per-tab) |
+| `go_forward` | `ok` (active tab) |
+| `go_forward <id>` | `ok` or `missing` (per-tab) |
 | `close <id>` | `ok` or `missing` (tab not present) |
 | `state` | `active=<id> tabs=<n> index=<i> loading=<bool>` |
 | `bookmark_add <url> <title>` | `ok` or `exists` (URL already present) |
@@ -94,6 +97,10 @@ and committed at `browser-slice/bin/browser_slice.exe`.
 
 Evidence (this session):
 - `cargo-rattle build` on the slice → `Finished dev profile`; binary at `target/debug/browser_slice.exe`.
+- The committed binary at `browser-slice/bin/browser_slice.exe` is a copy of
+  the build output; after every build it must be refreshed with
+  `cp target/debug/browser_slice.exe bin/browser_slice.exe` (the npm e2e test
+  prefers `bin/`, so a stale `bin/` copy silently masks the real build).
 - Rattle-compiled binary: `browser_slice.exe` (demo) → `active index after 2x go_back: Some(0)`.
 - IPC protocol: `create 1 Tab One` → `ok`; `state` → `active=1 tabs=2 index=1 loading=true`.
 - `RattleBrowserCore` class: spawns the binary, sends commands, parses state.

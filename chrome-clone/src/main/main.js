@@ -6569,7 +6569,7 @@ class BrowserWindowController {
     if (tab && tab.wc && tab.canGoBack) {
       bumpTabNavToken(tab);
       tab.wc.navigationHistory.goBack();
-      this._trackInRattle('go_back');
+      this._trackInRattle(`go_back ${String(tab.id).replace(/^t/, '')}`);
     }
   }
 
@@ -6578,7 +6578,7 @@ class BrowserWindowController {
     if (tab && tab.wc && tab.canGoForward) {
       bumpTabNavToken(tab);
       tab.wc.navigationHistory.goForward();
-      this._trackInRattle('go_forward');
+      this._trackInRattle(`go_forward ${String(tab.id).replace(/^t/, '')}`);
     }
   }
 
@@ -8699,7 +8699,8 @@ class BrowserWindowController {
             wentBack = true;
           }
         } catch { /* ignore */ }
-        if (!wentBack) this.navigateTab(tab, 'rattle://newtab/');
+        if (wentBack) this._trackInRattle(`go_back ${String(tab.id).replace(/^t/, '')}`);
+        else this.navigateTab(tab, 'rattle://newtab/');
         break;
       }
       case 'favicons.ensure': {

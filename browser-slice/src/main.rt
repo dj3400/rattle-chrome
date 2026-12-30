@@ -253,6 +253,24 @@ impl Browser {
         }
     }
 
+    fn go_back_tab(&mut self, id: u32) -> bool {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.go_back();
+            t.loading = true;
+            return true;
+        }
+        false
+    }
+
+    fn go_forward_tab(&mut self, id: u32) -> bool {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.go_forward();
+            t.loading = true;
+            return true;
+        }
+        false
+    }
+
     fn close_tab(&mut self, id: u32) -> bool {
         let before = self.tabs.len();
         self.tabs.retain(|t| t.id != id);
@@ -386,12 +404,32 @@ fn run_ipc() {
                 }
             }
             "go_back" => {
-                b.go_back_active();
-                let _ = writeln!(out, "ok");
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                if id > 0 {
+                    let ok = b.go_back_tab(id);
+                    if ok {
+                        let _ = writeln!(out, "ok");
+                    } else {
+                        let _ = writeln!(out, "missing");
+                    }
+                } else {
+                    b.go_back_active();
+                    let _ = writeln!(out, "ok");
+                }
             }
             "go_forward" => {
-                b.go_forward_active();
-                let _ = writeln!(out, "ok");
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                if id > 0 {
+                    let ok = b.go_forward_tab(id);
+                    if ok {
+                        let _ = writeln!(out, "ok");
+                    } else {
+                        let _ = writeln!(out, "missing");
+                    }
+                } else {
+                    b.go_forward_active();
+                    let _ = writeln!(out, "ok");
+                }
             }
             "close" => {
                 let id: u32 = arg.trim().parse().unwrap_or(0);

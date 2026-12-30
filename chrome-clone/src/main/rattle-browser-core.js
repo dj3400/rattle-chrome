@@ -16,8 +16,10 @@
 //   activate <id>        -> ok
 //   navigate <id> <url>  -> ok | missing
 //   finish_load <id>      -> ok | missing
-//   go_back              -> ok
-//   go_forward           -> ok
+//   go_back              -> ok            (active tab)
+//   go_back <id>         -> ok | missing  (per-tab)
+//   go_forward           -> ok            (active tab)
+//   go_forward <id>      -> ok | missing  (per-tab)
 //   close <id>           -> ok | missing
 //   tab_state <id>       -> id|index|len|can_back|can_forward|loading | missing
 //   state                -> active=<id> tabs=<n> index=<i> loading=<bool>
@@ -134,12 +136,12 @@ class RattleBrowserCore {
     return this.send(`finish_load ${id}`);
   }
 
-  async goBack() {
-    return this.send('go_back');
+  async goBack(id) {
+    return this.send(id != null ? `go_back ${id}` : 'go_back');
   }
 
-  async goForward() {
-    return this.send('go_forward');
+  async goForward(id) {
+    return this.send(id != null ? `go_forward ${id}` : 'go_forward');
   }
 
   async closeTab(id) {
