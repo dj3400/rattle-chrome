@@ -889,6 +889,191 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
   } catch { /* never break the page preload */ }
 }
 
+// ---------------------------------------------------------------------------
+// Autofill suggestions (addresses + payment methods)
+//
+// On focusing a recognized address/card field, ask main what is available
+// (respecting the autofillPayments/autofillAddresses settings toggles) and
+// show a small suggestion popup. Only on an explicit user pick do we fetch
+// the fill payload for that one profile/card. Card numbers are never
+// included in availability responses, and CVC fields are never filled
+// (Chrome leaves CVC for the user to type as well).
+(() => {
+  if (!/^https?:$/.test(window.location.protocol)) return;
+  const ADDRESS_TOKENS = new Set([
+    'street-address', 'address-line1', 'address-line2', 'address-line3',
+    'postal-code', 'address-level1', 'address-level2', 'country',
+    'organization', 'given-name', 'family-name', 'name', 'email', 'tel',
+  ]);
+  const CARD_TOKENS = new Set([
+    'cc-number', 'cc-name', 'cc-exp', 'cc-exp-month', 'cc-exp-year', 'cc-csc',
+  ]);
+  function tokensOf(el) {
+    const ac = (el.getAttribute && el.getAttribute('autocomplete')) || '';
+    return ac.toLowerCase().split(/\s+/).filter(Boolean);
+  }
+  function classify(el) {
+    if (!el || el.tagName !== 'INPUT') return null;
+    const type = (el.type || 'text').toLowerCase();
+    if (el.disabled || el.readOnly || type === 'password' || type === 'checkbox'
+      || type === 'radio' || type === 'submit' || type === 'button' || type === 'hidden') return null;
+    const toks = tokensOf(el);
+    if (toks.some((t) => t === 'cc-csc' || t === 'cc-cvv')) return 'card';
+    if (toks.some((t) => CARD_TOKENS.has(t))) return 'card';
+    if (toks.some((t) => ADDRESS_TOKENS.has(t))) return 'address';
+    const hay = `${el.name || ''} ${el.id || ''}`.toLowerCase();
+    if (/(cc[-_]?number|card[-_]?number|credit[-_]?card)/.test(hay)) return 'card';
+    if (/(address|street|postal|zipcode|zip[-_]?code)/.test(hay)) return 'address';
+    return null;
+  }
+  function subKind(el) {
+    const toks = tokensOf(el);
+    const has = (t) => toks.includes(t);
+    const hay = `${el.name || ''} ${el.id || ''}`.toLowerCase();
+    if (has('cc-number') || /(cc[-_]?number|card[-_]?number)/.test(hay)) return 'cc-number';
+    if (has('cc-name') || /(cc[-_]?name|card[-_]?name|name[-_]?on[-_]?card)/.test(hay)) return 'cc-name';
+    if (has('cc-exp-month') || /exp([-_]?month|iry[-_]?month)/.test(hay)) return 'cc-exp-month';
+    if (has('cc-exp-year') || /(exp([-_]?year)ry)/.test(hay) || /exp([-_]?year)/.test(hay)) return 'cc-exp-year';
+    if (has('cc-exp') || /cc[-_]?exp|card[-_]?exp|expiration/.test(hay)) return 'cc-exp';
+    if (has('given-name') || /first[-_]?name|given/.test(hay)) return 'given-name';
+    if (has('family-name') || /last[-_]?name|family|surname/.test(hay)) return 'family-name';
+    if (has('name') || /(^|[-_])name($|[-_])/.test(hay)) return 'name';
+    if (has('email') || /e[-_]?mail/.test(hay)) return 'email';
+    if (has('tel') || /phone|tel/.test(hay)) return 'tel';
+    if (has('address-line1') || has('street-address') || /street|address[-_]?line1|address$/.test(hay)) return 'street';
+    if (has('address-line2') || /address[-_]?line2|line2|apt|suite/.test(hay)) return 'street2';
+    if (has('address-level2') || /(^|[-_])city($|[-_])/.test(hay)) return 'city';
+    if (has('address-level1') || /state|province|region/.test(hay)) return 'state';
+    if (has('postal-code') || /zip|postal/.test(hay)) return 'zip';
+    if (has('country') || /country/.test(hay)) return 'country';
+    if (has('organization') || /company|org/.test(hay)) return 'organization';
+    return null;
+  }
+  function setValue(el, value) {
+    if (el == null || value == null || value === '') return;
+    try {
+      const proto = el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+      setter.call(el, String(value));
+    } catch { el.value = String(value); }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function applyFill(kind, fill) {
+    if (!fill) return;
+    const inputs = [...document.querySelectorAll('input, select, textarea')];
+    for (const el of inputs) {
+      if (classify(el) !== kind) continue;
+      const sub = subKind(el);
+      if (!sub) continue;
+      if (kind === 'card') {
+        // CVC is never filled — the user types it themselves.
+        if (sub === 'cc-number') setValue(el, fill.number);
+        else if (sub === 'cc-name') setValue(el, fill.nameOnCard);
+        else if (sub === 'cc-exp') setValue(el, el.tagName === 'SELECT' ? fill.expYYYYMM : fill.expMMYY);
+        else if (sub === 'cc-exp-month') setValue(el, String(fill.expMonth).padStart(2, '0'));
+        else if (sub === 'cc-exp-year') setValue(el, String(fill.expYear));
+      } else {
+        if (sub === 'name' || sub === 'given-name' || sub === 'family-name') {
+          const full = fill.name || '';
+          let v = full;
+          if (sub === 'given-name') v = full.split(/\s+/)[0] || '';
+          if (sub === 'family-name') v = full.split(/\s+/).slice(1).join(' ') || '';
+          setValue(el, v);
+        } else if (sub === 'email') setValue(el, fill.email);
+        else if (sub === 'tel') setValue(el, fill.phone);
+        else if (sub === 'street') setValue(el, fill.street);
+        else if (sub === 'street2') setValue(el, fill.street2);
+        else if (sub === 'city') setValue(el, fill.city);
+        else if (sub === 'state') setValue(el, fill.state);
+        else if (sub === 'zip') setValue(el, fill.zip);
+        else if (sub === 'country') setValue(el, fill.country);
+      }
+    }
+  }
+  let popup = null;
+  let popupTimer = null;
+  function dismiss() {
+    if (popupTimer) { clearTimeout(popupTimer); popupTimer = null; }
+    if (popup) { popup.remove(); popup = null; }
+    document.removeEventListener('mousedown', onDocMouseDown, true);
+  }
+  function onDocMouseDown(event) {
+    if (popup && !popup.contains(event.target)) dismiss();
+  }
+  function showPopup(field, kind, items) {
+    dismiss();
+    const rect = field.getBoundingClientRect();
+    popup = document.createElement('div');
+    popup.setAttribute('role', 'listbox');
+    popup.style.cssText = [
+      'position:fixed', `left:${Math.max(4, rect.left)}px`,
+      `top:${rect.bottom + 4}px`, 'z-index:2147483647', 'min-width:220px',
+      'max-width:340px', 'background:#fff', 'color:#202124',
+      'border:1px solid #dadce0', 'border-radius:8px',
+      'box-shadow:0 4px 16px rgba(0,0,0,.25)', 'font:13px system-ui,sans-serif',
+      'padding:4px 0', 'overflow:hidden',
+    ].join(';');
+    const note = document.createElement('div');
+    note.textContent = kind === 'card' ? 'Payment methods' : 'Addresses';
+    note.style.cssText = 'padding:6px 12px 2px;color:#5f6368;font-size:11px;text-transform:uppercase;letter-spacing:.04em';
+    popup.appendChild(note);
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      btn.style.cssText = [
+        'display:block;width:100%;text-align:left;background:none;border:0;',
+        'padding:7px 12px;cursor:pointer;font:13px system-ui,sans-serif;color:#202124',
+      ].join('');
+      btn.textContent = item.detail ? `${item.label} — ${item.detail}` : item.label;
+      btn.addEventListener('mousedown', async (event) => {
+        event.preventDefault();
+        try {
+          const res = await ipcRenderer.invoke('internal:action', {
+            action: 'autofill.fill',
+            payload: { kind, id: item.id },
+          });
+          const fill = res && res.actionResult && res.actionResult.fill;
+          if (fill) applyFill(kind, fill);
+        } catch { /* ignore */ }
+        dismiss();
+      });
+      btn.addEventListener('mouseenter', () => { btn.style.background = '#f1f3f4'; });
+      btn.addEventListener('mouseleave', () => { btn.style.background = 'none'; });
+      popup.appendChild(btn);
+    }
+    document.documentElement.appendChild(popup);
+    document.addEventListener('mousedown', onDocMouseDown, true);
+    popupTimer = setTimeout(dismiss, 15000);
+  }
+  let lastAsk = 0;
+  async function maybeOffer(field) {
+    const kind = classify(field);
+    if (!kind) return;
+    const now = Date.now();
+    if (now - lastAsk < 800) return;
+    lastAsk = now;
+    try {
+      const res = await ipcRenderer.invoke('internal:action', {
+        action: 'autofill.availability',
+        payload: { kind },
+      });
+      const data = res && res.actionResult;
+      if (data && data.enabled && Array.isArray(data.items) && data.items.length
+        && document.contains(field)) {
+        showPopup(field, kind, data.items);
+      }
+    } catch { /* ignore */ }
+  }
+  document.addEventListener('focusin', (event) => { maybeOffer(event.target); }, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && popup) dismiss();
+  }, true);
+  window.addEventListener('scroll', dismiss, true);
+  window.addEventListener('resize', dismiss, true);
+})();
+
 if (window.location.protocol === 'rattle:') {
   contextBridge.exposeInMainWorld('chromeClone', {
     getBootstrap: () => ipcRenderer.invoke('internal:bootstrap'),

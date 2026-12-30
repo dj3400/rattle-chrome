@@ -33,6 +33,7 @@ const { parseCoreOutput, isCoreInputCacheable } = require('../shared/core-protoc
 const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
 const { PasswordVault } = require('./password-vault');
+const { PaymentVault } = require('./payment-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
 const { registerDefaultProtocols, registerWebFileAssociations, registerWindowsBrowserCapabilities, isWindowsDefaultBrowser } = require('./default-browser');
@@ -296,6 +297,7 @@ protocol.registerSchemesAsPrivileged([
 
 let store = null;
 let passwordVault = null;
+let paymentVault = null;
 let aiConfig = aiTools.DEFAULT_CONFIG;
 let aiApiKey = '';
 let accountRefreshTimer = null;
@@ -9050,6 +9052,89 @@ class BrowserWindowController {
         try { passwordVault.touch(payload.id); } catch (error) { actionError = error.message; }
         break;
       }
+      case 'autofill.profiles.list': {
+        actionResult = { profiles: this.incognito ? [] : store.listAutofillProfiles() };
+        break;
+      }
+      case 'autofill.profiles.add': {
+        try {
+          if (this.incognito) throw new Error('Autofill profiles cannot be saved from an Incognito window.');
+          store.addAutofillProfile(payload || {});
+        } catch (error) { actionError = error.message; }
+        actionResult = { profiles: store.listAutofillProfiles() };
+        break;
+      }
+      case 'autofill.profiles.remove': {
+        if (this.incognito) { actionError = 'Not available in an Incognito window.'; break; }
+        store.deleteAutofillProfile(payload && payload.id);
+        actionResult = { profiles: store.listAutofillProfiles() };
+        break;
+      }
+      case 'autofill.cards.list': {
+        actionResult = {
+          cards: this.incognito || !paymentVault ? [] : paymentVault.list(),
+          encrypted: paymentVault ? paymentVault.isEncrypted() : false,
+        };
+        break;
+      }
+      case 'autofill.cards.add': {
+        try {
+          if (this.incognito) throw new Error('Payment methods cannot be saved from an Incognito window.');
+          if (!paymentVault) throw new Error('Payment vault unavailable.');
+          paymentVault.add(payload || {});
+        } catch (error) { actionError = error.message; }
+        actionResult = { cards: paymentVault ? paymentVault.list() : [], encrypted: paymentVault ? paymentVault.isEncrypted() : false };
+        break;
+      }
+      case 'autofill.cards.remove': {
+        if (this.incognito || !paymentVault) { actionError = 'Not available in an Incognito window.'; break; }
+        paymentVault.remove(payload && payload.id);
+        actionResult = { cards: paymentVault.list(), encrypted: paymentVault.isEncrypted() };
+        break;
+      }
+      case 'autofill.availability': {
+        // Called from tab preloads on field focus. Returns only display
+        // labels (and masked card info) — never a card number.
+        const kind = payload && payload.kind === 'card' ? 'card' : 'address';
+        if (this.incognito) { actionResult = { enabled: false, kind, items: [] }; break; }
+        if (kind === 'card') {
+          const enabled = store.settings.autofillPayments === true && Boolean(paymentVault);
+          actionResult = {
+            enabled,
+            kind,
+            items: enabled ? paymentVault.list().map((c) => ({ id: c.id, label: c.label, detail: `${c.brand} •••• ${c.last4}` })) : [],
+          };
+        } else {
+          const enabled = store.settings.autofillAddresses === true;
+          actionResult = {
+            enabled,
+            kind,
+            items: enabled ? store.listAutofillProfiles().map((p) => ({
+              id: p.id,
+              label: p.label || p.name || 'Address',
+              detail: [p.street, p.city, p.zip].filter(Boolean).join(', '),
+            })) : [],
+          };
+        }
+        break;
+      }
+      case 'autofill.fill': {
+        // One explicit user pick -> the fields for that single profile/card.
+        const kind = payload && payload.kind === 'card' ? 'card' : 'address';
+        if (this.incognito) { actionError = 'Autofill is not available in an Incognito window.'; break; }
+        if (kind === 'card') {
+          if (store.settings.autofillPayments !== true || !paymentVault) { actionError = 'Payment autofill is turned off.'; break; }
+          const fill = paymentVault.fillPayload(payload && payload.id);
+          if (!fill) { actionError = 'That payment method no longer exists.'; break; }
+          actionResult = { kind, fill };
+        } else {
+          if (store.settings.autofillAddresses !== true) { actionError = 'Address autofill is turned off.'; break; }
+          const profile = store.listAutofillProfiles().find((p) => p.id === (payload && payload.id));
+          if (!profile) { actionError = 'That address no longer exists.'; break; }
+          actionResult = { kind, fill: profile };
+        }
+        break;
+      }
       case 'shortcuts.add':
         store.addShortcut(payload);
         if (!this.incognito) ensureSiteFavicon(payload && payload.url);
@@ -10446,6 +10531,15 @@ if (!gotLock) {
       },
     });
     passwordVault.load();
+    paymentVault = new PaymentVault({
+      filePath: path.join(app.getPath('userData'), 'cards.enc'),
+      cryptoBox: {
+        isAvailable: () => { try { return safeStorage.isEncryptionAvailable(); } catch { return false; } },
+        encryptString: (text) => safeStorage.encryptString(text),
+        decryptString: (buffer) => safeStorage.decryptString(Buffer.from(buffer)),
+      },
+    });
+    paymentVault.load();
     loadAiSettings();
     loadThreatListSync();
     try { fs.rmSync(path.join(app.getPath('userData'), 'quarantine'), { recursive: true, force: true }); } catch { /* ignore */ }

@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 
 const SEARCH_ENGINES = new Set(['google', 'bing', 'duckduckgo', 'yahoo', 'ecosia', 'brave']);
 const LANGUAGES = new Set(['en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh-CN', 'ko', 'ar', 'hi']);
-const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs', 'chromeSyncWriteEnabled'];
+const BOOLEAN_DEFAULT_FALSE = ['showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs', 'chromeSyncWriteEnabled'];
 // Entry-count limits alone do not bound memory: a query key can be megabytes.
 const SEARCH_QUERY_CACHE_MAX_LENGTH = 512;
 
@@ -26,7 +26,6 @@ const DEFAULT_SETTINGS = Object.freeze({
   startupPages: [],
   showHomeButton: false,
   defaultZoom: 1,
-  confirmToQuit: false,
   downloadDirectory: '',
   askWhereToSave: false,
   updateFeed: '',
@@ -99,6 +98,7 @@ function defaultState() {
     settings: { ...DEFAULT_SETTINGS },
     bookmarks: [],
     readingList: [],
+    autofillProfiles: [],
     history: [],
     downloads: [],
     extensions: [],
@@ -122,6 +122,20 @@ function makeId(prefix) {
 function sanitizeUrl(url) {
   const value = String(url || '');
   return /^(https?:|file:|rattle:|view-source:)/i.test(value) ? value : null;
+}
+
+// Autofill address profiles: plain contact data (no secrets), whitelisted
+// string fields only. Cap matches Chrome's practical limits.
+const AUTOFILL_PROFILE_FIELDS = ['label', 'name', 'street', 'street2', 'city', 'state', 'zip', 'country', 'email', 'phone'];
+function sanitizeAutofillProfile(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = { id: typeof raw.id === 'string' && raw.id ? raw.id.slice(0, 80) : makeId('addr') };
+  for (const field of AUTOFILL_PROFILE_FIELDS) {
+    out[field] = String(raw[field] == null ? '' : raw[field]).replace(/\s+/g, ' ').trim().slice(0, 200);
+  }
+  if (!out.street && !out.name && !out.email) return null;
+  out.createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
+  return out;
 }
 
 class Store {
@@ -259,6 +273,7 @@ class Store {
         settings,
         bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
         readingList: Array.isArray(parsed.readingList) ? parsed.readingList : [],
+        autofillProfiles: (Array.isArray(parsed.autofillProfiles) ? parsed.autofillProfiles : []).map(sanitizeAutofillProfile).filter(Boolean).slice(0, 20),
         history: Array.isArray(parsed.history) ? parsed.history : [],
         downloads: Array.isArray(parsed.downloads) ? parsed.downloads : [],
         extensions: Array.isArray(parsed.extensions) ? parsed.extensions : [],
@@ -446,6 +461,29 @@ class Store {
     sanitizeSettings(this.data.settings);
     this.save();
     return this.data.settings;
+  }
+
+  // ---------- Autofill profiles ----------
+  listAutofillProfiles() {
+    return (this.data.autofillProfiles || []).map((p) => ({ ...p }));
+  }
+
+  addAutofillProfile(input) {
+    const profile = sanitizeAutofillProfile(input);
+    if (!profile) throw new Error('Address profile needs at least a name, street, or email');
+    if (!Array.isArray(this.data.autofillProfiles)) this.data.autofillProfiles = [];
+    this.data.autofillProfiles.push(profile);
+    this.data.autofillProfiles = this.data.autofillProfiles.slice(-20);
+    this.save();
+    return { ...profile };
+  }
+
+  deleteAutofillProfile(id) {
+    if (!Array.isArray(this.data.autofillProfiles)) return false;
+    const before = this.data.autofillProfiles.length;
+    this.data.autofillProfiles = this.data.autofillProfiles.filter((p) => p.id !== id);
+    if (this.data.autofillProfiles.length !== before) { this.save(); return true; }
+    return false;
   }
 
   // ---------- History ----------
@@ -1171,4 +1209,4 @@ function normalizeSessionUrl(url) {
   return sanitizeUrl(value);
 }
 
-module.exports = { Store, DEFAULT_SETTINGS, defaultState, makeId, stampTime };
+module.exports = { Store, DEFAULT_SETTINGS, defaultState, makeId, stampTime, sanitizeAutofillProfile };

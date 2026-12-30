@@ -193,6 +193,42 @@
             </div>
           </div>
         </div>
+        <div class="settings-card">
+          <div class="settings-line-title">Saved addresses</div>
+          <div id="autofillProfilesList" class="chrome-import-note">Loading…</div>
+          <div class="chrome-import-grid">
+            <label>Label <input id="apLabel" type="text" placeholder="Home" autocomplete="off"></label>
+            <label>Full name <input id="apName" type="text" autocomplete="name"></label>
+            <label>Street address <input id="apStreet" type="text" autocomplete="street-address"></label>
+            <label>Address line 2 <input id="apStreet2" type="text" autocomplete="address-line2"></label>
+            <label>City <input id="apCity" type="text" autocomplete="address-level2"></label>
+            <label>State / Province <input id="apState" type="text" autocomplete="address-level1"></label>
+            <label>ZIP / Postal code <input id="apZip" type="text" autocomplete="postal-code"></label>
+            <label>Country <input id="apCountry" type="text" autocomplete="country-name"></label>
+            <label>Email <input id="apEmail" type="email" autocomplete="email"></label>
+            <label>Phone <input id="apPhone" type="tel" autocomplete="tel"></label>
+          </div>
+          <div class="settings-line-control" style="margin-top:8px">
+            <button id="apAddBtn" class="btn" type="button">Add address</button>
+          </div>
+          <div id="apNote" class="chrome-import-note" role="status"></div>
+        </div>
+        <div class="settings-card">
+          <div class="settings-line-title">Payment methods</div>
+          <div id="autofillCardsNote" class="chrome-import-note">Cards are stored encrypted on this device (same protection as passwords). The security code (CVC) is never stored or filled — type it yourself when a site asks.</div>
+          <div id="autofillCardsList" class="chrome-import-note">Loading…</div>
+          <div class="chrome-import-grid">
+            <label>Label <input id="cardLabel" type="text" placeholder="My Visa" autocomplete="off"></label>
+            <label>Card number <input id="cardNumber" type="text" inputmode="numeric" autocomplete="off" placeholder="•••• •••• •••• ••••"></label>
+            <label>Name on card <input id="cardName" type="text" autocomplete="cc-name"></label>
+            <label>Expiry month (MM) <input id="cardExpMonth" type="text" inputmode="numeric" maxlength="2" autocomplete="off"></label>
+            <label>Expiry year (YYYY) <input id="cardExpYear" type="text" inputmode="numeric" maxlength="4" autocomplete="off"></label>
+          </div>
+          <div class="settings-line-control" style="margin-top:8px">
+            <button id="cardAddBtn" class="btn" type="button">Add card</button>
+          </div>
+          <div id="cardNote" class="chrome-import-note" role="status"></div>
+        </div>
       </section>
 
       <section class="settings-block" id="privacy" data-keywords="privacy security cookies site data cache clear browsing data history safe browsing safety check privacy guide do not track incognito">

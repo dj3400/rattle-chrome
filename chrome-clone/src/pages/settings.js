@@ -637,6 +637,81 @@
     }
   });
 
+  // ---- Autofill profiles & payment methods ----
+  const apListEl = $('autofillProfilesList');
+  const cardListEl = $('autofillCardsList');
+  const apNoteEl = $('apNote');
+  const cardNoteEl = $('cardNote');
+  const escHtml = (s) => String(s == null ? '' : s)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+  async function refreshAutofill() {
+    try {
+      const pres = await bridge.action('autofill.profiles.list', {});
+      const profiles = (pres && pres.actionResult && pres.actionResult.profiles) || [];
+      if (apListEl) {
+        apListEl.innerHTML = profiles.length
+          ? profiles.map((p) => `<div class="settings-line"><div class="settings-line-text">
+              <div class="settings-line-title">${escHtml(p.label || p.name || 'Address')}</div>
+              <div class="settings-line-desc">${escHtml([p.street, p.city, p.state, p.zip].filter(Boolean).join(', '))}</div>
+            </div><div class="settings-line-control">
+              <button class="btn" type="button" data-ap-delete="${escHtml(p.id)}">Delete</button>
+            </div></div>`).join('')
+          : 'No saved addresses yet. Add one below and it will be offered when you fill address forms.';
+      }
+    } catch { /* keep placeholder text */ }
+    try {
+      const cres = await bridge.action('autofill.cards.list', {});
+      const cards = (cres && cres.actionResult && cres.actionResult.cards) || [];
+      if (cardListEl) {
+        cardListEl.innerHTML = cards.length
+          ? cards.map((c) => `<div class="settings-line"><div class="settings-line-text">
+              <div class="settings-line-title">${escHtml(c.label)}</div>
+              <div class="settings-line-desc">${escHtml(c.brand)} •••• ${escHtml(c.last4)} · expires ${String(c.expMonth).padStart(2, '0')}/${c.expYear}</div>
+            </div><div class="settings-line-control">
+              <button class="btn" type="button" data-card-delete="${escHtml(c.id)}">Delete</button>
+            </div></div>`).join('')
+          : 'No saved payment methods yet.';
+      }
+    } catch { /* keep placeholder text */ }
+  }
+  document.addEventListener('click', async (event) => {
+    const apBtn = event.target.closest && event.target.closest('[data-ap-delete]');
+    const cardBtn = event.target.closest && event.target.closest('[data-card-delete]');
+    if (apBtn) {
+      await bridge.action('autofill.profiles.remove', { id: apBtn.getAttribute('data-ap-delete') });
+      await refreshAutofill();
+    } else if (cardBtn) {
+      await bridge.action('autofill.cards.remove', { id: cardBtn.getAttribute('data-card-delete') });
+      await refreshAutofill();
+    }
+  });
+  const apAddBtn = $('apAddBtn');
+  if (apAddBtn) apAddBtn.addEventListener('click', async () => {
+    const val = (id) => { const el = $(id); return el ? el.value.trim() : ''; };
+    const res = await bridge.action('autofill.profiles.add', {
+      label: val('apLabel'), name: val('apName'), street: val('apStreet'), street2: val('apStreet2'),
+      city: val('apCity'), state: val('apState'), zip: val('apZip'), country: val('apCountry'),
+      email: val('apEmail'), phone: val('apPhone'),
+    });
+    if (apNoteEl) apNoteEl.textContent = (res && res.actionError) || 'Address saved.';
+    await refreshAutofill();
+  });
+  const cardAddBtn = $('cardAddBtn');
+  if (cardAddBtn) cardAddBtn.addEventListener('click', async () => {
+    const val = (id) => { const el = $(id); return el ? el.value.trim() : ''; };
+    const res = await bridge.action('autofill.cards.add', {
+      label: val('cardLabel'), number: val('cardNumber'), nameOnCard: val('cardName'),
+      expMonth: Number(val('cardExpMonth')), expYear: Number(val('cardExpYear')),
+    });
+    if (cardNoteEl) cardNoteEl.textContent = (res && res.actionError) || 'Card saved (number encrypted on this device).';
+    if (!(res && res.actionError)) {
+      const numEl = $('cardNumber');
+      if (numEl) numEl.value = '';
+    }
+    await refreshAutofill();
+  });
+
   (async () => {
     try {
       bootInfo = await bridge.getBootstrap();
@@ -646,6 +721,7 @@
     } catch {
       render();
     }
+    refreshAutofill().catch(() => {});
     // Deep links such as rattle://settings/privacy and rattle://settings/#privacy
     // open scrolled to the matching section once the page has rendered.
     requestAnimationFrame(() => applyHashTarget(true));
