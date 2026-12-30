@@ -11223,7 +11223,21 @@ function captureLiveFormState(wc) {
       if (els.length >= 50) break;
       if (el.scrollTop > 0 || el.scrollLeft > 0) els.push({ path: pathOf(el), top: el.scrollTop, left: el.scrollLeft });
     }
-    return { fields, scroll: { x: window.scrollX || 0, y: window.scrollY || 0, els } };
+    // Canvas bitmaps ride along too: the hidden render window reloads the
+    // URL, so anything painted only into a live canvas (charts, editors,
+    // signatures) would print/save blank without this. Tainted canvases
+    // throw on toDataURL and are skipped; WebGL canvases without
+    // preserveDrawingBuffer read back blank — a known limit.
+    const canvases = [];
+    for (const el of document.querySelectorAll('canvas')) {
+      if (canvases.length >= 20) break;
+      if (!el.width || !el.height) continue;
+      let img = '';
+      try { img = el.toDataURL('image/png'); } catch { continue; }
+      if (!img || img.length > 8000000) continue;
+      canvases.push({ path: pathOf(el), w: el.width, h: el.height, img });
+    }
+    return { fields, canvases, scroll: { x: window.scrollX || 0, y: window.scrollY || 0, els } };
   })()`, true).catch(() => null);
 }
 
@@ -11241,6 +11255,24 @@ async function applyLiveFormState(wc, state) {
   try {
     await wc.executeJavaScript(`(async () => {
       const state = ${payload};
+      const resolvePath = (path) => {
+        let node = document.documentElement;
+        const parts = String(path || '').split('>').filter(Boolean);
+        const rootTag = document.documentElement.tagName.toLowerCase();
+        for (let i = 0; i < parts.length; i += 1) {
+          const m = /^([a-z0-9]+):nth-of-type\\((\\d+)\\)$/i.exec(parts[i]);
+          if (!m) return null;
+          const tag = m[1].toLowerCase();
+          const idx = Number(m[2]) || 1;
+          if (i === 0 && tag === rootTag) { continue; }
+          const parent = i === 0 ? document : node;
+          if (!parent) return null;
+          const matches = Array.prototype.filter.call(parent.children || [], (c) => c.tagName && c.tagName.toLowerCase() === tag);
+          node = matches[idx - 1] || null;
+          if (!node) return null;
+        }
+        return node;
+      };
       const controls = Array.from(document.querySelectorAll('input,textarea,select'));
       const byId = new Map();
       controls.forEach((el) => { if (el.id && !byId.has(el.id)) byId.set(el.id, el); });
@@ -11274,25 +11306,23 @@ async function applyLiveFormState(wc, state) {
           setValue(el, f.value);
         }
       }
+      if (Array.isArray(state.canvases) && state.canvases.length) {
+        for (const c of state.canvases) {
+          const el = resolvePath(c.path);
+          if (!el || el.tagName !== 'CANVAS') continue;
+          try {
+            if (el.width !== c.w) el.width = c.w;
+            if (el.height !== c.h) el.height = c.h;
+            const img = new Image();
+            await new Promise((resolve) => { img.onload = resolve; img.onerror = resolve; setTimeout(resolve, 2000); img.src = c.img; });
+            if (img.complete && img.naturalWidth) {
+              const ctx = el.getContext('2d');
+              if (ctx) { ctx.clearRect(0, 0, c.w, c.h); ctx.drawImage(img, 0, 0); }
+            }
+          } catch {}
+        }
+      }
       if (state.scroll) {
-        const resolvePath = (path) => {
-          let node = document.documentElement;
-          const parts = String(path || '').split('>').filter(Boolean);
-          const rootTag = document.documentElement.tagName.toLowerCase();
-          for (let i = 0; i < parts.length; i += 1) {
-            const m = /^([a-z0-9]+):nth-of-type\\((\\d+)\\)$/i.exec(parts[i]);
-            if (!m) return null;
-            const tag = m[1].toLowerCase();
-            const idx = Number(m[2]) || 1;
-            if (i === 0 && tag === rootTag) { continue; }
-            const parent = i === 0 ? document : node;
-            if (!parent) return null;
-            const matches = Array.prototype.filter.call(parent.children || [], (c) => c.tagName && c.tagName.toLowerCase() === tag);
-            node = matches[idx - 1] || null;
-            if (!node) return null;
-          }
-          return node;
-        };
         for (const s of state.scroll.els || []) {
           const el = resolvePath(s.path);
           if (el) { try { el.scrollTop = s.top; el.scrollLeft = s.left; } catch {} }
