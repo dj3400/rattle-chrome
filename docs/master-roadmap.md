@@ -81,9 +81,25 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 
 **Verified (prior passes):** Google first wall 756 ms / load 396 ms; YouTube 2.83 s / 1.03 s; Netflix 2.17 s / 15 ms mainLag; shell rAF gaps 0. Old caches cleared; memory caps enforced.
 
-**Not yet measured/reported:** idle RAM vs Chrome, per-tab RAM, startup, GPU memory — no Chrome-vs-Rattle comparison has been run for this release. The 185× target remains unverified. **No fabricated speedup claims.**
+**Measured (this session, dev build, 3 runs, median):**
 
-**Executable work:** run the Chrome-vs-Rattle benchmark matrix and report honestly.
+| Metric | Chrome | Rattle Chrome (dev) |
+|---|---|---|
+| Tab target found (ms) | 367 | 600 |
+| Tab ready (ms) | 497 | 796 |
+| Shell first paint (ms) | — | 371 |
+| Shell ready (ms) | — | 454 |
+
+**Idle RSS (user's actual processes, not apples-to-apples):**
+
+| Browser | Processes | Total RSS |
+|---|---|---|
+| Rattle Chrome | 10 | ~1540 MB |
+| Chrome | 18 | ~1990 MB |
+
+**Not yet measured/reported:** per-tab RAM, GPU memory, startup vs Chrome on the production build. The 185× target remains unverified. **No fabricated speedup claims.**
+
+**Executable work:** run the Chrome-vs-Rattle benchmark matrix on the production build and report honestly.
 
 ---
 
