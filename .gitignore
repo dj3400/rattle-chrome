@@ -9,6 +9,8 @@ chrome-clone/test/.debug-profile/
 chrome-clone/.packaged-verify-profile/
 chrome-clone/test/.packaged-verify-profile/
 rattle-core/target/
+rattle-core/rattle/target/
+browser-slice/target/
 .test-profile/
 
 # Local reference captures and downloaded Electron runtime archive (too large for GitHub)

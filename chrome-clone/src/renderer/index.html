@@ -231,6 +231,38 @@
       </div>
     </div>
 
+    <div id="screenSharePicker" class="screen-share-picker" role="dialog" aria-modal="true" aria-labelledby="screenShareTitle" hidden>
+      <div class="screen-share-picker-header">
+        <svg class="icon icon-20 screen-share-picker-icon" aria-hidden="true"><use href="#i-screen"/></svg>
+        <div class="screen-share-picker-titles">
+          <div id="screenShareTitle" class="screen-share-picker-title">Share your screen</div>
+          <div id="screenShareDetail" class="screen-share-picker-detail">Choose what to share.</div>
+        </div>
+        <button id="screenShareCancel" class="screen-share-picker-cancel" type="button" aria-label="Cancel">×</button>
+      </div>
+      <div class="screen-share-picker-body">
+        <div class="screen-share-picker-section">
+          <div class="screen-share-picker-section-label">Screens</div>
+          <div id="screenShareScreens" class="screen-share-picker-list"></div>
+        </div>
+        <div class="screen-share-picker-section">
+          <div class="screen-share-picker-section-label">Windows</div>
+          <div id="screenShareWindows" class="screen-share-picker-list"></div>
+        </div>
+        <div class="screen-share-picker-section">
+          <div class="screen-share-picker-section-label">Tabs</div>
+          <div id="screenShareTabs" class="screen-share-picker-list"></div>
+        </div>
+      </div>
+      <div class="screen-share-picker-footer">
+        <label class="screen-share-picker-audio" id="screenShareAudioLabel" hidden>
+          <input id="screenShareAudio" type="checkbox" checked> Share audio
+        </label>
+        <button id="screenShareStop" class="screen-share-picker-stop" type="button" hidden>Stop sharing</button>
+        <button id="screenShareConfirm" class="screen-share-picker-confirm primary" type="button" disabled>Share</button>
+      </div>
+    </div>
+
     <div id="dangerPrompt" class="permission-prompt danger-prompt" role="alertdialog" aria-modal="false" aria-labelledby="dangerTitle" hidden>
       <svg class="icon icon-18 permission-prompt-icon danger-icon" aria-hidden="true"><use href="#i-warning"/></svg>
       <div class="permission-prompt-text">

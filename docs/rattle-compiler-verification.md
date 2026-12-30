@@ -63,3 +63,29 @@ Linux and logs which binary is used at startup.
 > Note (this session): the WSL2 distro reports `This account is currently not available`,
 > so the Rattle toolchain could not be re-verified in this session. The evidence above
 > (items 1–7) stands from the previously verified WSL2 environment.
+
+## Windows toolchain (v0.1.0-preview.4, x86_64-windows) — this session
+
+The Windows Rattle toolchain (`rattle-x86_64-windows.zip`, sha256 verified:
+`3baf9be958781dfadeec90360c65c1978fa14f7f7686e62362973bbb6ccbb90a`) was downloaded
+and installed to `C:/Users/dj340/rattle-toolchain/`. It runs natively on Windows.
+
+Evidence (this session):
+
+1. `rattle.exe --version` → `rattle 0.1.0-preview.4 (commit 9e57822798fe1ee3dd8db771fc9cd88ac631c053, target x86_64-windows)`
+2. `cargo-rattle build` on the hello project → program prints `hello from a program that Rattle compiled for Windows`
+3. `cargo-rattle build` on `rattle-core/rattle/` (the omnibox resolver core) → `Finished dev profile` (0.50s); binary at `target/debug/rattle_browser_core_main.exe`
+4. Rattle-compiled rattle-core binary:
+   - `self-test` → `ok`
+   - `resolve "example.com"` → `url\t\thttps://example.com\texample.com\t`
+5. `cargo-rattle build` on `browser-slice/` → `Finished dev profile` (0.12s); binary at `target/debug/browser_slice.exe`
+6. Rattle-compiled browser-slice binary: `active index after 2x go_back: Some(0)` — same output as the Linux build
+7. The Rattle-compiled rattle-core binary was copied to `rattle-core/bin/rattle-browser-core.rattle.exe` and is preferred by the Electron app on Windows (see `getCoreExecutable()` in `chrome-clone/src/main/main.js`).
+
+Limitations (from the official README):
+- No proofs on Windows (the compiler has no model of Windows; nothing is proved).
+- `cargo-rattle test` only works inside a Bazel module (not available from the package).
+- `cargo-rattle build --release` stops (only the baseline generator is available).
+- The Windows standard library is provisional in parts.
+
+The toolchain is installed at `C:/Users/dj340/rattle-toolchain/` (outside the repo; not committed).

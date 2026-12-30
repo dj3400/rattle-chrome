@@ -10,7 +10,9 @@ const { resolveInput } = require('../src/shared/url');
 const { parseCoreOutput, unescapeCoreField } = require('../src/shared/core-protocol');
 
 const CORE_EXE = path.resolve(__dirname, '..', '..', 'rattle-core', 'bin', 'rattle-browser-core.exe');
+const RATTLE_EXE = path.resolve(__dirname, '..', '..', 'rattle-core', 'bin', 'rattle-browser-core.rattle.exe');
 const HAVE_CORE = fs.existsSync(CORE_EXE);
+const HAVE_RATTLE = fs.existsSync(RATTLE_EXE);
 
 // The same vectors are exercised by the Rust unit tests in rattle-core/src/core.rs.
 const VECTORS = [
@@ -78,6 +80,23 @@ test('JS resolver and the Rattle-dialect core agree on every vector', { skip: !H
     // Electron's main process decodes the core output with parseCoreOutput, so
     // the parity test exercises the exact production parser (including empty
     // trailing query fields and backslash escapes).
+    const core = parseCoreOutput(result.stdout);
+    assert.ok(core, `protocol parse failed for ${JSON.stringify(input)}: ${JSON.stringify(result.stdout)}`);
+    assert.deepEqual(core, js, `mismatch for ${JSON.stringify(input)}`);
+  }
+});
+
+test('Rattle-compiled core binary exists and passes self-test', { skip: !HAVE_RATTLE && 'rattle-browser-core.rattle.exe has not been built' }, () => {
+  const result = spawnSync(RATTLE_EXE, ['self-test'], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'ok');
+});
+
+test('Rattle-compiled core agrees with the JS resolver on every vector', { skip: !HAVE_RATTLE && 'rattle-browser-core.rattle.exe has not been built' }, () => {
+  for (const input of VECTORS) {
+    const js = resolveInput(input);
+    const result = spawnSync(RATTLE_EXE, ['resolve', input], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, `Rattle core failed for ${JSON.stringify(input)}: ${result.stderr}`);
     const core = parseCoreOutput(result.stdout);
     assert.ok(core, `protocol parse failed for ${JSON.stringify(input)}: ${JSON.stringify(result.stdout)}`);
     assert.deepEqual(core, js, `mismatch for ${JSON.stringify(input)}`);

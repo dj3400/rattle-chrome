@@ -1722,3 +1722,73 @@ test('discardTabView guards live-connection sites in the main discard path', () 
   const body = src.slice(start, start + 800);
   assert.match(body, /isLiveConnectionTabUrl\(tab\.actualUrl \|\| tab\.url\)\) return false;/);
 });
+
+test('screen-share picker: getDisplayMedia handler shows a picker, not a silent screen pick', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  // The handler must route through showDisplayMediaPicker (user consent required),
+  // not silently pick the first screen.
+  const handler = src.indexOf('setDisplayMediaRequestHandler');
+  assert.ok(handler > 0, 'setDisplayMediaRequestHandler exists');
+  const block = src.slice(handler, handler + 400);
+  assert.match(block, /showDisplayMediaPicker\(request, callback\)/);
+  // No silent first-screen pick may remain.
+  assert.doesNotMatch(block, /sources\[0\]/);
+});
+
+test('screen-share picker: picker requests thumbnails and tabs, never silently selects', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const start = src.indexOf('function showDisplayMediaPicker');
+  assert.ok(start > 0, 'showDisplayMediaPicker exists');
+  const body = src.slice(start, start + 2000);
+  assert.match(body, /desktopCapturer\.getSources/);
+  assert.match(body, /thumbnailSize/);
+  assert.match(body, /types:\s*\['screen',\s*'window'\]/);
+  // Tab capture is offered alongside screens/windows.
+  assert.match(body, /controller\.tabs/);
+  // The picker must be shown to the user, not auto-confirmed.
+  assert.match(body, /showDisplayMediaPicker\(req/);
+});
+
+test('screen-share picker: settle builds screen/window/tab streams and tracks active shares', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const start = src.indexOf('function settleDisplayMediaRequest');
+  assert.ok(start > 0, 'settleDisplayMediaRequest exists');
+  const body = src.slice(start, start + 3000);
+  // Tab capture uses the tab frame; screen/window capture uses the source id.
+  assert.match(body, /choice\.type === 'tab'/);
+  assert.match(body, /tab\.wc\.mainFrame/);
+  assert.match(body, /choice\.sourceId/);
+  // Windows loopback system audio is supported.
+  assert.match(body, /loopback/);
+  // Active shares are tracked for stop/restart.
+  assert.match(body, /activeScreenShares\.set/);
+  // Denial passes null to the callback (no silent capture).
+  assert.match(body, /callback\(null\)/);
+});
+
+test('screen-share picker: preload and IPC expose decision and stop controls', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const preload = fs.readFileSync(path.join(__dirname, '..', 'src', 'preload', 'shell-preload.js'), 'utf8');
+  assert.match(preload, /displayMediaDecision/);
+  assert.match(preload, /stopScreenShare/);
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  assert.match(src, /shell:display-media-decision/);
+  assert.match(src, /shell:stop-screen-share/);
+});
+
+test('screen-share picker: renderer wires the picker into the command dispatch', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'app.js'), 'utf8');
+  assert.match(app, /ui:display-media-picker/);
+  assert.match(app, /showScreenSharePicker/);
+  assert.match(app, /confirmScreenShare/);
+  assert.match(app, /api\.displayMediaDecision/);
+});

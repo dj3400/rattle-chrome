@@ -1,0 +1,12 @@
+{
+  "name": "rattle_browser_core",
+  "version": "0.1.0",
+  "crates": {
+    "rattle_browser_core": {
+      "path": ".",
+      "deps": [
+        "std"
+      ]
+    }
+  }
+}

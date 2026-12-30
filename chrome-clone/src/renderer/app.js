@@ -73,6 +73,19 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const permissionTitle = $('permissionTitle');
   const permissionBlock = $('permissionBlock');
   const permissionAllow = $('permissionAllow');
+  const screenSharePicker = $('screenSharePicker');
+  const screenShareTitle = $('screenShareTitle');
+  const screenShareDetail = $('screenShareDetail');
+  const screenShareScreens = $('screenShareScreens');
+  const screenShareWindows = $('screenShareWindows');
+  const screenShareTabs = $('screenShareTabs');
+  const screenShareAudioLabel = $('screenShareAudioLabel');
+  const screenShareAudio = $('screenShareAudio');
+  const screenShareStop = $('screenShareStop');
+  const screenShareConfirm = $('screenShareConfirm');
+  const screenShareCancel = $('screenShareCancel');
+  let screenShareRequest = null;
+  let screenShareSelected = null;
   const dangerPrompt = $('dangerPrompt');
   const clearDataPrompt = $('clearDataPrompt');
   const createShortcutPrompt = $('createShortcutPrompt');
@@ -462,6 +475,154 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     updateSnapshotPosition();
     permissionPrompt.hidden = false;
   }
+
+  // ----- Screen-share picker -----
+
+  function renderPickerSource(listEl, item, kind) {
+    const row = document.createElement('div');
+    row.className = 'screen-share-source';
+    row.setAttribute('role', 'radio');
+    row.setAttribute('aria-checked', 'false');
+    row.dataset.kind = kind;
+    row.dataset.id = item.id;
+    const thumb = document.createElement('img');
+    thumb.className = 'screen-share-source-thumb';
+    thumb.alt = item.name || '';
+    if (item.thumbnail) {
+      thumb.src = item.thumbnail;
+    } else {
+      thumb.classList.add('empty');
+      thumb.alt = '';
+      const placeholder = document.createElement('div');
+      placeholder.className = 'screen-share-source-thumb empty';
+      placeholder.textContent = kind === 'tab' ? 'Tab' : (kind === 'window' ? 'Window' : 'Screen');
+      thumb.replaceWith(placeholder);
+      thumb = placeholder;
+    }
+    const meta = document.createElement('div');
+    meta.className = 'screen-share-source-meta';
+    const name = document.createElement('div');
+    name.className = 'screen-share-source-name';
+    name.textContent = item.name || item.title || 'Source';
+    const type = document.createElement('div');
+    type.className = 'screen-share-source-type';
+    type.textContent = kind === 'tab' ? 'Browser tab' : (kind === 'window' ? 'Window' : 'Screen');
+    meta.appendChild(name);
+    meta.appendChild(type);
+    row.appendChild(thumb);
+    row.appendChild(meta);
+    row.addEventListener('click', () => selectScreenShareSource(kind, item));
+    listEl.appendChild(row);
+  }
+
+  function selectScreenShareSource(kind, item) {
+    screenShareSelected = {
+      type: kind,
+      sourceId: kind === 'tab' ? null : item.id,
+      sourceName: kind === 'tab' ? null : item.name,
+      tabId: kind === 'tab' ? item.tabId : null,
+    };
+    screenShareConfirm.disabled = false;
+    screenSharePicker.querySelectorAll('.screen-share-source').forEach((node) => {
+      const selected = node.dataset.id === item.id;
+      node.classList.toggle('selected', selected);
+      node.setAttribute('aria-checked', selected ? 'true' : 'false');
+    });
+  }
+
+  function showScreenSharePicker(picker) {
+    screenShareRequest = picker || null;
+    screenShareSelected = null;
+    screenShareConfirm.disabled = true;
+    screenShareConfirm.hidden = false;
+    screenShareStop.hidden = true;
+    screenShareScreens.parentElement.hidden = false;
+    screenShareWindows.parentElement.hidden = false;
+    screenShareTabs.parentElement.hidden = false;
+    screenShareAudioLabel.hidden = !(picker && picker.audioRequested);
+    if (screenShareAudio) screenShareAudio.checked = true;
+    if (!picker) {
+      screenSharePicker.hidden = true;
+      return;
+    }
+    screenShareTitle.textContent = 'Share your screen';
+    screenShareDetail.textContent = picker.origin ? `${picker.origin} wants to share` : 'Choose what to share';
+    screenShareScreens.textContent = '';
+    screenShareWindows.textContent = '';
+    screenShareTabs.textContent = '';
+    const sources = Array.isArray(picker.sources) ? picker.sources : [];
+    const tabs = Array.isArray(picker.tabs) ? picker.tabs : [];
+    for (const src of sources) {
+      if (src.type === 'screen') renderPickerSource(screenShareScreens, src, 'screen');
+      else if (src.type === 'window') renderPickerSource(screenShareWindows, src, 'window');
+    }
+    for (const tab of tabs) {
+      renderPickerSource(screenShareTabs, { id: tab.id, name: tab.title || tab.url || 'Tab', tabId: tab.tabId }, 'tab');
+    }
+    screenShareScreens.parentElement.style.display = screenShareScreens.childElementCount ? '' : 'none';
+    screenShareWindows.parentElement.style.display = screenShareWindows.childElementCount ? '' : 'none';
+    screenShareTabs.parentElement.style.display = screenShareTabs.childElementCount ? '' : 'none';
+    screenSharePicker.hidden = false;
+  }
+
+  function hideScreenSharePicker() {
+    screenSharePicker.hidden = true;
+    screenShareRequest = null;
+    screenShareSelected = null;
+  }
+
+  async function confirmScreenShare() {
+    if (!screenShareRequest || !screenShareSelected) return;
+    const id = screenShareRequest.id;
+    const selected = screenShareSelected;
+    const audio = screenShareAudio ? screenShareAudio.checked : false;
+    const choice = {
+      type: selected.type,
+      sourceId: selected.sourceId,
+      sourceName: selected.sourceName,
+      tabId: selected.tabId,
+      audio,
+    };
+    screenShareConfirm.disabled = true;
+    try {
+      await api.displayMediaDecision(id, choice);
+    } catch {
+      showToast('Couldn’t share your screen');
+    }
+    // Keep the picker open in a "sharing" state so the user can stop the share.
+    screenShareTitle.textContent = 'Screen sharing';
+    screenShareDetail.textContent = selected.type === 'tab'
+      ? `Sharing tab: ${selected.sourceName || selected.tabId || 'tab'}`
+      : `Sharing ${selected.type}: ${selected.sourceName || 'screen'}`;
+    screenShareConfirm.hidden = true;
+    screenShareStop.hidden = false;
+    screenShareAudioLabel.hidden = true;
+    screenShareScreens.parentElement.hidden = true;
+    screenShareWindows.parentElement.hidden = true;
+    screenShareTabs.parentElement.hidden = true;
+    screenShareSelected = { ...selected, sharing: true };
+  }
+
+  async function cancelScreenShare() {
+    // Only cancel while the picker is in the initial state; once sharing is
+    // active, the cancel button is disabled and only "Stop sharing" is offered.
+    if (!screenShareRequest || (screenShareSelected && screenShareSelected.sharing)) {
+      hideScreenSharePicker();
+      return;
+    }
+    const id = screenShareRequest.id;
+    try {
+      await api.displayMediaDecision(id, null);
+    } catch { /* ignore */ }
+    hideScreenSharePicker();
+  }
+
+  if (screenShareCancel) screenShareCancel.addEventListener('click', () => { cancelScreenShare(); });
+  if (screenShareConfirm) screenShareConfirm.addEventListener('click', () => { confirmScreenShare(); });
+  if (screenShareStop) screenShareStop.addEventListener('click', async () => {
+    try { await api.stopScreenShare(); } catch { /* ignore */ }
+    hideScreenSharePicker();
+  });
 
   async function syncPageOverlay() {
     if (isDemo) return;
@@ -3013,6 +3174,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       async setOverlay() { return null; },
       async permissionDecision() { return true; },
       async dangerDecision() { return true; },
+      async displayMediaDecision() { return true; },
+      async stopScreenShare() { return true; },
       async captureThumbnail() { return null; },
       async suggest(text) {
         const q = String(text || '').trim();
@@ -3148,6 +3311,10 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       releaseOmniboxFocus();
     } else if (message.type === 'ui:permission-prompt') {
       showPermissionPrompt(message.prompt || null);
+    } else if (message.type === 'ui:display-media-picker') {
+      showScreenSharePicker(message.picker || null);
+    } else if (message.type === 'ui:screen-share-stopped') {
+      hideScreenSharePicker();
     } else if (message.type === 'ui:danger-prompt') {
       showDangerPrompt(message.prompt || null);
     } else if (message.type === 'ui:clear-data-open') {

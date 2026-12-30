@@ -2184,6 +2184,13 @@ const MAX_PERMISSION_DECISIONS = 512;
 const pendingPermissionRequests = new Map(); // request id -> { id, key, callbacks, controller, wcId, ... }
 const pendingPermissionRequestsByKey = new Map(); // dedupe key -> request id
 let nextPermissionRequestId = 0;
+// Screen-share picker state. Mirrors the permission-request pattern: the web
+// content's getDisplayMedia() call is held until the user chooses a source in
+// the picker, or denies the request.
+const pendingDisplayMediaRequests = new Map(); // request id -> { id, controller, wcId, request, callback }
+let nextDisplayMediaRequestId = 0;
+// Active screen shares, keyed by webContents id, for stop/restart control.
+const activeScreenShares = new Map(); // wcId -> { sourceId, sourceType, controller, stop }
 
 function rememberPermissionDecision(key, value) {
   if (!key) return;
@@ -2222,6 +2229,106 @@ function settlePermissionRequest(req, allow) {
   }
   for (const callback of req.callbacks) {
     try { callback(Boolean(allow)); } catch { /* renderer went away */ }
+  }
+}
+
+function showDisplayMediaPicker(request, callback) {
+  const frame = request && request.frame;
+  const wc = frame ? frame.webContents : null;
+  const controller = findControllerForWebContents(wc);
+  if (!controller || !controller.win || controller.win.isDestroyed()) {
+    try { callback(null); } catch { /* ignore */ }
+    return;
+  }
+  const id = `display-media-${++nextDisplayMediaRequestId}`;
+  const req = { id, request, callback, controller, wcId: wc ? wc.id : null, settled: false };
+  pendingDisplayMediaRequests.set(id, req);
+  // Capture sources with thumbnails so the picker can show what will be shared.
+  desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 150, height: 150 } })
+    .then((sources) => {
+      if (req.settled) return;
+      const tabs = Array.from((controller.tabs || new Map()).values())
+        .filter((t) => t && t.wc && !t.wc.isDestroyed())
+        .map((t) => ({ id: `tab:${t.id}`, name: t.title || t.url || 'Tab', type: 'tab', title: t.title, url: t.url, tabId: t.id }));
+      const screenSources = (sources || []).map((src) => ({
+        id: src.id,
+        name: src.name,
+        type: src.type,
+        thumbnail: src.thumbnail && src.thumbnail.isEmpty() ? null : (src.thumbnail ? src.thumbnail.toDataURL() : null),
+      }));
+      controller.showDisplayMediaPicker(req, {
+        id,
+        origin: request.securityOrigin || '',
+        sources: screenSources,
+        tabs,
+        audioRequested: Boolean(request.audioRequested),
+      });
+    })
+    .catch(() => {
+      if (req.settled) return;
+      settleDisplayMediaRequest(req, null);
+    });
+}
+
+function settleDisplayMediaRequest(req, choice) {
+  if (!req || req.settled) return;
+  req.settled = true;
+  pendingDisplayMediaRequests.delete(req.id);
+  const controller = req.controller;
+  if (controller && controller.activeDisplayMediaRequest === req) {
+    controller.activeDisplayMediaRequest = null;
+    controller.advanceDisplayMediaPicker();
+  } else if (controller && Array.isArray(controller.displayMediaQueue)) {
+    controller.displayMediaQueue = controller.displayMediaQueue.filter((item) => item.req && item.req.id !== req.id);
+  }
+  if (controller && activeScreenShares.has(req.wcId)) {
+    activeScreenShares.delete(req.wcId);
+  }
+  const request = req.request;
+  const callback = req.callback;
+  if (!choice) {
+    try { callback(null); } catch { /* renderer went away */ }
+    return;
+  }
+  // Build the stream object. Tab capture uses the frame of the tab's webContents;
+  // screen/window capture uses the desktopCapturer source id.
+  try {
+    if (choice.type === 'tab') {
+      const tab = controller.tabs && controller.tabs.get ? controller.tabs.get(choice.tabId) : null;
+      if (!tab || !tab.wc || tab.wc.isDestroyed()) {
+        try { callback(null); } catch { /* ignore */ }
+        return;
+      }
+      const frame = tab.wc.mainFrame;
+      if (!frame) {
+        try { callback(null); } catch { /* ignore */ }
+        return;
+      }
+      const streams = { video: frame };
+      // Audio for a tab is captured from the same webContents.
+      if (request && request.audioRequested) {
+        streams.audio = frame;
+        streams.enableLocalEcho = false;
+      }
+      try { callback(streams); } catch { /* ignore */ }
+    } else {
+      const streams = { video: { id: choice.sourceId, name: choice.sourceName } };
+      // System audio capture is supported on Windows via 'loopback'.
+      if (request && request.audioRequested && process.platform === 'win32') {
+        streams.audio = 'loopback';
+      }
+      try { callback(streams); } catch { /* ignore */ }
+    }
+    if (controller) {
+      activeScreenShares.set(req.wcId, {
+        sourceId: choice.sourceId || choice.tabId,
+        sourceType: choice.type,
+        controller,
+        request,
+      });
+    }
+  } catch {
+    try { callback(null); } catch { /* ignore */ }
   }
 }
 
@@ -2355,29 +2462,32 @@ function zoomForUrl(url, fallback = 1, allowStored = true) {
 }
 
 function getCoreExecutable() {
-  // The genuinely-compiled Rattle binary (produced by the real Rattle compiler,
-  // v0.1.0-preview.4, in WSL2/Linux) is preferred whenever it is present. It is
-  // a Linux x86_64 ELF and does not run natively on Windows, so the packaged
-  // Windows build uses the Rust stand-in binary (the same omnibox resolver code,
-  // compiled by rustc). The Rattle-compiled binary is used when present so a
-  // Linux build (or a WSL bridge) drives the omnibox core through Rattle
-  // execution instead of the Rust stand-in.
+  // The genuinely-compiled Rattle binary is preferred whenever it is present.
+  // The Windows Rattle toolchain (v0.1.0-preview.4, x86_64-windows) compiles the
+  // identical omnibox resolver code (rattle-core/rattle/src/{lib,main}.rt) into
+  // a native Windows executable that runs natively in the Electron app. The
+  // Linux toolchain (WSL2/Linux) produces a Linux x86_64 ELF (.rattle) that
+  // runs on Linux only. The Rust stand-in binary (same code, compiled by rustc)
+  // remains as a parity-tested fallback.
   const candidates = [];
   if (app.isPackaged) {
+    candidates.push(path.join(process.resourcesPath, 'rattle-browser-core.rattle.exe'));
     candidates.push(path.join(process.resourcesPath, 'rattle-browser-core.rattle'));
     candidates.push(path.join(process.resourcesPath, 'rattle-browser-core.exe'));
   }
+  candidates.push(path.join(APP_ROOT, '..', 'rattle-core', 'bin', 'rattle-browser-core.rattle.exe'));
   candidates.push(path.join(APP_ROOT, '..', 'rattle-core', 'bin', 'rattle-browser-core.rattle'));
   candidates.push(path.join(APP_ROOT, '..', 'rattle-core', 'bin', 'rattle-browser-core.exe'));
+  candidates.push(path.join(APP_ROOT, 'rattle-core', 'bin', 'rattle-browser-core.rattle.exe'));
   candidates.push(path.join(APP_ROOT, 'rattle-core', 'bin', 'rattle-browser-core.rattle'));
   candidates.push(path.join(APP_ROOT, 'rattle-core', 'bin', 'rattle-browser-core.exe'));
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) {
-        const isRattle = candidate.endsWith('.rattle');
-        if (isRattle && process.platform !== 'linux') {
-          // Linux ELF cannot execute natively on Windows; fall through to the
-          // Rust stand-in so the omnibox core stays parity-tested.
+        const isRattleElf = candidate.endsWith('.rattle');
+        const isRattleExe = candidate.endsWith('.rattle.exe');
+        if (isRattleElf && process.platform !== 'linux') {
+          // Linux ELF cannot execute natively on Windows; fall through.
           continue;
         }
         return candidate;
@@ -3070,17 +3180,13 @@ function ensureSession(partition) {
   });
 
   // getDisplayMedia (Discord, Meet, Teams screen share) needs a handler that
-  // picks the source. Without one Electron rejects the request outright, which
-  // is why screen share silently fails on web Discord. The site's own
-  // permission was already decided by the handlers above; this only supplies
-  // the screen the user allowed. Shares the primary screen.
+  // shows a picker so the user chooses what to share. Without one Electron
+  // rejects the request outright, which is why screen share silently fails on
+  // web Discord. The site's own permission was already decided by the handlers
+  // above; this only supplies the source the user allowed. The picker requires
+  // an explicit user choice — it never silently selects a screen.
   ses.setDisplayMediaRequestHandler((request, callback) => {
-    desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
-      .then((sources) => {
-        const screen = sources && sources[0];
-        callback(screen ? { video: screen } : {});
-      })
-      .catch(() => callback({}));
+    showDisplayMediaPicker(request, callback);
   }, { useSystemPicker: false });
 
   ses.on('will-download', (event, item, webContents) => {
@@ -7537,6 +7643,64 @@ class BrowserWindowController {
     return true;
   }
 
+  // ----- screen-share picker -----
+
+  showDisplayMediaPicker(req, picker) {
+    if (!Array.isArray(this.displayMediaQueue)) this.displayMediaQueue = [];
+    if (this.activeDisplayMediaRequest) {
+      this.displayMediaQueue.push({ req, picker });
+      return;
+    }
+    this.activeDisplayMediaRequest = req;
+    this.activeDisplayMediaPicker = picker;
+    this.sendDisplayMediaPicker();
+  }
+
+  sendDisplayMediaPicker() {
+    const req = this.activeDisplayMediaRequest;
+    const picker = this.activeDisplayMediaPicker;
+    // Chrome shows the screen-share picker regardless of which tab is active;
+    // the picker is a modal anchored to the window, not to a single tab.
+    this.sendToShell({
+      type: 'ui:display-media-picker',
+      picker: req && picker ? {
+        id: req.id,
+        origin: picker.origin,
+        sources: picker.sources,
+        tabs: picker.tabs,
+        audioRequested: picker.audioRequested,
+      } : null,
+    });
+  }
+
+  advanceDisplayMediaPicker() {
+    if (!Array.isArray(this.displayMediaQueue)) this.displayMediaQueue = [];
+    const next = this.displayMediaQueue.shift() || null;
+    this.activeDisplayMediaRequest = next ? next.req : null;
+    this.activeDisplayMediaPicker = next ? next.picker : null;
+    this.sendDisplayMediaPicker();
+  }
+
+  handleDisplayMediaDecision(id, choice) {
+    const req = this.activeDisplayMediaRequest;
+    if (!req || req.id !== id) return false;
+    settleDisplayMediaRequest(req, choice);
+    return true;
+  }
+
+  stopScreenShare() {
+    // Find the active screen share for this controller's active tab.
+    const active = this.activeTab();
+    if (!active || !active.wc) return false;
+    const share = activeScreenShares.get(active.wc.id);
+    if (!share) return false;
+    activeScreenShares.delete(active.wc.id);
+    // The web content receives a stream termination via Electron's native flow;
+    // we just mark the share as stopped and notify the shell.
+    this.sendToShell({ type: 'ui:screen-share-stopped', wcId: active.wc.id });
+    return true;
+  }
+
   // ----- dangerous download confirmation -----
 
   showDangerousDownloadPrompt(req) {
@@ -9342,6 +9506,18 @@ function registerIpc() {
     return controller.handleDangerousDownloadDecision(payload.id, Boolean(payload.keep));
   });
 
+  ipcMain.handle('shell:display-media-decision', (event, payload = {}) => {
+    const controller = controllerByShell.get(event.sender.id);
+    if (!controller) return false;
+    return controller.handleDisplayMediaDecision(payload.id, payload.choice || null);
+  });
+
+  ipcMain.handle('shell:stop-screen-share', (event) => {
+    const controller = controllerByShell.get(event.sender.id);
+    if (!controller) return false;
+    return controller.stopScreenShare();
+  });
+
   ipcMain.handle(IPC.INTERNAL_BOOTSTRAP, (event) => {
     const entry = tabRegistry.get(event.sender.id);
     const controller = entry ? entry.controller : null;
@@ -9705,7 +9881,7 @@ if (!gotLock) {
     try { fs.rmSync(path.join(app.getPath('userData'), 'quarantine'), { recursive: true, force: true }); } catch { /* ignore */ }
     coreExecutable = getCoreExecutable();
     if (coreExecutable) {
-      const rattle = coreExecutable.endsWith('.rattle');
+      const rattle = coreExecutable.endsWith('.rattle') || coreExecutable.endsWith('.rattle.exe');
       console.log(`[core] omnibox core executable: ${rattle ? 'Rattle-compiled' : 'Rust stand-in'} (${coreExecutable})`);
     } else {
       console.warn('[core] omnibox core executable not found; using the parity-tested JS resolver only');

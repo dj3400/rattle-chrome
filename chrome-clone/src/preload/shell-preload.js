@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('browserAPI', {
   setOverlay: (open) => ipcRenderer.invoke('shell:overlay', Boolean(open)),
   captureThumbnail: (tabId) => ipcRenderer.invoke('shell:thumbnail', tabId),
   permissionDecision: (id, allow) => ipcRenderer.invoke('shell:permission-decision', { id, allow: Boolean(allow) }),
+  displayMediaDecision: (id, choice) => ipcRenderer.invoke('shell:display-media-decision', { id, choice: choice || null }),
+  stopScreenShare: () => ipcRenderer.invoke('shell:stop-screen-share'),
   dangerDecision: (id, keep) => ipcRenderer.invoke('shell:danger-decision', { id, keep: Boolean(keep) }),
   onState: (callback) => {
     const listener = (_event, state) => callback(state);
