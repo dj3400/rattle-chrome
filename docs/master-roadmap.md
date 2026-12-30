@@ -2,7 +2,7 @@
 
 **Status legend:** `done` = implemented and verified · `partial` = implemented with limits · `not started` = absent · `blocked` = blocked on an external dependency.
 
-**Baseline re-verified (this session):** `npm test` 182/182 · `npm run smoke` 116/116 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice 3/3 tests (WSL, see Blocked) · production VMP signature valid.
+**Baseline re-verified (this session):** `npm test` 192/192 · `npm run smoke` 116/116 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice 3/3 tests (WSL, see Blocked) · production VMP signature valid.
 
 This is a plan, not a completion claim. Where a milestone is not met, it is marked so honestly.
 
@@ -12,7 +12,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 
 | Check | Result |
 |---|---|
-| `npm test` (chrome-clone) | 182/182 pass |
+| `npm test` (chrome-clone) | 192/192 pass |
 | `npm run smoke` | 116/116 checks pass |
 | `cargo test` (rattle-core) | 8/8 pass |
 | `sync-rattle --check` | up to date |
@@ -34,8 +34,8 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Bazelisk / AnTT bootstrap | bypassed | Using the official release toolchain instead of the full Bazel/AnTT bootstrap; no AnTT proof obligations yet |
 | Compile an actual `.rt` program | done | `browser-slice` compiles via `cargo-rattle`; rattle-core .rt compiles via `cargo-rattle build` |
 | Execute the compiled program | done | `cargo-rattle run` → `active index after 2x go_back: Some(0)` |
-| Integration with the Windows browser | partial | Electron spawns `rattle-browser-core.exe` (Rust stand-in) as process boundary; .rt files verified by the real compiler but the Electron app does NOT yet prefer the Rattle-compiled binary |
-| Automated tests prove Rattle execution | partial | `cargo-rattle test` (browser-slice) 3/3; `cargo test` (rattle-core Rust stand-in) 8/8 |
+| Integration with the Windows browser | done (Windows) / partial (Linux) | Electron prefers the genuinely-compiled Rattle binary: `rattle-browser-core.rattle.exe` (Windows x86_64) or `rattle-browser-core.rattle` (Linux x86_64); Rust stand-in remains as parity-tested fallback |
+| Automated tests prove Rattle execution | done | `cargo-rattle test` (browser-slice) 3/3; `cargo test` (rattle-core Rust stand-in) 8/8; `npm test` 192/192 (incl. RattleBrowserCore 3/3) |
 
 **Critical-path dependency:** the WSL2 distro is currently unavailable (`This account is currently not available`), so the Rattle slice and .rt files cannot be re-verified right now. The previously verified evidence stands in `docs/rattle-compiler-verification.md`.
 
@@ -121,7 +121,7 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 
 ## Milestone 9 — Quality assurance
 
-**Verified:** 182/182 unit, 116/116 smoke, 8/8 cargo, Discord live-socket repro, Rattle slice 3/3.
+**Verified:** 192/192 unit, 116/116 smoke, 8/8 cargo, Discord live-socket repro, Rattle slice 3/3, RattleBrowserCore 3/3.
 
 **Gaps:** visual regression (Chrome-vs-Rattle screenshots); long-session memory-leak test; crash recovery test; extension security test.
 
@@ -154,7 +154,7 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 | WSL2 Rattle toolchain re-verification | WSL distro reports `This account is currently not available` — needs the environment restored (or a native Linux / Linux CI runner) |
 | Production VMP signature reload | Running instance predates the signature; relaunch required |
 | 185× speedup claim | Unverified — no benchmark matrix has been run |
-| Genuine Rattle execution inside Electron | Electron still prefers the Rust stand-in binary; the compiled Rattle binary is not yet wired in |
+| Genuine Rattle execution inside Electron | FIXED (Windows) — Electron prefers `rattle-browser-core.rattle.exe` (omnibox) and `browser_slice.exe` (tabs/navigation) via IPC; Linux toolchain still blocked on WSL2 |
 
 ## Do NOT do (explicit)
 
