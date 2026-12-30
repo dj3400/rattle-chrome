@@ -65,12 +65,12 @@ one response per line:
 | `bookmark_remove <url>` | `ok` or `missing` (URL not present) |
 | `bookmark_has <url>` | `true` or `false` |
 | `bookmark_count` | `<n>` |
-| `bookmark_list` | `<url>|<title>;<url>|<title>;...` (best-effort session mirror) |
+| `bookmark_list` | `<url>|<title>;<url>|<title>;...` |
 | `history_record <url> <title>` | `ok` or `seen` (URL already recorded — visit counter incremented) |
 | `history_has <url>` | `true` or `false` |
 | `history_visits <url>` | `<n>` |
 | `history_count` | `<n>` |
-| `history_list` | `<url>|<title>|<visits>;<url>|<title>|<visits>;...` (best-effort session mirror) |
+| `history_list` | `<url>|<title>|<visits>;<url>|<title>|<visits>;...` |
 | `history_clear` | `ok` |
 | `quit` | (exits) |
 
@@ -79,18 +79,18 @@ Run with: `browser_slice.exe ipc` (stdin/stdout protocol) or no arguments
 
 ## Integration status (Milestone 2)
 
-The slice is wired into the Electron main process as a parallel in-session mirror of
-the Tab/Browser state transitions (tab creation, active-tab selection, tab destruction,
-navigation, loading-state finalization, back/forward stepping), the session-scoped bookmark
-state (add/remove/has/count/list) and the session-scoped browsing-history state
-(record/has/visits/count/list/clear). The Electron app spawns the Rattle-compiled
-binary and sends commands via stdin; the binary tracks the state independently of
-the JS tab/navigation/bookmark logic. The Electron main process also performs a
-debounced read-back (`state` plus per-tab `tab_state` for the active tab) after
-state transitions and logs loudly when the Rattle mirror diverges from the JS
-state. The JS fallback remains for operations
-the Rattle binary cannot cover (e.g. pinning, tab groups, and the persisted bookmark
-store — sync, tombstones, indexes).
+The slice is the authority for tab identity/existence, per-window activation
+(including close-successor selection), navigation stacks, titles, and the
+bookmark/history sets. The Electron app spawns the Rattle-compiled binary,
+issues commands via stdin, and applies the state-line replies (views and the
+`store.json` file are adapters consuming that state). A debounced counts
+tripwire warns loudly if the core and the persisted projection diverge.
+Ownership is proven behaviourally by `chrome-clone/test-output/probe-ownership.mjs`
+(scripted fake core: ids from 1000000, divergent close successor — JS follows
+both). JS keeps only adapter state the core does not model (WebContentsView
+geometry, zoom, find, mute, pinning, tab groups, presentation order) and the
+persisted projection files (sync metadata, tombstones, indexes). Without the
+binary the app degrades loudly (`[core] RATTLE UNAVAILABLE`).
 
 The binary is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows)
 and committed at `browser-slice/bin/browser_slice.exe`.
@@ -115,6 +115,6 @@ Evidence (this session):
   `state` → `active=none tabs=0 index=none loading=false`.
 - Tests: `npm test` → 195/195; `npm run smoke` → 117/117.
 
-The slice tracks navigation/tab, bookmark and browsing-history state transitions as
-a parallel in-session mirror; JS remains the runtime authority for rendering and
-persistence, and Chromium owns rendering and network.
+The slice owns navigation/tab, bookmark and browsing-history state; the Electron
+main process consumes its replies, Chromium renders and fetches, and the JS store
+persists the projection to disk.

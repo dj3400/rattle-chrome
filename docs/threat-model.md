@@ -114,9 +114,12 @@ user-configurable per-extension permission policy.
   The binary is a separate process; the main process never trusts its output
   beyond what is parsed defensively (missing tabs → "missing", malformed lines
   → parse failure → no crash).
-- The Rattle mirror is **not** the authority for rendering or persistence — JS
-  remains that authority. The mirror is a verified parallel record: a divergence
-  is logged loudly (`[core] Rattle mirror mismatch — …`) but never blocks the UI.
+- The Rattle core **is** the authority for tab/navigation/bookmark/history
+  state; JS consumes its replies and renders/persists from them. A counts
+  tripwire (`[core] Rattle tripwire — …`) warns loudly if core and persisted
+  projection diverge, but never blocks the UI. Without the binary the app
+  degrades loudly (`[core] RATTLE UNAVAILABLE …`) to JS fallback ids —
+  visible in logs, never silent.
 
 ## Known limitations (honest)
 
@@ -127,8 +130,8 @@ user-configurable per-extension permission policy.
 - **No CRX signature verification.** Extension integrity is not cryptographically
   verified at install time.
 - **No full threat-model verification suite.** The boundaries above are
-  documented; the automated tests cover permissions, downloads, vault, mirror
-  parity and smoke flows — not an exhaustive fuzz/malformed-input matrix.
+  documented; the automated tests cover permissions, downloads, vault, core
+  ownership/parity and smoke flows — not an exhaustive fuzz/malformed-input matrix.
 - **Unencrypted vault fallback.** If `safeStorage` is unavailable the vault
   degrades to an unencrypted envelope with a UI warning.
 - **Silent permission defaults** are a Chrome-parity choice (fullscreen,
@@ -137,10 +140,11 @@ user-configurable per-extension permission policy.
 
 ## Reproducible checks
 
-- `npm test` — 196/196 (unit + integration)
+- `npm test` — 205/205 (unit + integration)
 - `npm run smoke` — 118/118 (end-to-end flows)
-- `node --test test/rattle-browser-core.test.js` — 7/7 (Rattle IPC parity)
-- Live mirror probe — 0 mismatches (`[core] Rattle mirror mismatch —` absent)
+- `node --test test/rattle-browser-core.test.js` — 16/16 (Rattle IPC parity)
+- Ownership probe (scripted fake core) — 17/17: JS tab ids come from the core pool and JS activates the core-named close successor
+- Live web-compat probe against the real binary — Wikipedia/Mozilla/GitHub/YouTube load
 
 ## Non-goals
 
