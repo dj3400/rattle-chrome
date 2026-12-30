@@ -50,7 +50,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Subsystem | Owner now | Target owner | Status |
 |---|---|---|---|
 | Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — Electron prefers the Rattle-compiled binary (`rattle-browser-core.rattle.exe` on Windows, `.rattle` on Linux); Rust stand-in remains as parity-tested fallback |
-| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle tracks a parallel in-session mirror of Tab/Browser state transitions (create/activate/close/navigate/finish_load/go_back/go_forward) via IPC; the main process performs a debounced read-back (`state`) after transitions and logs loudly when the mirror diverges from the JS state; JS remains the runtime authority for rendering and persistence |
+| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle tracks a parallel in-session mirror of Tab/Browser state transitions (create/activate/close/navigate/finish_load/go_back/go_forward) via IPC; tab ids are globally unique across windows so the shared binary is unambiguous; the main process performs a debounced read-back (`state`) after transitions and logs loudly when the mirror diverges from the JS state; JS remains the runtime authority for rendering and persistence |
 | Profiles / sessions | JS store (`profile.json`) + Electron partitions | Rattle core | not started |
 | Bookmarks | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle tracks a parallel in-session mirror of bookmark transitions (add/remove/has/count/list) via IPC; JS store remains the persistence/sync/rendering authority (tombstones, sync, indexes) |
 | History | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle tracks a parallel in-session mirror of browsing-history transitions (record/has/visits/count/list/clear, deduped by URL with visit counter) via IPC; JS store remains the persistence/sync/rendering authority (indexes, media engagement, cap 5000) |
@@ -83,7 +83,11 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 
 **Verified (prior passes):** Google first wall 756 ms / load 396 ms; YouTube 2.83 s / 1.03 s; Netflix 2.17 s / 15 ms mainLag; shell rAF gaps 0. Old caches cleared; memory caps enforced.
 
-**Measured (this session, dev build, 3 runs, median):**
+**Measured (this session, source build, fresh profile, 8 processes):** startup 222 ms (spawn → shell ready) · tab activation 28–32 ms (median ~30 ms) · navigation settle 9–13 ms (IPC p95 2–3 ms) · long tasks 0 · memory 585 MB · no errors.
+
+**Measured (this session, production dist build — the stale Dec 28 package, not the current source, 3 runs, median):** startup shellAt 192 ms · shellReadyAt 237 ms · tabTargetAt 402 ms · tabReadyAt 518 ms.
+
+**Measured (prior passes, dev build, 3 runs, median):**
 
 | Metric | Chrome | Rattle Chrome (dev) |
 |---|---|---|

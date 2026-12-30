@@ -2254,18 +2254,24 @@ async function verifyRattleMirror(controller) {
   const raw = await browserCore.state();
   const parsed = browserCore.parseState(raw);
   const active = typeof controller.activeTab === 'function' ? controller.activeTab() : null;
-  const jsTabs = controller.tabs ? controller.tabs.size : 0;
-  const jsActiveId = active && active.id ? Number(String(active.id).replace(/^t/, '')) : null;
+  // The Rattle binary is a single shared in-session mirror across all windows,
+  // so the expected tab count is the sum across controllers. The active-tab
+  // comparison is only meaningful in the single-window case: with multiple
+  // windows the binary tracks whichever window activated last.
+  const jsTabs = [...controllers].reduce((sum, c) => sum + (c.tabs ? c.tabs.size : 0), 0);
   const mismatches = [];
   if (parsed.tabs !== jsTabs) mismatches.push(`tabs rattle=${parsed.tabs} js=${jsTabs}`);
-  if (jsActiveId != null && parsed.active != null && parsed.active !== jsActiveId) {
-    mismatches.push(`active rattle=${parsed.active} js=${active ? active.id : 'none'}`);
-  }
-  if (!mismatches.length && active) {
-    // Only compare loading when tabs and active match — otherwise the reading
-    // is meaningless and transient.
-    if (parsed.loading !== Boolean(active.isLoading)) {
-      mismatches.push(`loading rattle=${parsed.loading} js=${Boolean(active.isLoading)}`);
+  if (controllers.size === 1) {
+    const jsActiveId = active && active.id ? Number(String(active.id).replace(/^t/, '')) : null;
+    if (jsActiveId != null && parsed.active != null && parsed.active !== jsActiveId) {
+      mismatches.push(`active rattle=${parsed.active} js=${active ? active.id : 'none'}`);
+    }
+    if (!mismatches.length && active) {
+      // Only compare loading when tabs and active match — otherwise the reading
+      // is meaningless and transient.
+      if (parsed.loading !== Boolean(active.isLoading)) {
+        mismatches.push(`loading rattle=${parsed.loading} js=${Boolean(active.isLoading)}`);
+      }
     }
   }
   if (mismatches.length) {
@@ -2588,6 +2594,11 @@ function getBrowserCoreExecutable() {
 
 let coreExecutable = null;
 let browserCore = null;
+// Tab ids are unique across all windows in the session: the Rattle browser-slice
+// binary tracks a single shared in-session mirror, so per-window ids (t1, t2, ...)
+// would collide and make the mirror ambiguous. Ids are never persisted — session
+// restore recreates tabs with fresh ids — so a global counter is safe.
+let nextTabId = 0;
 const coreMismatchInputs = new Set();
 const coreResolveCache = new Map(); // bounded cache of resolved inputs (including failures)
 const coreVerifyInFlight = new Set();
@@ -4880,7 +4891,6 @@ class BrowserWindowController {
     this.tabGroups = new Map();
     this.tabGroupSeq = 0;
     this.activeTabId = null;
-    this.tabSeq = 0;
     this.closedTabs = [];
     this.closedTabsLoaded = false;
     this.restorableSession = null;
@@ -5517,7 +5527,7 @@ class BrowserWindowController {
       blockAudibleAutoplay = false,
     } = options;
 
-    const id = `t${++this.tabSeq}`;
+    const id = `t${++nextTabId}`;
     const target = normalizeForLoad(url);
     if (!fromSession && !this.incognito && /^https?:\/\//i.test(target)) preconnectForUrl(target);
     // Restored tabs are lazy/discarded, so the page never fires
