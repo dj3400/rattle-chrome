@@ -9,6 +9,8 @@
   const headingEl = $('bmHeading');
   const searchInput = $('bmSearch');
   const addBtn = $('bmAddBtn');
+  const importBtn = $('bmImportBtn');
+  const exportBtn = $('bmExportBtn');
   const modal = $('bmModal');
   const modalTitle = $('bmModalTitle');
   const form = $('bmForm');
@@ -316,6 +318,16 @@
     button.addEventListener('click', () => selectFolder(button.dataset.folder));
   }
   addBtn.addEventListener('click', () => openModal());
+  async function runTransfer(action) {
+    const updated = await bridge.action(action, {});
+    if (!updated) return;
+    data = updated;
+    render();
+    const feedback = updated.actionError || (updated.actionResult && updated.actionResult.message);
+    if (feedback) summaryEl.textContent = feedback;
+  }
+  importBtn.addEventListener('click', () => runTransfer('bookmarks.import'));
+  exportBtn.addEventListener('click', () => runTransfer('bookmarks.export'));
   cancelBtn.addEventListener('click', closeModal);
   modal.addEventListener('mousedown', (event) => {
     if (event.target === modal) closeModal();

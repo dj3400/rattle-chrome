@@ -25,6 +25,7 @@ const https = require('node:https');
 const { execFile, execFileSync } = require('node:child_process');
 
 const { Store } = require('./store');
+const { buildBookmarksHtml, parseBookmarksHtml } = require('./bookmarks-transfer');
 const urlTools = require('../shared/url');
 const calculator = require('../shared/calculator');
 const { rankLocalSuggestions } = require('../shared/omnibox');
@@ -8660,6 +8661,62 @@ class BrowserWindowController {
         }
         store.addBookmark(payload);
         if (!this.incognito) ensureSiteFavicon(payload && payload.url);
+        break;
+      }
+      case 'bookmarks.export': {
+        try {
+          const bookmarks = store.data.bookmarks || [];
+          const result = await dialog.showSaveDialog(this.win, {
+            title: 'Export bookmarks',
+            defaultPath: path.join(app.getPath('downloads'), 'bookmarks.html'),
+            filters: [{ name: 'HTML bookmarks', extensions: ['html'] }],
+          });
+          if (result.canceled || !result.filePath) {
+            actionResult = { exported: false, message: 'Export cancelled.' };
+            break;
+          }
+          fs.writeFileSync(result.filePath, buildBookmarksHtml(bookmarks), 'utf8');
+          actionResult = {
+            exported: true,
+            count: bookmarks.length,
+            filePath: result.filePath,
+            message: `Exported ${bookmarks.length} bookmark${bookmarks.length === 1 ? '' : 's'} to ${path.basename(result.filePath)}.`,
+          };
+        } catch (error) {
+          actionError = error && error.message ? error.message : 'Could not export bookmarks.';
+        }
+        break;
+      }
+      case 'bookmarks.import': {
+        try {
+          const result = await dialog.showOpenDialog(this.win, {
+            title: 'Import bookmarks',
+            properties: ['openFile'],
+            filters: [{ name: 'HTML bookmarks', extensions: ['html', 'htm'] }],
+          });
+          if (result.canceled || !result.filePaths.length) {
+            actionResult = { imported: 0, message: 'Import cancelled.' };
+            break;
+          }
+          const entries = parseBookmarksHtml(fs.readFileSync(result.filePaths[0], 'utf8'));
+          const added = store.importBookmarks(entries);
+          if (rattleRunning() && entries.length) {
+            // Core owns the set: replay every parsed entry (idempotent).
+            await Promise.allSettled(entries.map((entry) => browserCore.addBookmark(entry.url, entry.title)));
+          }
+          if (!this.incognito) {
+            for (const entry of entries) ensureSiteFavicon(entry.url);
+          }
+          actionResult = {
+            imported: added,
+            skipped: entries.length - added,
+            message: added
+              ? `Imported ${added} bookmark${added === 1 ? '' : 's'}${entries.length - added ? ` (${entries.length - added} skipped as duplicates)` : ''}.`
+              : 'No new bookmarks imported (all duplicates or empty file).',
+          };
+        } catch (error) {
+          actionError = error && error.message ? error.message : 'Could not import bookmarks.';
+        }
         break;
       }
       case 'account.refresh': {

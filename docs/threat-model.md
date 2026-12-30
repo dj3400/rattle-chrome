@@ -140,7 +140,7 @@ user-configurable per-extension permission policy.
 
 ## Reproducible checks
 
-- `npm test` — 205/205 (unit + integration)
+- `npm test` — 211/211 (unit + integration)
 - `npm run smoke` — 118/118 (end-to-end flows)
 - `node --test test/rattle-browser-core.test.js` — 16/16 (Rattle IPC parity)
 - Ownership probe (scripted fake core) — 17/17: JS tab ids come from the core pool and JS activates the core-named close successor
