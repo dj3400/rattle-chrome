@@ -2234,6 +2234,45 @@ function findControllerAndTabForFrame(frame) {
   return { controller: null, tab: null };
 }
 
+// ----- Rattle mirror read-back -----
+
+// Debounced read-back: after a state transition the main process asks the
+// Rattle-compiled browser-slice binary for its tracked state and compares it
+// against the JS state. The Rattle binary is the in-session mirror; JS remains
+// the runtime authority. A mismatch is logged loudly but never blocks the UI.
+function scheduleRattleMirrorCheck(controller) {
+  if (!browserCore || !browserCore.isRunning() || !controller) return;
+  if (controller._rattleMirrorCheckTimer) clearTimeout(controller._rattleMirrorCheckTimer);
+  controller._rattleMirrorCheckTimer = setTimeout(() => {
+    controller._rattleMirrorCheckTimer = null;
+    verifyRattleMirror(controller).catch(() => { /* never blocks the UI */ });
+  }, 250);
+}
+
+async function verifyRattleMirror(controller) {
+  if (!browserCore || !browserCore.isRunning() || !controller) return;
+  const raw = await browserCore.state();
+  const parsed = browserCore.parseState(raw);
+  const active = typeof controller.activeTab === 'function' ? controller.activeTab() : null;
+  const jsTabs = controller.tabs ? controller.tabs.size : 0;
+  const jsActiveId = active && active.id ? Number(String(active.id).replace(/^t/, '')) : null;
+  const mismatches = [];
+  if (parsed.tabs !== jsTabs) mismatches.push(`tabs rattle=${parsed.tabs} js=${jsTabs}`);
+  if (jsActiveId != null && parsed.active != null && parsed.active !== jsActiveId) {
+    mismatches.push(`active rattle=${parsed.active} js=${active ? active.id : 'none'}`);
+  }
+  if (!mismatches.length && active) {
+    // Only compare loading when tabs and active match — otherwise the reading
+    // is meaningless and transient.
+    if (parsed.loading !== Boolean(active.isLoading)) {
+      mismatches.push(`loading rattle=${parsed.loading} js=${Boolean(active.isLoading)}`);
+    }
+  }
+  if (mismatches.length) {
+    console.warn('[core] Rattle mirror mismatch —', mismatches.join('; '));
+  }
+}
+
 function settlePermissionRequest(req, allow) {
   if (!req || !pendingPermissionRequests.has(req.id)) return;
   pendingPermissionRequests.delete(req.id);
@@ -5448,6 +5487,7 @@ class BrowserWindowController {
     try {
       browserCore.send(safe).catch(() => { /* logged by the class */ });
     } catch { /* ignore */ }
+    scheduleRattleMirrorCheck(this);
   }
 
   tabAt(index) {
@@ -6007,6 +6047,7 @@ class BrowserWindowController {
     const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
+    this._trackInRattle(`close ${String(id).replace(/^t/, '')}`);
     this.pruneEmptyGroups();
     removeExtensionTabMapping(tab);
     extensionInsertedCss.delete(extTabId);
@@ -6289,6 +6330,7 @@ class BrowserWindowController {
     const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
+    this._trackInRattle(`close ${String(id).replace(/^t/, '')}`);
     this.pruneEmptyGroups();
     removeExtensionTabMapping(tab);
     extensionInsertedCss.delete(extTabId);

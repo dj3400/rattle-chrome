@@ -245,6 +245,15 @@ impl Browser {
         }
     }
 
+    fn close_tab(&mut self, id: u32) -> bool {
+        let before = self.tabs.len();
+        self.tabs.retain(|t| t.id != id);
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        self.tabs.len() != before
+    }
+
     fn active_is_loading(&self) -> bool {
         if let Some(id) = self.active {
             if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
@@ -353,6 +362,15 @@ fn run_ipc() {
             "go_forward" => {
                 b.go_forward_active();
                 let _ = writeln!(out, "ok");
+            }
+            "close" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                let removed = b.close_tab(id);
+                if removed {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
             }
             "state" => {
                 let _ = writeln!(out, "{}", b.state_string());
@@ -503,6 +521,18 @@ fn history_record_dedups_by_url() {
     assert!(b.history.has("https://example.com/"));
     assert!(b.history.visits("https://example.com/") == 2);
     assert!(b.history.count() == 1);
+}
+
+#[test]
+fn close_tab_removes_and_clears_active() {
+    let mut b = Browser::new();
+    b.create_tab(1, String::from("Tab 1"));
+    b.create_tab(2, String::from("Tab 2"));
+    b.activate(1);
+    assert!(b.close_tab(1));
+    assert!(!b.close_tab(1));
+    assert!(b.tabs.len() == 1);
+    assert!(b.active_id() == None);
 }
 
 #[test]

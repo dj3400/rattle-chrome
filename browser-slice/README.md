@@ -6,7 +6,8 @@ Implements (in Rattle, via the genuine Rattle compiler `cargo-rattle`):
 
 - `Tab` records: id, title, loading state, navigation history and the
   back/forward cursor index.
-- `Browser`: tab creation, active-tab selection, navigation of the active
+- `Browser`: tab creation, active-tab selection, tab destruction (the active
+  tab is cleared when its owning tab is removed), navigation of the active
   tab, loading-state finalization, and back/forward stepping for the
   active tab.
 - `Bookmarks`: session-scoped in-memory bookmark state — add (idempotent
@@ -31,8 +32,8 @@ finishes loading, then steps back twice, and prints the resulting active
 tab index.
 
 Tests (`cargo-rattle test`, Linux/WSL toolchain): `two_tabs_are_created`,
-`go_back_step_and_forward`, `active_tab_is_tracked`, `bookmark_add_is_idempotent`,
-`bookmark_remove_reports_missing`, `bookmark_list_joins_entries`,
+`go_back_step_and_forward`, `active_tab_is_tracked`, `close_tab_removes_and_clears_active`,
+`bookmark_add_is_idempotent`, `bookmark_remove_reports_missing`, `bookmark_list_joins_entries`,
 `history_record_dedups_by_url`, `history_list_and_clear`.
 Note: `cargo-rattle test` is not available from the Windows package (it only works
 inside a Bazel module), so on Windows the Rattle binary is exercised through the
@@ -53,6 +54,7 @@ one response per line:
 | `finish_load` | `ok` |
 | `go_back` | `ok` |
 | `go_forward` | `ok` |
+| `close <id>` | `ok` or `missing` (tab not present) |
 | `state` | `active=<id> tabs=<n> index=<i> loading=<bool>` |
 | `bookmark_add <url> <title>` | `ok` or `exists` (URL already present) |
 | `bookmark_remove <url>` | `ok` or `missing` (URL not present) |
@@ -73,14 +75,16 @@ Run with: `browser_slice.exe ipc` (stdin/stdout protocol) or no arguments
 ## Integration status (Milestone 2)
 
 The slice is wired into the Electron main process as a parallel in-session mirror of
-the Tab/Browser state transitions (tab creation, active-tab selection, navigation,
-loading-state finalization, back/forward stepping), the session-scoped bookmark
+the Tab/Browser state transitions (tab creation, active-tab selection, tab destruction,
+navigation, loading-state finalization, back/forward stepping), the session-scoped bookmark
 state (add/remove/has/count/list) and the session-scoped browsing-history state
 (record/has/visits/count/list/clear). The Electron app spawns the Rattle-compiled
 binary and sends commands via stdin; the binary tracks the state independently of
-the JS tab/navigation/bookmark logic. The JS fallback remains for operations the
-Rattle binary cannot cover (e.g. closing tabs, pinning, tab groups, and the
-persisted bookmark store — sync, tombstones, indexes).
+the JS tab/navigation/bookmark logic. The Electron main process also performs a
+debounced read-back (`state`) after state transitions and logs loudly when the
+Rattle mirror diverges from the JS state. The JS fallback remains for operations
+the Rattle binary cannot cover (e.g. pinning, tab groups, and the persisted bookmark
+store — sync, tombstones, indexes).
 
 The binary is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows)
 and committed at `browser-slice/bin/browser_slice.exe`.
@@ -97,7 +101,9 @@ Evidence (this session):
   re-record → `seen`; `history_has` → `true`; `history_visits` → `2`; `history_count` → `2`;
   `history_list` → `https://example.com/|Example Updated|2;https://example.com/b|B|1`;
   `history_clear` → `ok`; `history_count` → `0`.
-- Tests: `npm test` → 194/194; `npm run smoke` → 116/116.
+- IPC evidence (this session): `close 1` → `ok`; repeat `close 1` → `missing`;
+  `state` → `active=none tabs=0 index=none loading=false`.
+- Tests: `npm test` → 195/195; `npm run smoke` → 117/117.
 
 The slice tracks navigation/tab, bookmark and browsing-history state transitions as
 a parallel in-session mirror; JS remains the runtime authority for rendering and

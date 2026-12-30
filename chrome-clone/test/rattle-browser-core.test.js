@@ -93,6 +93,34 @@ test('RattleBrowserCore bookmarks round-trip through the binary', { skip: !HAVE_
   }
 });
 
+test('RattleBrowserCore closes tabs through the binary', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
+  const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
+  core.start();
+  try {
+    await core.createTab(1, 'Tab One');
+    await core.createTab(2, 'Tab Two');
+    await core.activateTab(1);
+    let parsed = core.parseState(await core.state());
+    assert.equal(parsed.tabs, 2);
+    assert.equal(parsed.active, 1);
+    const removed = await core.closeTab(1);
+    assert.equal(removed, 'ok');
+    // The mirror cleared the active tab when it was removed.
+    parsed = core.parseState(await core.state());
+    assert.equal(parsed.tabs, 1);
+    assert.equal(parsed.active, null);
+    // Closing an unknown tab reports "missing".
+    const missing = await core.closeTab(1);
+    assert.equal(missing, 'missing');
+    // The remaining tab can still be activated.
+    await core.activateTab(2);
+    parsed = core.parseState(await core.state());
+    assert.equal(parsed.active, 2);
+  } finally {
+    await core.quit();
+  }
+});
+
 test('RattleBrowserCore history round-trip through the binary', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
   const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
   core.start();

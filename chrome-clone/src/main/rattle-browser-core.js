@@ -18,6 +18,7 @@
 //   finish_load          -> ok
 //   go_back              -> ok
 //   go_forward           -> ok
+//   close <id>           -> ok | missing
 //   state                -> active=<id> tabs=<n> index=<i> loading=<bool>
 //   bookmark_add <url> <title> -> ok | exists
 //   bookmark_remove <url>      -> ok | missing
@@ -137,6 +138,10 @@ class RattleBrowserCore {
 
   async goForward() {
     return this.send('go_forward');
+  }
+
+  async closeTab(id) {
+    return this.send(`close ${id}`);
   }
 
   async state() {
