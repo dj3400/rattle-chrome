@@ -2279,23 +2279,35 @@ async function verifyRattleMirror(controller) {
       mismatches.push(`active rattle=${parsed.active} js=${active ? active.id : 'none'}`);
     }
     // Per-tab navigation state is compared against the binary's own record of
-    // the active tab — the binary is the in-session mirror for navigation, so
-    // a divergence here is a real drift between the two authorities.
-    if (!mismatches.length && active && jsActiveId != null) {
-      const navRaw = await browserCore.tabState(jsActiveId);
-      const nav = browserCore.parseTabState(navRaw);
-      if (!nav) {
-        mismatches.push(`tab_state missing for active tab (${active.id})`);
-      } else {
-        if (process.env.RATTLE_DEBUG_MIRROR) console.log('[mirror-debug] active=', active.id, 'nav=', JSON.stringify(nav), 'jsLoading=', active.isLoading, 'jsCanBack=', active.canGoBack, 'jsCanForward=', active.canGoForward);
-        if (nav.canBack !== Boolean(active.canGoBack)) {
-          mismatches.push(`canBack rattle=${nav.canBack} js=${Boolean(active.canGoBack)}`);
-        }
-        if (nav.canForward !== Boolean(active.canGoForward)) {
-          mismatches.push(`canForward rattle=${nav.canForward} js=${Boolean(active.canGoForward)}`);
-        }
-        if (nav.loading !== Boolean(active.isLoading)) {
-          mismatches.push(`loading rattle=${nav.loading} js=${Boolean(active.isLoading)}`);
+    // every tab in the window — the binary is the in-session mirror for
+    // navigation, so a divergence here is a real drift between the two
+    // authorities. The active tab is verified first; background tabs follow.
+    if (!mismatches.length && controller && controller.tabs) {
+      const tabList = [...controller.tabs.values()];
+      const activeFirst = [...tabList].sort((a, b) => (a === active ? -1 : b === active ? 1 : 0));
+      for (const tab of activeFirst) {
+        if (!tab) continue;
+        const tabId = Number(String(tab.id).replace(/^t/, ''));
+        if (!Number.isFinite(tabId)) continue;
+        try {
+          const navRaw = await browserCore.tabState(tabId);
+          const nav = browserCore.parseTabState(navRaw);
+          if (!nav) {
+            mismatches.push(`tab_state missing for tab ${tab.id}`);
+            continue;
+          }
+          if (process.env.RATTLE_DEBUG_MIRROR) console.log('[mirror-debug] tab=', tab.id, 'nav=', JSON.stringify(nav), 'jsLoading=', tab.isLoading, 'jsCanBack=', tab.canGoBack, 'jsCanForward=', tab.canGoForward);
+          if (nav.canBack !== Boolean(tab.canGoBack)) {
+            mismatches.push(`canBack rattle=${nav.canBack} js=${Boolean(tab.canGoBack)} (tab ${tab.id})`);
+          }
+          if (nav.canForward !== Boolean(tab.canGoForward)) {
+            mismatches.push(`canForward rattle=${nav.canForward} js=${Boolean(tab.canGoForward)} (tab ${tab.id})`);
+          }
+          if (nav.loading !== Boolean(tab.isLoading)) {
+            mismatches.push(`loading rattle=${nav.loading} js=${Boolean(tab.isLoading)} (tab ${tab.id})`);
+          }
+        } catch (error) {
+          console.warn('[core] tab_state check failed:', error.message);
         }
       }
     }
