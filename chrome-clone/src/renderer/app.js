@@ -485,17 +485,16 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     row.setAttribute('aria-checked', 'false');
     row.dataset.kind = kind;
     row.dataset.id = item.id;
-    const thumb = document.createElement('img');
+    let thumb = document.createElement('img');
     thumb.className = 'screen-share-source-thumb';
     thumb.alt = item.name || '';
     if (item.thumbnail) {
       thumb.src = item.thumbnail;
     } else {
-      thumb.classList.add('empty');
-      thumb.alt = '';
       const placeholder = document.createElement('div');
       placeholder.className = 'screen-share-source-thumb empty';
       placeholder.textContent = kind === 'tab' ? 'Tab' : (kind === 'window' ? 'Window' : 'Screen');
+      placeholder.setAttribute('aria-hidden', 'true');
       thumb.replaceWith(placeholder);
       thumb = placeholder;
     }
@@ -531,9 +530,15 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   }
 
   function showScreenSharePicker(picker) {
+    const newId = picker ? picker.id : null;
+    // An update for the same request (screen/window sources arriving after the
+    // tabs-only picker was shown) must not wipe the user's selection.
+    const sameRequest = Boolean(newId && screenShareRequest && screenShareRequest.id === newId);
     screenShareRequest = picker || null;
-    screenShareSelected = null;
-    screenShareConfirm.disabled = true;
+    if (!sameRequest) {
+      screenShareSelected = null;
+      screenShareConfirm.disabled = true;
+    }
     screenShareConfirm.hidden = false;
     screenShareStop.hidden = true;
     screenShareScreens.parentElement.hidden = false;
@@ -558,6 +563,16 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     }
     for (const tab of tabs) {
       renderPickerSource(screenShareTabs, { id: tab.id, name: tab.title || tab.url || 'Tab', tabId: tab.tabId }, 'tab');
+    }
+    // Re-apply the user's selection highlight after the list is rebuilt.
+    if (screenShareSelected) {
+      const selectedId = screenShareSelected.type === 'tab' ? `tab:${screenShareSelected.tabId}` : screenShareSelected.sourceId;
+      screenSharePicker.querySelectorAll('.screen-share-source').forEach((node) => {
+        const selected = node.dataset.id === selectedId;
+        node.classList.toggle('selected', selected);
+        node.setAttribute('aria-checked', selected ? 'true' : 'false');
+      });
+      screenShareConfirm.disabled = !screenShareSelected;
     }
     screenShareScreens.parentElement.style.display = screenShareScreens.childElementCount ? '' : 'none';
     screenShareWindows.parentElement.style.display = screenShareWindows.childElementCount ? '' : 'none';

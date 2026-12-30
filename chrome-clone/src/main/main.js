@@ -2214,6 +2214,26 @@ function findControllerForWebContents(wc) {
   return win ? controllerByWindow.get(win.id) || null : null;
 }
 
+// WebFrameMain carries no webContents accessor in this Electron build, so the
+// controller and the tab containing the requesting frame are found by matching
+// the top frame's identity against the tabs.
+function findControllerAndTabForFrame(frame) {
+  if (!frame) return { controller: null, tab: null };
+  const top = frame.top || frame;
+  const topRoutingId = top && top.routingId != null ? Number(top.routingId) : null;
+  if (topRoutingId == null) return { controller: null, tab: null };
+  for (const controller of controllers) {
+    if (!controller || !controller.win || controller.win.isDestroyed()) continue;
+    for (const tab of (controller.tabs || new Map()).values()) {
+      try {
+        if (!tab || !tab.wc || tab.wc.isDestroyed() || !tab.wc.mainFrame) continue;
+        if (Number(tab.wc.mainFrame.routingId) === topRoutingId) return { controller, tab };
+      } catch { /* ignore */ }
+    }
+  }
+  return { controller: null, tab: null };
+}
+
 function settlePermissionRequest(req, allow) {
   if (!req || !pendingPermissionRequests.has(req.id)) return;
   pendingPermissionRequests.delete(req.id);
@@ -2235,39 +2255,41 @@ function settlePermissionRequest(req, allow) {
 
 function showDisplayMediaPicker(request, callback) {
   const frame = request && request.frame;
-  const wc = frame ? frame.webContents : null;
-  const controller = findControllerForWebContents(wc);
+  // WebFrameMain carries no webContents accessor in this build; match by top frame.
+  const { controller: frameController, tab: requestingTab } = findControllerAndTabForFrame(frame);
+  const controller = frameController;
   if (!controller || !controller.win || controller.win.isDestroyed()) {
     try { callback(null); } catch { /* ignore */ }
     return;
   }
   const id = `display-media-${++nextDisplayMediaRequestId}`;
-  const req = { id, request, callback, controller, wcId: wc ? wc.id : null, settled: false };
+  const wcId = requestingTab && requestingTab.wc ? requestingTab.wc.id : null;
+  const req = { id, request, callback, controller, wcId, settled: false };
   pendingDisplayMediaRequests.set(id, req);
+  const origin = request.securityOrigin || '';
+  const audioRequested = Boolean(request.audioRequested);
+  const tabs = Array.from((controller.tabs || new Map()).values())
+    .filter((t) => t && t.wc && !t.wc.isDestroyed())
+    .map((t) => ({ id: `tab:${t.id}`, name: t.title || t.url || 'Tab', type: 'tab', title: t.title, url: t.url, tabId: t.id }));
+  // Show the picker immediately with the tab sources. Screen/window enumeration
+  // is slow (or unsupported) in some environments — the user must always get a
+  // choice, and tabs are always available. Sources are added when enumeration
+  // completes; if it fails or never completes, the picker stays open with tabs.
+  controller.showDisplayMediaPicker(req, { id, origin, sources: [], tabs, audioRequested });
   // Capture sources with thumbnails so the picker can show what will be shared.
   desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 150, height: 150 } })
     .then((sources) => {
       if (req.settled) return;
-      const tabs = Array.from((controller.tabs || new Map()).values())
-        .filter((t) => t && t.wc && !t.wc.isDestroyed())
-        .map((t) => ({ id: `tab:${t.id}`, name: t.title || t.url || 'Tab', type: 'tab', title: t.title, url: t.url, tabId: t.id }));
       const screenSources = (sources || []).map((src) => ({
         id: src.id,
         name: src.name,
         type: src.type,
         thumbnail: src.thumbnail && src.thumbnail.isEmpty() ? null : (src.thumbnail ? src.thumbnail.toDataURL() : null),
       }));
-      controller.showDisplayMediaPicker(req, {
-        id,
-        origin: request.securityOrigin || '',
-        sources: screenSources,
-        tabs,
-        audioRequested: Boolean(request.audioRequested),
-      });
+      controller.updateDisplayMediaPickerSources(req, screenSources);
     })
     .catch(() => {
-      if (req.settled) return;
-      settleDisplayMediaRequest(req, null);
+      // Screen/window enumeration failed — the picker stays open with tabs.
     });
 }
 
@@ -7720,6 +7742,15 @@ class BrowserWindowController {
         audioRequested: picker.audioRequested,
       } : null,
     });
+  }
+
+  updateDisplayMediaPickerSources(req, sources) {
+    // Refresh the active picker in place — the picker was already shown with
+    // the tab sources and stays open while screen/window sources arrive.
+    if (this.activeDisplayMediaRequest !== req) return;
+    if (!this.activeDisplayMediaPicker) return;
+    this.activeDisplayMediaPicker.sources = sources || [];
+    this.sendDisplayMediaPicker();
   }
 
   advanceDisplayMediaPicker() {

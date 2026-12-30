@@ -146,6 +146,26 @@ function startSite() {
         </script>`));
       return;
     }
+    if (url.pathname === '/api/screenshare') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      // getDisplayMedia requires a trusted user gesture (like the autoplay
+      // unlock path), so the page exposes an in-page button and the smoke
+      // test clicks it via Input.dispatchMouseEvent.
+      res.end(html('Screen Share Smoke', `<h1 id="shareTitle">Screen share</h1>
+        <button id="askShareBtn" type="button">Share screen</button>
+        <script>
+          window.__shareResult = 'pending';
+          document.getElementById('askShareBtn').addEventListener('click', () => {
+            navigator.mediaDevices.getDisplayMedia({ video: true }).then((stream) => {
+              window.__shareResult = 'granted';
+              window.__shareStream = stream;
+            }).catch((error) => {
+              window.__shareResult = 'denied:' + (error && error.name || 'unknown');
+            });
+          });
+        </script>`));
+      return;
+    }
     if (url.pathname === '/dangerous') {
       const payload = Buffer.from('rattle dangerous download payload\n', 'utf8');
       res.writeHead(200, {
@@ -1224,6 +1244,41 @@ async function main() {
     await shell.evaluate(`document.querySelector('#permissionBlock').click(); true`);
     await waitFor(async () => (await permsTab.evaluate(`window.__geoResult`)) === 'denied', { label: 'geolocation permission blocked', timeout: 8000 });
     ok('notifications are quietly denied like Chrome and permission chip blocks geolocation', permissionTitle);
+
+    // --- Screen-share picker: a real getDisplayMedia call must first show the
+    // Chrome-style permission chip, then (after Allow) the picker modal. The
+    // user must always pick what to share — never silently pick a screen.
+    await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`http://127.0.0.1:${sitePort}/api/screenshare`)} }); true`);
+    const shareTarget = await tabTarget(cdpPort, (item) => item.url.endsWith('/api/screenshare'), 'screen-share test page');
+    const shareTab = track(await connectTarget(shareTarget, 'screen-share page'));
+    await waitFor(async () => (await shareTab.evaluate(`!!document.querySelector('#askShareBtn')`)) === true, { label: 'screen-share page ready' });
+    // getDisplayMedia only starts from a trusted user gesture; a synthetic
+    // page-dispatched click is not trusted, so click the button via CDP.
+    await trustedClick(shareTab, '#askShareBtn');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#permissionPrompt').hidden === false`)) === true, { label: 'display-capture permission chip shown', timeout: 10000 });
+    const chipTitle = await shell.evaluate(`document.querySelector('#permissionTitle').textContent`);
+    assert(chipTitle.includes('share your screen'), `permission chip names the share action (${chipTitle})`);
+    await shell.evaluate(`document.querySelector('#permissionAllow').click(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#screenSharePicker').hidden === false`)) === true, { label: 'screen-share picker shown', timeout: 10000 });
+    const pickerInfo = await shell.evaluate(`(() => {
+      const picker = document.querySelector('#screenSharePicker');
+      const detail = document.querySelector('#screenShareDetail')?.textContent || '';
+      const tabs = [...document.querySelectorAll('#screenShareTabs .screen-share-source')].map((node) => node.textContent);
+      return { title: document.querySelector('#screenShareTitle')?.textContent, detail, tabs, confirmDisabled: document.querySelector('#screenShareConfirm')?.disabled };
+    })()`);
+    assert(pickerInfo && /wants to share|Share your screen/i.test(pickerInfo.title + ' ' + pickerInfo.detail), 'picker shows the requesting origin context');
+    assert(pickerInfo.tabs.length >= 1, 'picker lists at least the tab that made the request');
+    assert(pickerInfo.confirmDisabled === true, 'Share button stays disabled until the user picks a source');
+    await shell.evaluate(`document.querySelector('#screenShareCancel').click(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#screenSharePicker').hidden`)) === true, { label: 'screen-share picker dismissed by Cancel', timeout: 5000 });
+    // The cancelled request resolves the page's getDisplayMedia promise with a denial.
+    await waitFor(async () => (await shareTab.evaluate(`String(window.__shareResult).startsWith('denied')`)) === true, { label: 'getDisplayMedia denied after cancel', timeout: 10000 });
+    const shareResult = await shareTab.evaluate(`window.__shareResult`);
+    assert(String(shareResult).startsWith('denied'), `getDisplayMedia resolves to a denial, not a silent capture (got ${shareResult})`);
+    ok('screen-share permission chip then picker opens on getDisplayMedia and cancel denies the request', `result=${shareResult}`);
+    // Close the test tab so the suite's later tab-count assertions stay exact.
+    await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').endsWith('/api/screenshare')); if (tab) window.browserAPI.command({ type: 'tab:close', id: tab.dataset.id }); return true; })()`);
+    await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => (node.dataset.url || '').endsWith('/api/screenshare'))`)) === false, { label: 'screen-share test tab closed', timeout: 8000 });
 
     // --- Dangerous download prompt: executable is quarantined until Keep.
     await shell.evaluate(`window.browserAPI.command({ type: 'tab:new', url: ${JSON.stringify(`${siteUrl}dangerous`)} }); true`);
