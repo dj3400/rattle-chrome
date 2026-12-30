@@ -133,6 +133,23 @@ impl Browser {
         }
         false
     }
+
+    fn state_string(&self) -> String {
+        let active = match self.active {
+            Some(id) => id.to_string(),
+            None => String::from("none"),
+        };
+        let index = match self.active_index() {
+            Some(i) => i.to_string(),
+            None => String::from("none"),
+        };
+        let loading = if self.active_is_loading() {
+            String::from("true")
+        } else {
+            String::from("false")
+        };
+        format!("active={} tabs={} index={} loading={}", active, self.tabs.len(), index, loading)
+    }
 }
 
 impl Drop for Tab {
@@ -147,6 +164,12 @@ impl Drop for Browser {
 
 #[unconfined]
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "ipc" {
+        run_ipc();
+        return;
+    }
+    // Demo mode (no arguments): create two tabs, navigate, step back, print.
     let mut b = Browser::new();
     b.create_tab(1, String::from("Tab 1"));
     b.create_tab(2, String::from("Tab 2"));
@@ -158,6 +181,68 @@ fn main() {
     b.go_back_active();
     b.go_back_active();
     println!("active index after 2x go_back: {:?}", b.active_index());
+}
+
+fn run_ipc() {
+    use std::io::{self, BufRead, Write};
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut b = Browser::new();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(value) => value,
+            Err(_) => break,
+        };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "quit" {
+            break;
+        }
+        let mut parts = line.splitn(2, ' ');
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        match cmd {
+            "create" => {
+                let mut cparts = arg.splitn(2, ' ');
+                let id_str = cparts.next().unwrap_or("0");
+                let title = cparts.next().unwrap_or("Tab");
+                let id: u32 = id_str.parse().unwrap_or(0);
+                b.create_tab(id, String::from(title));
+                let _ = writeln!(out, "ok");
+            }
+            "activate" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                b.activate(id);
+                let _ = writeln!(out, "ok");
+            }
+            "navigate" => {
+                b.navigate_active(String::from(arg));
+                let _ = writeln!(out, "ok");
+            }
+            "finish_load" => {
+                b.finish_load_active();
+                let _ = writeln!(out, "ok");
+            }
+            "go_back" => {
+                b.go_back_active();
+                let _ = writeln!(out, "ok");
+            }
+            "go_forward" => {
+                b.go_forward_active();
+                let _ = writeln!(out, "ok");
+            }
+            "state" => {
+                let _ = writeln!(out, "{}", b.state_string());
+            }
+            _ => {
+                let _ = writeln!(out, "error unknown command: {}", cmd);
+            }
+        }
+        let _ = out.flush();
+    }
 }
 
 #[test]

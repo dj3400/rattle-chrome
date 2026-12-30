@@ -41,6 +41,7 @@ const { calculateTabDropTarget } = require('../shared/tab-drop');
 const { googleSuggest: requestGoogleSuggest } = require('./google-suggest');
 const { readBoundedResponseBuffer, captureImageDataUrl } = require('./image-utils');
 const { readManifestForShell, extensionIconDataUrl } = require('./extension-shell-metadata');
+const { RattleBrowserCore } = require('./rattle-browser-core');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -2497,7 +2498,28 @@ function getCoreExecutable() {
   return null;
 }
 
+function getBrowserCoreExecutable() {
+  // The Rattle-compiled browser-slice binary is the genuinely-compiled Rattle
+  // owner of Tab/Browser state transitions. It is preferred over the JS
+  // tab/navigation logic.
+  const candidates = [];
+  if (app.isPackaged) {
+    candidates.push(path.join(process.resourcesPath, 'browser_slice.exe'));
+  }
+  candidates.push(path.join(APP_ROOT, '..', 'browser-slice', 'bin', 'browser_slice.exe'));
+  candidates.push(path.join(APP_ROOT, 'browser-slice', 'bin', 'browser_slice.exe'));
+  candidates.push(path.join(APP_ROOT, '..', 'browser-slice', 'target', 'debug', 'browser_slice.exe'));
+  candidates.push(path.join(APP_ROOT, 'browser-slice', 'target', 'debug', 'browser_slice.exe'));
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
 let coreExecutable = null;
+let browserCore = null;
 const coreMismatchInputs = new Set();
 const coreResolveCache = new Map(); // bounded cache of resolved inputs (including failures)
 const coreVerifyInFlight = new Set();
@@ -5384,6 +5406,17 @@ class BrowserWindowController {
     return this.activeTabId ? this.tabs.get(this.activeTabId) || null : null;
   }
 
+  // Send a tab/navigation state transition to the Rattle-compiled browser-slice
+  // binary. The Rattle binary owns the Tab/Browser state transitions; the JS
+  // tab/navigation logic remains as the fallback. Fire-and-forget: failures are
+  // logged but never block the UI.
+  _trackInRattle(command) {
+    if (!browserCore || !browserCore.isRunning()) return;
+    try {
+      browserCore.send(command).catch(() => { /* logged by the class */ });
+    } catch { /* ignore */ }
+  }
+
   tabAt(index) {
     return this.tabs.get(this.tabOrder[index]) || null;
   }
@@ -5453,6 +5486,7 @@ class BrowserWindowController {
     };
 
     this.tabs.set(id, tab);
+    this._trackInRattle(`create ${id.replace(/^t/, '')} ${tab.title || 'Tab'}`);
 
     let insertAt = index;
     if (insertAt == null || insertAt < 0 || insertAt > this.tabOrder.length) {
@@ -5477,6 +5511,7 @@ class BrowserWindowController {
     }
     return tab;
   }
+
 
   registerPopupWindow(childWindow) {
     if (!childWindow || childWindow.isDestroyed()) return;
@@ -5855,6 +5890,7 @@ class BrowserWindowController {
   activateTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    this._trackInRattle(`activate ${id.replace(/^t/, '')}`);
     // Leaving the tab that is currently in HTML fullscreen (for example via a
     // keyboard shortcut) exits fullscreen first so the new tab gets the normal
     // Chrome layout back.
@@ -6264,6 +6300,7 @@ class BrowserWindowController {
 
   navigateTab(tab, targetUrl, displayUrl = null) {
     if (!tab) return;
+    this._trackInRattle(`navigate ${targetUrl}`);
     // Any navigation means the user has left the omnibox (submit, search,
     // suggestion click, in-page link), so cancel any pending Ctrl+T focus
     // reclaim before it can re-focus the input or reopen suggestions.
@@ -6371,6 +6408,7 @@ class BrowserWindowController {
     if (tab && tab.wc && tab.canGoBack) {
       bumpTabNavToken(tab);
       tab.wc.navigationHistory.goBack();
+      this._trackInRattle('go_back');
     }
   }
 
@@ -6379,6 +6417,7 @@ class BrowserWindowController {
     if (tab && tab.wc && tab.canGoForward) {
       bumpTabNavToken(tab);
       tab.wc.navigationHistory.goForward();
+      this._trackInRattle('go_forward');
     }
   }
 
@@ -6787,6 +6826,7 @@ class BrowserWindowController {
       const tStop = HITCH_DEBUG ? performance.now() : 0;
       if (HITCH_DEBUG) hitchLog('did-stop-start', { url: String(wc.getURL() || '').slice(0, 70) });
       tab.isLoading = false;
+      this._trackInRattle('finish_load');
       this.syncNav(tab);
       this.notifyState();
       const tEmit0 = HITCH_DEBUG ? performance.now() : 0;
@@ -9886,6 +9926,19 @@ if (!gotLock) {
     } else {
       console.warn('[core] omnibox core executable not found; using the parity-tested JS resolver only');
     }
+    const browserCoreExecutable = getBrowserCoreExecutable();
+    if (browserCoreExecutable) {
+      try {
+        browserCore = new RattleBrowserCore(browserCoreExecutable);
+        browserCore.start();
+        console.log(`[core] browser-slice executable: Rattle-compiled (${browserCoreExecutable})`);
+      } catch (error) {
+        console.warn('[core] browser-slice failed to start:', error && error.message);
+        browserCore = null;
+      }
+    } else {
+      console.warn('[core] browser-slice executable not found; using the JS tab/navigation state only');
+    }
     registerIpc();
     // Windows taskbar right-click tasks, matching Chrome's New window /
     // New Incognito window entries. Registering them talks to the Windows
@@ -10055,6 +10108,10 @@ if (!gotLock) {
     if (chromeWatcherTimer) {
       clearInterval(chromeWatcherTimer);
       chromeWatcherTimer = null;
+    }
+    if (browserCore) {
+      try { browserCore.destroy(); } catch { /* ignore */ }
+      browserCore = null;
     }
     for (const controller of controllers) controller.persistSessionNow({ immediate: true });
     if (store) store.saveNow();

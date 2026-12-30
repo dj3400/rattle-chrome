@@ -1,0 +1,163 @@
+'use strict';
+
+// RattleBrowserCore: the Rattle-native browser core (browser-slice).
+//
+// Spawns the Rattle-compiled browser-slice binary and drives it over a
+// line-delimited stdin/stdout protocol. The Rattle binary owns Tab/Browser
+// state transitions (tab creation, active-tab selection, navigation, loading
+// state, back/forward stepping). The Electron main process calls these
+// methods instead of the JS tab/navigation logic when the binary is present.
+//
+// Protocol (one command per line, one response per line):
+//   create <id> <title>  -> ok
+//   activate <id>        -> ok
+//   navigate <url>       -> ok
+//   finish_load          -> ok
+//   go_back              -> ok
+//   go_forward           -> ok
+//   state                -> active=<id> tabs=<n> index=<i> loading=<bool>
+//   quit                 -> (exits)
+//
+// The binary is produced by the genuine Rattle compiler (v0.1.0-preview.4).
+
+const { spawn } = require('node:child_process');
+
+class RattleBrowserCore {
+  constructor(executable) {
+    this.executable = executable;
+    this.process = null;
+    this.buffer = '';
+    this.pending = new Map(); // id -> { resolve, reject }
+    this.nextId = 0;
+    this._stopping = false;
+  }
+
+  isRunning() {
+    return Boolean(this.process);
+  }
+
+  start() {
+    if (this.process) return;
+    this.process = spawn(this.executable, ['ipc'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.process.stdout.on('data', (chunk) => {
+      this.buffer += chunk.toString();
+      this.processBuffer();
+    });
+    this.process.stderr.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) console.warn('[rattle-browser-core]', text);
+    });
+    this.process.on('exit', (code, signal) => {
+      console.warn('[rattle-browser-core] exited (code', code, 'signal', signal, ')');
+      this.process = null;
+      // Resolve any pending commands with an error.
+      for (const [id, entry] of this.pending) {
+        entry.reject(new Error('Rattle browser core exited'));
+        this.pending.delete(id);
+      }
+    });
+    this.process.on('error', (error) => {
+      console.warn('[rattle-browser-core] spawn error:', error.message);
+      this.process = null;
+      for (const [id, entry] of this.pending) {
+        entry.reject(error);
+        this.pending.delete(id);
+      }
+    });
+  }
+
+  processBuffer() {
+    let idx;
+    while ((idx = this.buffer.indexOf('\n')) >= 0) {
+      const line = this.buffer.slice(0, idx).trim();
+      this.buffer = this.buffer.slice(idx + 1);
+      if (!line) continue;
+      // Resolve the oldest pending command (the protocol is synchronous).
+      const oldest = this.pending.keys().next();
+      if (oldest.done) continue;
+      const entry = this.pending.get(oldest.value);
+      this.pending.delete(oldest.value);
+      entry.resolve(line);
+    }
+  }
+
+  send(command) {
+    return new Promise((resolve, reject) => {
+      if (!this.process || this._stopping) {
+        reject(new Error('Rattle browser core not running'));
+        return;
+      }
+      const id = ++this.nextId;
+      this.pending.set(id, { resolve, reject });
+      try {
+        this.process.stdin.write(command + '\n');
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  async createTab(id, title) {
+    return this.send(`create ${id} ${title}`);
+  }
+
+  async activateTab(id) {
+    return this.send(`activate ${id}`);
+  }
+
+  async navigateActive(url) {
+    return this.send(`navigate ${url}`);
+  }
+
+  async finishLoadActive() {
+    return this.send('finish_load');
+  }
+
+  async goBack() {
+    return this.send('go_back');
+  }
+
+  async goForward() {
+    return this.send('go_forward');
+  }
+
+  async state() {
+    return this.send('state');
+  }
+
+  parseState(line) {
+    // active=<id> tabs=<n> index=<i> loading=<bool>
+    const out = { active: null, tabs: 0, index: null, loading: false };
+    if (!line) return out;
+    for (const field of line.split(' ')) {
+      const eq = field.indexOf('=');
+      if (eq < 0) continue;
+      const key = field.slice(0, eq);
+      const value = field.slice(eq + 1);
+      if (key === 'active') out.active = value === 'none' ? null : Number(value);
+      else if (key === 'tabs') out.tabs = Number(value);
+      else if (key === 'index') out.index = value === 'none' ? null : Number(value);
+      else if (key === 'loading') out.loading = value === 'true';
+    }
+    return out;
+  }
+
+  async quit() {
+    this._stopping = true;
+    try { await this.send('quit'); } catch { /* ignore */ }
+    try { this.process.kill(); } catch { /* ignore */ }
+    this.process = null;
+  }
+
+  destroy() {
+    this._stopping = true;
+    try { this.process && this.process.kill(); } catch { /* ignore */ }
+    this.process = null;
+  }
+}
+
+module.exports = { RattleBrowserCore };

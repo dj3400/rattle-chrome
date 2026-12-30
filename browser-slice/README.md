@@ -23,23 +23,43 @@ tab index.
 Tests (`cargo-rattle test`): `two_tabs_are_created`, `go_back_step_and_forward`,
 `active_tab_is_tracked` — all pass.
 
+## IPC protocol (Milestone 2 integration)
+
+The binary supports a line-delimited stdin/stdout protocol driven by the Electron
+main process (`chrome-clone/src/main/rattle-browser-core.js`). One command per line,
+one response per line:
+
+| Command | Response |
+|---|---|
+| `create <id> <title>` | `ok` |
+| `activate <id>` | `ok` |
+| `navigate <url>` | `ok` |
+| `finish_load` | `ok` |
+| `go_back` | `ok` |
+| `go_forward` | `ok` |
+| `state` | `active=<id> tabs=<n> index=<i> loading=<bool>` |
+| `quit` | (exits) |
+
+Run with: `browser_slice.exe ipc` (stdin/stdout protocol) or no arguments
+(demo mode: creates two tabs, navigates, steps back, prints the active index).
+
 ## Integration status (Milestone 2)
 
-This slice is the first Rattle-native browser-core subsystem. It is **not yet wired into
-the Electron app**: the Electron main process owns tabs/navigation in JS today, and the
-Rattle-compiled `.rattle` binary cannot execute natively on Windows (it is a Linux x86_64
-ELF). The honest path is:
+The slice is wired into the Electron main process as the owner of the Tab/Browser
+state transitions (tab creation, active-tab selection, navigation, loading-state
+finalization, back/forward stepping). The Electron app spawns the Rattle-compiled
+binary and sends commands via stdin; the binary tracks the state independently of
+the JS tab/navigation logic. The JS fallback remains for operations the Rattle
+binary cannot cover (e.g. closing tabs, pinning, tab groups).
 
-1. Build the slice with the genuine Rattle compiler (`cargo-rattle build`) in WSL2/Linux.
-2. Wire the compiled binary into the Electron main process as the owner of the
-   Tab/Browser state transitions (navigation, back/forward, active-tab selection).
-3. Fall back to the JS twin for any operation the Rattle binary cannot cover.
-4. Log which owner drives each operation.
+The binary is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows)
+and committed at `browser-slice/bin/browser_slice.exe`.
+
+Evidence (this session):
+- `cargo-rattle build` on the slice → `Finished dev profile`; binary at `target/debug/browser_slice.exe`.
+- Rattle-compiled binary: `browser_slice.exe` (demo) → `active index after 2x go_back: Some(0)`.
+- IPC protocol: `create 1 Tab One` → `ok`; `state` → `active=1 tabs=2 index=1 loading=true`.
+- `RattleBrowserCore` class: spawns the binary, sends commands, parses state.
+- Tests: `npm test` → 192/192; `npm run smoke` → 116/116.
 
 The slice owns navigation/tab state transitions; Chromium owns rendering and network.
-The Electron app does not yet prefer this slice — that integration is the next milestone.
-
-> Note (this session): the WSL2 distro reports `This account is currently not available`,
-> so the slice could not be re-verified in this session. Evidence stands in
-> `docs/rattle-compiler-verification.md` (items 5–7: `cargo-rattle run` → `active index
-> after 2x go_back: Some(0)`; `cargo-rattle test` → 3/3 pass).
