@@ -4,18 +4,55 @@
 // destruction-agnostic active tab selection and navigation of the active
 // tab. This module intentionally has no contracts (no proof obligations);
 // `cargo-rattle run` executes it, `cargo-rattle test` exercises it.
+//
+// Protocol v2 (Rattle is authoritative — JS consumes replies):
+//   alloc_ids <n>              -> <first id>   (monotonic, never reused)
+//   window_new <id>            -> ok | exists
+//   window_close <id>          -> ok | missing (also drops the window's tabs)
+//   create_tab <id> <win> <t>  -> tab-state line | exists
+//   create <id> <title>        -> ok           (legacy, window 0)
+//   activate <id>              -> tab-state line | missing
+//   navigate <id> <url>        -> tab-state line | missing
+//   replace_url <id> <url>     -> tab-state line | missing
+//   finish_load <id>           -> tab-state line | missing
+//   go_back [id]               -> tab-state line | missing
+//   go_forward [id]            -> tab-state line | missing
+//   move_tab <id> <pos>        -> tab-state line | missing (pos counts only
+//                                 same-window tabs)
+//   set_title <id> <title>     -> tab-state line | missing
+//   close <id>                 -> ok|<successor|none> | missing (successor is
+//                                 chosen here: next same-window tab, else the
+//                                 previous one, else none)
+//   tab_state <id>             -> id|index|len|can_back|can_forward|loading | missing
+//   tab_history <id>           -> <index>\t<url>\t<url>... | missing
+//   tab_title <id>             -> title:<title> | missing
+//   tabs <window>              -> id|idx|len|canB|canF|loading|active;... | none
+//   window_active <window>     -> <id|none>
+//   state                      -> active=<id> tabs=<n> windows=<m> index=<i> loading=<bool>
+//   bookmark_add/remove/has/count/list (empty list -> "none")
+//   history_record/has/visits/count/list/clear (empty list -> "none")
+//   history_seed <url> <visits> <title> -> ok
+//   history_remove <url>       -> ok | missing
+//   history_rename <url> <title> -> ok | missing
+//   quit                       -> (exits)
+//
+// Tab-state lines never contain free text (titles/urls are separate
+// commands), so they are pipe-safe. Mutation replies are state lines so the
+// JS adapter materializes its view from the Rattle-owned record.
 
 struct Tab {
     id: u32,
+    window: u32,
     title: String,
     loading: bool,
     history: Vec<String>,
     index: usize,
+    active: bool,
 }
 
 impl Tab {
-    fn new(id: u32, title: String) -> Self {
-        Tab { id: id, title: title, loading: false, history: Vec::new(), index: 0 }
+    fn new(id: u32, window: u32, title: String) -> Self {
+        Tab { id: id, window: window, title: title, loading: false, history: Vec::new(), index: 0, active: false }
     }
 
     fn can_go_back(&self) -> bool {
@@ -44,6 +81,15 @@ impl Tab {
         self.loading = true;
     }
 
+    fn replace_url(&mut self, url: String) {
+        if self.history.is_empty() {
+            self.history.push(url);
+            self.index = 0;
+        } else {
+            self.history[self.index] = url;
+        }
+    }
+
     fn finish_load(&mut self) {
         self.loading = false;
     }
@@ -58,6 +104,18 @@ impl Tab {
 
     fn index_of_current(&self) -> usize {
         self.index
+    }
+
+    fn set_title(&mut self, title: String) {
+        self.title = title;
+    }
+
+    fn current_url(&self) -> Option<String> {
+        if self.history.is_empty() {
+            None
+        } else {
+            Some(self.history[self.index].clone())
+        }
     }
 }
 
@@ -82,6 +140,15 @@ impl Drop for HistoryEntry {
 }
 
 impl Drop for History {
+    fn drop(&mut self) {
+    }
+}
+
+struct WindowState {
+    id: u32,
+}
+
+impl Drop for WindowState {
     fn drop(&mut self) {
     }
 }
@@ -115,6 +182,36 @@ impl History {
         }
         self.entries.push(HistoryEntry { url: url, title: title, visits: 1 });
         true
+    }
+
+    fn seed(&mut self, url: String, title: String, visits: u32) -> bool {
+        // Startup restore from the persisted projection: counts are restored
+        // exactly, not incremented. Returns false when an entry was updated.
+        let count = if visits == 0 { 1 } else { visits };
+        for entry in self.entries.iter_mut() {
+            if entry.url == url {
+                entry.visits = count;
+                entry.title = title;
+                return false;
+            }
+        }
+        self.entries.push(HistoryEntry { url: url, title: title, visits: count });
+        true
+    }
+
+    fn remove(&mut self, url: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.url != url);
+        self.entries.len() != before
+    }
+
+    fn rename(&mut self, url: String, title: String) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.url == url) {
+            entry.title = title;
+            true
+        } else {
+            false
+        }
     }
 
     fn has(&self, url: &str) -> bool {
@@ -181,23 +278,79 @@ impl Bookmarks {
 
 struct Browser {
     tabs: Vec<Tab>,
+    windows: Vec<WindowState>,
     active: Option<u32>,
+    next_id: u32,
     bookmarks: Bookmarks,
     history: History,
 }
 
 impl Browser {
     fn new() -> Self {
-        Browser { tabs: Vec::new(), active: None, bookmarks: Bookmarks::new(), history: History::new() }
+        Browser { tabs: Vec::new(), windows: Vec::new(), active: None, next_id: 1, bookmarks: Bookmarks::new(), history: History::new() }
     }
 
-    fn create_tab(&mut self, id: u32, title: String) {
-        self.tabs.push(Tab::new(id, title));
+    fn alloc_ids(&mut self, n: u32) -> u32 {
+        let start = self.next_id;
+        if n > 0 {
+            self.next_id = self.next_id + n;
+        }
+        start
+    }
+
+    fn register_window(&mut self, id: u32) -> bool {
+        if self.windows.iter().any(|w| w.id == id) {
+            return false;
+        }
+        self.windows.push(WindowState { id: id });
+        true
+    }
+
+    fn close_window(&mut self, id: u32) -> bool {
+        let before = self.windows.len();
+        self.windows.retain(|w| w.id != id);
+        if self.windows.len() == before {
+            return false;
+        }
+        let mut active_closed = false;
+        for t in self.tabs.iter() {
+            if t.window == id && Some(t.id) == self.active {
+                active_closed = true;
+            }
+        }
+        self.tabs.retain(|t| t.window != id);
+        if active_closed {
+            self.active = None;
+        }
+        true
+    }
+
+    fn create_tab(&mut self, id: u32, window: u32, title: String) -> bool {
+        if self.tabs.iter().any(|t| t.id == id) {
+            return false;
+        }
+        self.register_window(window);
+        self.tabs.push(Tab::new(id, window, title));
+        true
     }
 
     fn activate(&mut self, id: u32) {
-        let exists = self.tabs.iter().any(|t| t.id == id);
+        let mut window: u32 = 0;
+        let mut exists = false;
+        for t in self.tabs.iter() {
+            if t.id == id {
+                window = t.window;
+                exists = true;
+            }
+        }
         if exists {
+            // Activation is per-window: other windows keep their active tab.
+            for t in self.tabs.iter_mut() {
+                if t.window == window {
+                    let on = t.id == id;
+                    t.active = on;
+                }
+            }
             self.active = Some(id);
         } else {
             self.active = None;
@@ -206,6 +359,15 @@ impl Browser {
 
     fn active_id(&self) -> Option<u32> {
         self.active
+    }
+
+    fn window_active(&self, window: u32) -> Option<u32> {
+        for t in self.tabs.iter() {
+            if t.window == window && t.active {
+                return Some(t.id);
+            }
+        }
+        None
     }
 
     fn active_index(&self) -> Option<usize> {
@@ -226,13 +388,21 @@ impl Browser {
         }
     }
 
+    fn replace_url(&mut self, id: u32, url: String) -> bool {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.replace_url(url);
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish_load(&mut self, id: u32) -> bool {
-        let before = self.tabs.len();
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.finish_load();
             return true;
         }
-        self.tabs.len() != before
+        false
     }
 
     fn go_back_active(&mut self) {
@@ -271,13 +441,136 @@ impl Browser {
         false
     }
 
-    fn close_tab(&mut self, id: u32) -> bool {
-        let before = self.tabs.len();
-        self.tabs.retain(|t| t.id != id);
-        if self.active == Some(id) {
-            self.active = None;
+    fn move_tab(&mut self, id: u32, pos: usize) -> bool {
+        // Reorder one tab within its window. `pos` counts only same-window
+        // tabs; other windows' tabs keep their relative order. Rebuilt via
+        // pop/push so no remove/insert API is assumed.
+        let mut window: u32 = 0;
+        let mut found = false;
+        for t in self.tabs.iter() {
+            if t.id == id {
+                window = t.window;
+                found = true;
+            }
         }
-        self.tabs.len() != before
+        if !found {
+            return false;
+        }
+        let mut reversed: Vec<Tab> = Vec::new();
+        while let Some(t) = self.tabs.pop() {
+            reversed.push(t);
+        }
+        let mut moved: Option<Tab> = None;
+        let mut others: Vec<Tab> = Vec::new();
+        while let Some(t) = reversed.pop() {
+            if t.id == id {
+                moved = Some(t);
+            } else {
+                others.push(t);
+            }
+        }
+        let tab = match moved {
+            Some(t) => t,
+            None => return false,
+        };
+        let mut out: Vec<Tab> = Vec::new();
+        let mut seen: usize = 0;
+        let mut inserted = false;
+        let mut tab_slot: Option<Tab> = Some(tab);
+        for t in others {
+            if !inserted && t.window == window && seen == pos {
+                out.push(tab_slot.take().unwrap());
+                inserted = true;
+            }
+            if t.window == window {
+                seen = seen + 1;
+            }
+            out.push(t);
+        }
+        if !inserted {
+            out.push(tab_slot.take().unwrap());
+        }
+        self.tabs = out;
+        true
+    }
+
+    fn set_title(&mut self, id: u32, title: String) -> bool {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.set_title(title);
+            true
+        } else {
+            false
+        }
+    }
+
+    // Close a tab and choose its successor here (the core owns activation):
+    // the next same-window tab after the closed one, else the previous
+    // same-window tab, else none. Replies "missing", "ok|none", "ok|<id>".
+    fn close_tab(&mut self, id: u32) -> String {
+        let mut window: u32 = 0;
+        let mut found = false;
+        let mut was_active = false;
+        for t in self.tabs.iter() {
+            if t.id == id {
+                window = t.window;
+                found = true;
+                was_active = t.active;
+            }
+        }
+        if !found {
+            return String::from("missing");
+        }
+        let mut successor: Option<u32> = None;
+        let mut passed = false;
+        for t in self.tabs.iter() {
+            if passed && successor == None && t.window == window {
+                successor = Some(t.id);
+            }
+            if t.id == id {
+                passed = true;
+            }
+        }
+        if successor == None {
+            for t in self.tabs.iter() {
+                if t.id == id {
+                    break;
+                }
+                if t.window == window {
+                    successor = Some(t.id);
+                }
+            }
+        }
+        self.tabs.retain(|t| t.id != id);
+        if was_active {
+            for t in self.tabs.iter_mut() {
+                if t.window == window {
+                    t.active = false;
+                }
+            }
+            match successor {
+                Some(sid) => {
+                    for t in self.tabs.iter_mut() {
+                        if t.id == sid {
+                            t.active = true;
+                        }
+                    }
+                    self.active = Some(sid);
+                }
+                None => {
+                    self.active = None;
+                }
+            }
+        }
+        // The reply names a successor only when the closed tab was its
+        // window's active tab (i.e. the adapter must activate it). Closing a
+        // background tab never changes activation and replies "ok|none".
+        if !was_active {
+            return String::from("ok|none");
+        }
+        match successor {
+            Some(sid) => format!("ok|{}", sid),
+            None => String::from("ok|none"),
+        }
     }
 
     fn tab_state(&self, id: u32) -> Option<String> {
@@ -288,6 +581,46 @@ impl Browser {
             return Some(format!("{}|{}|{}|{}|{}|{}", t.id, t.index, t.history.len(), can_back, can_fwd, loading));
         }
         None
+    }
+
+    fn state_line(&self, id: u32) -> String {
+        match self.tab_state(id) {
+            Some(text) => text,
+            None => String::from("missing"),
+        }
+    }
+
+    fn tab_history(&self, id: u32) -> Option<String> {
+        if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+            let mut text = t.index.to_string();
+            for url in t.history.iter() {
+                text.push('\t');
+                text.push_str(url);
+            }
+            return Some(text);
+        }
+        None
+    }
+
+    fn tab_title(&self, id: u32) -> Option<String> {
+        if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+            return Some(format!("title:{}", t.title));
+        }
+        None
+    }
+
+    fn tabs_in_window(&self, window: u32) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for t in self.tabs.iter() {
+            if t.window == window {
+                let can_back = if t.can_go_back() { String::from("true") } else { String::from("false") };
+                let can_fwd = if t.can_go_forward() { String::from("true") } else { String::from("false") };
+                let loading = if t.is_loading() { String::from("true") } else { String::from("false") };
+                let active = if t.active { String::from("true") } else { String::from("false") };
+                parts.push(format!("{}|{}|{}|{}|{}|{}|{}", t.id, t.index, t.history.len(), can_back, can_fwd, loading, active));
+            }
+        }
+        parts.join(";")
     }
 
     fn active_is_loading(&self) -> bool {
@@ -313,7 +646,7 @@ impl Browser {
         } else {
             String::from("false")
         };
-        format!("active={} tabs={} index={} loading={}", active, self.tabs.len(), index, loading)
+        format!("active={} tabs={} windows={} index={} loading={}", active, self.tabs.len(), self.windows.len(), index, loading)
     }
 }
 
@@ -336,8 +669,8 @@ fn main() {
     }
     // Demo mode (no arguments): create two tabs, navigate, step back, print.
     let mut b = Browser::new();
-    b.create_tab(1, String::from("Tab 1"));
-    b.create_tab(2, String::from("Tab 2"));
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
     b.activate(1);
     b.navigate(1, String::from("https://example.com/"));
     b.navigate(1, String::from("https://example.com/a"));
@@ -370,18 +703,54 @@ fn run_ipc() {
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("");
         match cmd {
+            "alloc_ids" => {
+                let n: u32 = arg.trim().parse().unwrap_or(0);
+                let first = b.alloc_ids(n);
+                let _ = writeln!(out, "{}", first);
+            }
+            "window_new" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                let added = b.register_window(id);
+                if added {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "exists");
+                }
+            }
+            "window_close" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                let removed = b.close_window(id);
+                if removed {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "create_tab" => {
+                let mut cparts = arg.splitn(3, ' ');
+                let id: u32 = cparts.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                let window: u32 = cparts.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                let title = cparts.next().unwrap_or("Tab");
+                let created = b.create_tab(id, window, String::from(title));
+                if created {
+                    let _ = writeln!(out, "{}", b.state_line(id));
+                } else {
+                    let _ = writeln!(out, "exists");
+                }
+            }
             "create" => {
+                // Legacy form (window 0): create <id> <title>
                 let mut cparts = arg.splitn(2, ' ');
                 let id_str = cparts.next().unwrap_or("0");
                 let title = cparts.next().unwrap_or("Tab");
                 let id: u32 = id_str.parse().unwrap_or(0);
-                b.create_tab(id, String::from(title));
+                b.create_tab(id, 0, String::from(title));
                 let _ = writeln!(out, "ok");
             }
             "activate" => {
                 let id: u32 = arg.trim().parse().unwrap_or(0);
                 b.activate(id);
-                let _ = writeln!(out, "ok");
+                let _ = writeln!(out, "{}", b.state_line(id));
             }
             "navigate" => {
                 let mut parts = arg.splitn(2, ' ');
@@ -389,7 +758,18 @@ fn run_ipc() {
                 let url = parts.next().unwrap_or("").trim().to_string();
                 let ok = b.navigate(id, String::from(url));
                 if ok {
-                    let _ = writeln!(out, "ok");
+                    let _ = writeln!(out, "{}", b.state_line(id));
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "replace_url" => {
+                let mut parts = arg.splitn(2, ' ');
+                let id: u32 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let url = parts.next().unwrap_or("").trim().to_string();
+                let ok = b.replace_url(id, String::from(url));
+                if ok {
+                    let _ = writeln!(out, "{}", b.state_line(id));
                 } else {
                     let _ = writeln!(out, "missing");
                 }
@@ -398,7 +778,7 @@ fn run_ipc() {
                 let id: u32 = arg.trim().parse().unwrap_or(0);
                 let finished = b.finish_load(id);
                 if finished {
-                    let _ = writeln!(out, "ok");
+                    let _ = writeln!(out, "{}", b.state_line(id));
                 } else {
                     let _ = writeln!(out, "missing");
                 }
@@ -408,13 +788,20 @@ fn run_ipc() {
                 if id > 0 {
                     let ok = b.go_back_tab(id);
                     if ok {
-                        let _ = writeln!(out, "ok");
+                        let _ = writeln!(out, "{}", b.state_line(id));
                     } else {
                         let _ = writeln!(out, "missing");
                     }
                 } else {
                     b.go_back_active();
-                    let _ = writeln!(out, "ok");
+                    match b.active {
+                        Some(active_id) => {
+                            let _ = writeln!(out, "{}", b.state_line(active_id));
+                        }
+                        None => {
+                            let _ = writeln!(out, "missing");
+                        }
+                    }
                 }
             }
             "go_forward" => {
@@ -422,23 +809,48 @@ fn run_ipc() {
                 if id > 0 {
                     let ok = b.go_forward_tab(id);
                     if ok {
-                        let _ = writeln!(out, "ok");
+                        let _ = writeln!(out, "{}", b.state_line(id));
                     } else {
                         let _ = writeln!(out, "missing");
                     }
                 } else {
                     b.go_forward_active();
-                    let _ = writeln!(out, "ok");
+                    match b.active {
+                        Some(active_id) => {
+                            let _ = writeln!(out, "{}", b.state_line(active_id));
+                        }
+                        None => {
+                            let _ = writeln!(out, "missing");
+                        }
+                    }
+                }
+            }
+            "move_tab" => {
+                let mut parts = arg.splitn(2, ' ');
+                let id: u32 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let pos: usize = parts.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                let ok = b.move_tab(id, pos);
+                if ok {
+                    let _ = writeln!(out, "{}", b.state_line(id));
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "set_title" => {
+                let mut parts = arg.splitn(2, ' ');
+                let id: u32 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let title = parts.next().unwrap_or("").trim().to_string();
+                let ok = b.set_title(id, String::from(title));
+                if ok {
+                    let _ = writeln!(out, "{}", b.state_line(id));
+                } else {
+                    let _ = writeln!(out, "missing");
                 }
             }
             "close" => {
                 let id: u32 = arg.trim().parse().unwrap_or(0);
-                let removed = b.close_tab(id);
-                if removed {
-                    let _ = writeln!(out, "ok");
-                } else {
-                    let _ = writeln!(out, "missing");
-                }
+                let result = b.close_tab(id);
+                let _ = writeln!(out, "{}", result);
             }
             "tab_state" => {
                 let id: u32 = arg.trim().parse().unwrap_or(0);
@@ -447,6 +859,48 @@ fn run_ipc() {
                     let _ = writeln!(out, "{}", text);
                 } else {
                     let _ = writeln!(out, "missing");
+                }
+            }
+            "tab_history" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                match b.tab_history(id) {
+                    Some(text) => {
+                        let _ = writeln!(out, "{}", text);
+                    }
+                    None => {
+                        let _ = writeln!(out, "missing");
+                    }
+                }
+            }
+            "tab_title" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                match b.tab_title(id) {
+                    Some(text) => {
+                        let _ = writeln!(out, "{}", text);
+                    }
+                    None => {
+                        let _ = writeln!(out, "missing");
+                    }
+                }
+            }
+            "tabs" => {
+                let window: u32 = arg.trim().parse().unwrap_or(0);
+                let list = b.tabs_in_window(window);
+                if list.is_empty() {
+                    let _ = writeln!(out, "none");
+                } else {
+                    let _ = writeln!(out, "{}", list);
+                }
+            }
+            "window_active" => {
+                let window: u32 = arg.trim().parse().unwrap_or(0);
+                match b.window_active(window) {
+                    Some(id) => {
+                        let _ = writeln!(out, "{}", id);
+                    }
+                    None => {
+                        let _ = writeln!(out, "none");
+                    }
                 }
             }
             "state" => {
@@ -483,7 +937,11 @@ fn run_ipc() {
                 let _ = writeln!(out, "{}", b.bookmarks.count());
             }
             "bookmark_list" => {
-                let _ = writeln!(out, "{}", b.bookmarks.list());
+                if b.bookmarks.count() == 0 {
+                    let _ = writeln!(out, "none");
+                } else {
+                    let _ = writeln!(out, "{}", b.bookmarks.list());
+                }
             }
             "history_record" => {
                 let mut cparts = arg.splitn(2, ' ');
@@ -494,6 +952,34 @@ fn run_ipc() {
                     let _ = writeln!(out, "ok");
                 } else {
                     let _ = writeln!(out, "seen");
+                }
+            }
+            "history_seed" => {
+                // history_seed <url> <visits> <title>
+                let mut cparts = arg.splitn(3, ' ');
+                let url = cparts.next().unwrap_or("");
+                let visits: u32 = cparts.next().unwrap_or("1").trim().parse().unwrap_or(1);
+                let title = cparts.next().unwrap_or("");
+                b.history.seed(String::from(url), String::from(title), visits);
+                let _ = writeln!(out, "ok");
+            }
+            "history_remove" => {
+                let removed = b.history.remove(arg.trim());
+                if removed {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "history_rename" => {
+                let mut cparts = arg.splitn(2, ' ');
+                let url = cparts.next().unwrap_or("");
+                let title = cparts.next().unwrap_or("");
+                let renamed = b.history.rename(String::from(url), String::from(title));
+                if renamed {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
                 }
             }
             "history_has" => {
@@ -511,7 +997,11 @@ fn run_ipc() {
                 let _ = writeln!(out, "{}", b.history.count());
             }
             "history_list" => {
-                let _ = writeln!(out, "{}", b.history.list());
+                if b.history.count() == 0 {
+                    let _ = writeln!(out, "none");
+                } else {
+                    let _ = writeln!(out, "{}", b.history.list());
+                }
             }
             "history_clear" => {
                 b.history.clear();
@@ -528,15 +1018,15 @@ fn run_ipc() {
 #[test]
 fn two_tabs_are_created() {
     let mut b = Browser::new();
-    b.create_tab(1, String::from("Tab 1"));
-    b.create_tab(2, String::from("Tab 2"));
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
     assert!(b.tabs.len() == 2);
 }
 
 #[test]
 fn go_back_step_and_forward() {
     let mut b = Browser::new();
-    b.create_tab(1, String::from("Tab 1"));
+    b.create_tab(1, 1, String::from("Tab 1"));
     b.activate(1);
     b.navigate(1, String::from("https://example.com/"));
     b.navigate(1, String::from("https://example.com/a"));
@@ -553,8 +1043,8 @@ fn go_back_step_and_forward() {
 #[test]
 fn active_tab_is_tracked() {
     let mut b = Browser::new();
-    b.create_tab(1, String::from("Tab 1"));
-    b.create_tab(2, String::from("Tab 2"));
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
     b.activate(2);
     assert!(b.active_id() == Some(2));
     b.activate(1);
@@ -601,29 +1091,147 @@ fn history_record_dedups_by_url() {
 }
 
 #[test]
-fn close_tab_removes_and_clears_active() {
+fn close_active_tab_selects_next_successor() {
     let mut b = Browser::new();
-    b.create_tab(1, String::from("Tab 1"));
-    b.create_tab(2, String::from("Tab 2"));
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
+    b.create_tab(3, 1, String::from("Tab 3"));
     b.activate(1);
-    assert!(b.close_tab(1));
-    assert!(!b.close_tab(1));
+    assert!(b.close_tab(1) == String::from("ok|2"));
+    assert!(b.active_id() == Some(2));
+    assert!(b.window_active(1) == Some(2));
+    assert!(b.close_tab(2) == String::from("ok|3"));
+    assert!(b.close_tab(3) == String::from("ok|none"));
+    assert!(b.active_id() == None);
+    assert!(b.close_tab(3) == String::from("missing"));
+    assert!(b.tabs.len() == 0);
+}
+
+#[test]
+fn close_last_tab_selects_previous_successor() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
+    b.activate(2);
+    assert!(b.close_tab(2) == String::from("ok|1"));
+    assert!(b.active_id() == Some(1));
+}
+
+#[test]
+fn closing_background_tab_keeps_active() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
+    b.activate(1);
+    assert!(b.close_tab(2) == String::from("ok|none"));
+    assert!(b.active_id() == Some(1));
+    assert!(b.window_active(1) == Some(1));
+}
+
+#[test]
+fn per_window_active_is_independent() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("A"));
+    b.create_tab(2, 1, String::from("B"));
+    b.create_tab(3, 2, String::from("C"));
+    b.activate(1);
+    b.activate(3);
+    assert!(b.window_active(1) == Some(1));
+    assert!(b.window_active(2) == Some(3));
+    // Closing window 1's active tab must not disturb window 2's active.
+    assert!(b.close_tab(1) == String::from("ok|2"));
+    assert!(b.window_active(1) == Some(2));
+    assert!(b.window_active(2) == Some(3));
+}
+
+#[test]
+fn alloc_ids_are_monotonic_and_unique() {
+    let mut b = Browser::new();
+    assert!(b.alloc_ids(3) == 1);
+    assert!(b.alloc_ids(2) == 4);
+    assert!(b.alloc_ids(0) == 6);
+    assert!(b.alloc_ids(1) == 6);
+}
+
+#[test]
+fn move_tab_reorders_within_window() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("A"));
+    b.create_tab(2, 1, String::from("B"));
+    b.create_tab(3, 1, String::from("C"));
+    b.create_tab(4, 2, String::from("D"));
+    assert!(b.move_tab(3, 0));
+    let list = b.tabs_in_window(1);
+    assert!(list.starts_with("3|"));
+    assert!(b.move_tab(1, 2));
+    let list = b.tabs_in_window(1);
+    assert!(list.ends_with("1|0|0|false|false|false|false"));
+    // Window 2 untouched.
+    assert!(b.tabs_in_window(2).starts_with("4|"));
+    assert!(!b.move_tab(99, 0));
+}
+
+#[test]
+fn close_window_drops_its_tabs() {
+    let mut b = Browser::new();
+    b.register_window(1);
+    b.register_window(2);
+    b.create_tab(1, 1, String::from("A"));
+    b.create_tab(2, 2, String::from("B"));
+    b.activate(1);
+    assert!(b.close_window(1));
     assert!(b.tabs.len() == 1);
     assert!(b.active_id() == None);
+    assert!(!b.close_window(1));
+    assert!(b.window_active(2) == None);
+}
+
+#[test]
+fn replace_url_and_tab_history_round_trip() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("A"));
+    b.navigate(1, String::from("https://example.com/old"));
+    assert!(b.replace_url(1, String::from("https://example.com/new")));
+    assert!(b.tab_history(1) == Some(String::from("0\thttps://example.com/new")));
+    b.navigate(1, String::from("https://example.com/b"));
+    assert!(b.tab_history(1) == Some(String::from("1\thttps://example.com/new\thttps://example.com/b")));
+    assert!(b.tab_history(99) == None);
+}
+
+#[test]
+fn set_title_and_tab_title_round_trip() {
+    let mut b = Browser::new();
+    b.create_tab(1, 1, String::from("A"));
+    assert!(b.set_title(1, String::from("Hello | World")));
+    assert!(b.tab_title(1) == Some(String::from("title:Hello | World")));
+    assert!(!b.set_title(99, String::from("X")));
 }
 
 #[test]
 fn tab_state_reports_per_tab_navigation() {
     let mut b = Browser::new();
-    b.create_tab(1, String::from("Tab 1"));
-    b.create_tab(2, String::from("Tab 2"));
+    b.create_tab(1, 1, String::from("Tab 1"));
+    b.create_tab(2, 1, String::from("Tab 2"));
     b.activate(1);
     b.navigate(1, String::from("https://example.com/"));
     b.navigate(1, String::from("https://example.com/a"));
     let text = b.tab_state(1).unwrap();
     assert!(text.contains("|2|"));
-    assert!(text.contains("true|true"));
+    assert!(text.contains("true|false"));
     assert!(b.tab_state(99) == None);
+}
+
+#[test]
+fn history_seed_remove_and_rename() {
+    let mut b = Browser::new();
+    assert!(b.history.seed(String::from("https://example.com/"), String::from("Example"), 7));
+    assert!(b.history.visits("https://example.com/") == 7);
+    assert!(!b.history.seed(String::from("https://example.com/"), String::from("Renamed"), 3));
+    assert!(b.history.visits("https://example.com/") == 3);
+    assert!(b.history.rename(String::from("https://example.com/"), String::from("Final")));
+    assert!(b.history.list().contains("https://example.com/|Final|3"));
+    assert!(b.history.remove("https://example.com/"));
+    assert!(!b.history.remove("https://example.com/"));
 }
 
 #[test]
