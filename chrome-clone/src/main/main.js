@@ -8793,7 +8793,9 @@ class BrowserWindowController {
       }
       case 'history': {
         const history = this._internalHistoryData();
-        return { history, favicons: this._internalFaviconsFor('history', history.map((item) => item && item.url)) };
+        this.loadClosedTabs();
+        const closedTabs = (this.closedTabs || []).map((entry, index) => ({ index, url: entry.url, title: entry.title || '' }));
+        return { history, closedTabs, favicons: this._internalFaviconsFor('history', history.map((item) => item && item.url)) };
       }
       case 'newtab': {
         const shortcuts = [...store.data.shortcuts];
@@ -8859,6 +8861,25 @@ class BrowserWindowController {
             await Promise.all(ids.map((id) => (byId.has(id) ? browserCore.removeHistory(byId.get(id)).catch(() => {}) : null)));
           }
           store.removeHistory(ids);
+        }
+        break;
+      }
+      case 'history.closed-restore': {
+        this.loadClosedTabs();
+        const index = Number(payload.index);
+        if (Number.isInteger(index) && index >= 0 && index < this.closedTabs.length) {
+          const [entry] = this.closedTabs.splice(index, 1);
+          this.scheduleSessionSave();
+          if (entry && entry.url) this.createTab({ url: normalizeForLoad(entry.url), activate: true, blockAudibleAutoplay: true, history: entry.history || null });
+        }
+        break;
+      }
+      case 'history.closed-remove': {
+        this.loadClosedTabs();
+        const index = Number(payload.index);
+        if (Number.isInteger(index) && index >= 0 && index < this.closedTabs.length) {
+          this.closedTabs.splice(index, 1);
+          this.scheduleSessionSave();
         }
         break;
       }
@@ -10462,7 +10483,7 @@ function internalPageKind(host) {
 function internalPageSignature(host, data, controller) {
   switch (host) {
     case 'history':
-      return `h${store.historyVersion}:f${store.faviconsVersion}`;
+      return `h${store.historyVersion}:f${store.faviconsVersion}:c${JSON.stringify(data.closedTabs || [])}`;
     case 'bookmarks':
       return `c${store.collectionsVersion}:f${store.faviconsVersion}`;
     case 'reading-list':

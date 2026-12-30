@@ -7,6 +7,8 @@
   const summaryEl = document.getElementById('historySummary');
   const searchInput = document.getElementById('historySearch');
   const clearDataBtn = document.getElementById('clearDataBtn');
+  const closedSection = document.getElementById('closedSection');
+  const closedCard = document.getElementById('closedCard');
 
   let data = { history: [] };
   let query = '';
@@ -57,6 +59,48 @@
     return row;
   }
 
+  function closedRow(entry) {
+    const row = P.el('div', 'row');
+    row.appendChild(P.faviconIcon(entry.url, data.favicons));
+    const main = P.el('div', 'row-main');
+    const title = P.el('button', 'row-title', entry.title || entry.url);
+    title.type = 'button';
+    title.title = entry.url;
+    title.dataset.closedRestore = entry.index;
+    main.appendChild(title);
+    let hostPath;
+    try { const u = new URL(entry.url); hostPath = u.hostname + (u.pathname && u.pathname !== '/' ? u.pathname : ''); } catch { hostPath = entry.url; }
+    main.appendChild(P.el('div', 'row-sub', hostPath));
+    row.appendChild(main);
+    const actions = P.el('div', 'row-actions');
+    const restore = P.el('button', 'btn icon');
+    restore.type = 'button';
+    restore.title = 'Restore tab';
+    restore.setAttribute('aria-label', `Restore ${(entry.title || entry.url)}`);
+    restore.innerHTML = P.icon('history', 18);
+    restore.dataset.closedRestore = entry.index;
+    actions.appendChild(restore);
+    const remove = P.el('button', 'btn icon');
+    remove.type = 'button';
+    remove.title = 'Remove from recently closed';
+    remove.setAttribute('aria-label', `Remove ${entry.title || entry.url} from recently closed`);
+    remove.innerHTML = P.icon('close', 18);
+    remove.dataset.closedRemove = entry.index;
+    actions.appendChild(remove);
+    row.appendChild(actions);
+    return row;
+  }
+
+  closedCard.addEventListener('click', async (event) => {
+    const target = event.target && event.target.closest ? event.target.closest('[data-closed-restore],[data-closed-remove]') : null;
+    if (!target) return;
+    if (target.dataset.closedRestore != null) {
+      await bridge.action('history.closed-restore', { index: Number(target.dataset.closedRestore) });
+    } else if (target.dataset.closedRemove != null) {
+      await bridge.action('history.closed-remove', { index: Number(target.dataset.closedRemove) });
+    }
+  });
+
   listEl.addEventListener('click', async (event) => {
     const target = event.target && event.target.closest ? event.target.closest('[data-history-url],[data-history-remove]') : null;
     if (!target) return;
@@ -104,7 +148,16 @@
       String(entry.title || '').toLowerCase().includes(token) || String(entry.url || '').toLowerCase().includes(token)));
   }
 
+  function renderClosed() {
+    const closed = data.closedTabs || [];
+    closedSection.hidden = closed.length === 0;
+    if (!closed.length) return;
+    closedCard.textContent = '';
+    for (const entry of closed) closedCard.appendChild(closedRow(entry));
+  }
+
   function render() {
+    renderClosed();
     const all = data.history || [];
     const entries = filteredHistory();
     summaryEl.textContent = all.length === 0

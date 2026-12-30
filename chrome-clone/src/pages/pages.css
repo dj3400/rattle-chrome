@@ -699,3 +699,6 @@ body.history-page .row-sub {
     padding: 18px 16px 56px;
   }
 }
+
+/* History page: Recently closed section */
+.section-heading { font-size: 15px; font-weight: 500; margin: 18px 2px 8px; }
