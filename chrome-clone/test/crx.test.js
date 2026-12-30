@@ -208,12 +208,12 @@ test('storeDownloadUrl builds the standard CRX update URL', () => {
   const url = storeDownloadUrl(ID);
   assert.equal(
     url,
-    `https://clients2.google.com/service/update2/crx?response=redirect&prodversion=156.0.0.0&acceptformat=crx2,crx3&x=id%3D${ID}%26uc`,
+    `https://clients2.google.com/service/update2/crx?response=redirect&prodversion=159.0.0.0&acceptformat=crx2,crx3&x=id%3D${ID}%26uc`,
   );
   const parsed = new URL(url);
   assert.equal(parsed.origin + parsed.pathname, 'https://clients2.google.com/service/update2/crx');
   assert.equal(parsed.searchParams.get('response'), 'redirect');
-  assert.equal(parsed.searchParams.get('prodversion'), '156.0.0.0');
+  assert.equal(parsed.searchParams.get('prodversion'), '159.0.0.0');
   assert.equal(parsed.searchParams.get('acceptformat'), 'crx2,crx3');
   assert.equal(parsed.searchParams.get('x'), `id=${ID}&uc`);
 });
@@ -225,8 +225,8 @@ test('storeDownloadUrl encodes prodVersion and accepts a custom version', () => 
   const parsed = new URL(url);
   assert.equal(parsed.searchParams.get('prodversion'), '120.0.6099.109 beta+1');
   // Empty / null prodVersion falls back to the default.
-  assert.ok(storeDownloadUrl(ID, '').includes('prodversion=156.0.0.0&'));
-  assert.ok(storeDownloadUrl(ID, null).includes('prodversion=156.0.0.0&'));
+  assert.ok(storeDownloadUrl(ID, '').includes('prodversion=159.0.0.0&'));
+  assert.ok(storeDownloadUrl(ID, null).includes('prodversion=159.0.0.0&'));
 });
 
 test('storeDownloadUrl rejects IDs that are not 32 a-p characters', () => {

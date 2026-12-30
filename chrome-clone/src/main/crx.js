@@ -22,7 +22,7 @@ const { spawnSync } = require('node:child_process');
 const EXTENSION_ID_RE = /^[a-p]{32}$/;
 const CRX_MAGIC = 'Cr24';
 const CRX_UPDATE_ENDPOINT = 'https://clients2.google.com/service/update2/crx';
-const DEFAULT_PROD_VERSION = '156.0.0.0';
+const DEFAULT_PROD_VERSION = '159.0.0.0';
 
 // ---------------------------------------------------------------------------
 // Extension ID / URL parsing

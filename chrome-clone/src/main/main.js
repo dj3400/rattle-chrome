@@ -109,12 +109,24 @@ const PERSIST_PARTITION = 'persist:rattle-chrome';
 // HTTP User-Agent or in User-Agent Client Hints. Present a desktop Google
 // Chrome identity across navigation headers, navigator.userAgent,
 // navigator.userAgentData and the small window.chrome surface normal web pages
-// expect. Use the runtime's real Chromium version so the UA, Client Hints,
-// high-entropy hints and JavaScript APIs all agree (the UI itself is modelled
-// on Chrome 159). RATTLE_CHROME_COMPAT_VERSION overrides the full version
-// (used to verify the Web Store banner against the newest stable Chrome).
-const CHROME_COMPAT_FULL = String(process.env.RATTLE_CHROME_COMPAT_VERSION || process.versions.chrome || '156.0.8078.109');
-const CHROME_COMPAT_MAJOR = CHROME_COMPAT_FULL.split('.')[0] || '156';
+// expect. The claimed version must agree across the UA string, Client Hints,
+// high-entropy hints and JavaScript APIs, and must match the installed Chrome
+// this build mirrors (159.0.8154.113, measured byte-identical on the wire:
+// UA, sec-ch-ua brands and GREASE spelling). Claiming the bundled engine's
+// older major (156) while the UI mirrors Chrome 159 is a detectable version
+// divergence: services such as Netflix serve their legacy fallback sign-in
+// (email link instead of sign-in code) to older majors. When the bundled
+// Chromium reaches major >= 159 its real version is claimed instead, so the
+// identity never trails the engine. RATTLE_CHROME_COMPAT_VERSION overrides
+// the full version (used to verify against a specific Chrome build).
+const CHROME_COMPAT_FLOOR_FULL = '159.0.8154.113';
+const engineChromeFull = String(process.versions.chrome || '');
+const engineChromeMajor = Number(engineChromeFull.split('.')[0] || 0);
+const CHROME_COMPAT_FULL = String(
+  process.env.RATTLE_CHROME_COMPAT_VERSION
+  || (engineChromeMajor >= 159 ? engineChromeFull : CHROME_COMPAT_FLOOR_FULL),
+);
+const CHROME_COMPAT_MAJOR = CHROME_COMPAT_FULL.split('.')[0] || '159';
 // The GREASE brand string rotates per Chromium major; match the value real
 // Chrome emits for the claimed major so Client Hints stay self-consistent.
 const CHROME_COMPAT_GREASE = Number(CHROME_COMPAT_MAJOR) >= 159 ? 'Not/A)Brand' : 'Not:A-Brand';
@@ -137,9 +149,9 @@ const CHROME_COMPAT_DEVICE_MEMORY = (() => {
   while (bucket < gb && bucket < 32) bucket *= 2;
   return String(bucket);
 })();
-// Brand list/order and GREASE brand must match what the bundled Chromium
-// runtime natively generates for this major version ("Not:A-Brand";v="8" on
-// Chromium 156). A stale "Not_A Brand";v="24" list made the spoofed Chrome
+// Brand list/order and GREASE brand must match what real Chrome generates
+// for the claimed major version ("Not/A)Brand";v="8" on Chrome 159,
+// "Not:A-Brand";v="8" below it). A stale "Not_A Brand";v="24" list made the spoofed Chrome
 // identity on documents/scripts contradict the native Chromium hints the same
 // browser sent on images, fonts and pings, which fingerprinting sites (e.g.
 // Amazon sign-in) can detect.
@@ -195,18 +207,8 @@ const CHROME_COMPAT_PAGE_SCRIPT = `(() => {
       get() { return languages; },
     });
     const chrome = window.chrome || {};
-    if (!chrome.app) {
-      chrome.app = {
-        isInstalled: false,
-        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-        getDetails: () => null,
-        getIsInstalled: () => false,
-        installState: () => 'not_installed',
-        runningState: () => 'cannot_run',
-      };
-    }
-    if (!chrome.csi) chrome.csi = () => ({ onloadT: Date.now(), startE: Date.now(), pageT: 0, tran: 15 });
+    // Key order matches real Chrome's window.chrome surface
+    // (Object.keys -> [loadTimes, csi, app], measured against Chrome 159).
     if (!chrome.loadTimes) {
       chrome.loadTimes = () => ({
         commitLoadTime: Date.now() / 1000,
@@ -223,6 +225,18 @@ const CHROME_COMPAT_PAGE_SCRIPT = `(() => {
         wasFetchedViaSpdy: true,
         wasNpnNegotiated: true,
       });
+    }
+    if (!chrome.csi) chrome.csi = () => ({ onloadT: Date.now(), startE: Date.now(), pageT: 0, tran: 15 });
+    if (!chrome.app) {
+      chrome.app = {
+        isInstalled: false,
+        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+        getDetails: () => null,
+        getIsInstalled: () => false,
+        installState: () => 'not_installed',
+        runningState: () => 'cannot_run',
+      };
     }
     window.chrome = chrome;
   } catch { /* page may have frozen navigator */ }

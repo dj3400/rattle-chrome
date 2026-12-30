@@ -328,24 +328,20 @@ if (/^https?:$/.test(window.location.protocol)) {
 // Electron Client Hints (navigator.userAgentData) or lack the small
 // window.chrome surface it expects. Main.js also rewrites the HTTP headers.
 if (/^https?:$/.test(window.location.protocol)) {
-  // Match the runtime's real Chromium version (also used by the main process
+  // Match the main-process compat version (also used by the main process
   // User-Agent and Client Hints headers) so page-visible and HTTP identities
   // never contradict each other.
-  const uaVersionMatch = /Chrome\/([\d.]+)/.exec(navigator.userAgent || '');
   // The HTTP layer sends the FULL build (e.g. sec-ch-ua-full-version:
-  // "156.0.8078.109") while the UA string itself is reduced to major.0.0.0;
+  // "159.0.8154.113") while the UA string itself is reduced to major.0.0.0;
   // parsing the full version out of the UA therefore produced a reduced
-  // "156.0.0.0" that contradicted the wire Client Hints on every page
+  // "159.0.0.0" that contradicted the wire Client Hints on every page
   // (fingerprinting/bot checks such as reCAPTCHA and Netflix sign-in can
-  // see the mismatch). Main passes its authoritative compat version (env
-  // override or the runtime's real Chromium build) via additionalArguments;
-  // fall back to process.versions.chrome, then the UA.
+  // see the mismatch). Main passes its authoritative compat version via
+  // additionalArguments; fall back to the claimed floor, then the UA.
   const passedVersionArg = (process.argv || []).find((arg) => /^--rattle-chrome-version=/.test(String(arg)));
   const chromeFullVersion = (passedVersionArg && String(passedVersionArg).split('=')[1].trim())
-    || (process.versions && process.versions.chrome)
-    || (uaVersionMatch && uaVersionMatch[1])
-    || '156.0.8078.109';
-  const chromeMajorVersion = String(chromeFullVersion).split('.')[0] || '156';
+    || '159.0.8154.113';
+  const chromeMajorVersion = String(chromeFullVersion).split('.')[0] || '159';
   // GREASE brand rotates per Chromium major; keep in sync with main.js.
   const chromeGreaseBrand = Number(chromeMajorVersion) >= 159 ? 'Not/A)Brand' : 'Not:A-Brand';
   let chromePlatformVersion = '15.0.0';
@@ -495,18 +491,7 @@ if (/^https?:$/.test(window.location.protocol)) {
             } catch { /* keep native capability report */ }
           }
           const chrome = window.chrome || {};
-          if (!chrome.app) {
-            chrome.app = {
-              isInstalled: false,
-              InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-              RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-              getDetails: () => null,
-              getIsInstalled: () => false,
-              installState: () => 'not_installed',
-              runningState: () => 'cannot_run',
-            };
-          }
-          if (!chrome.csi) chrome.csi = () => ({ onloadT: Date.now(), startE: Date.now(), pageT: 0, tran: 15 });
+          // Key order matches real Chrome ([loadTimes, csi, app]).
           if (!chrome.loadTimes) {
             chrome.loadTimes = () => ({
               commitLoadTime: Date.now() / 1000,
@@ -523,6 +508,18 @@ if (/^https?:$/.test(window.location.protocol)) {
               wasFetchedViaSpdy: true,
               wasNpnNegotiated: true,
             });
+          }
+          if (!chrome.csi) chrome.csi = () => ({ onloadT: Date.now(), startE: Date.now(), pageT: 0, tran: 15 });
+          if (!chrome.app) {
+            chrome.app = {
+              isInstalled: false,
+              InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+              RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+              getDetails: () => null,
+              getIsInstalled: () => false,
+              installState: () => 'not_installed',
+              runningState: () => 'cannot_run',
+            };
           }
           window.chrome = chrome;
         } catch { /* page may have frozen navigator */ }
