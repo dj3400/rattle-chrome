@@ -5204,6 +5204,7 @@ class BrowserWindowController {
     this.tabGroups = new Map();
     this.tabGroupSeq = 0;
     this.activeTabId = null;
+    this.splitFocusedId = null;
     this.closedTabs = [];
     this.closedTabsLoaded = false;
     this.restorableSession = null;
@@ -5568,14 +5569,27 @@ class BrowserWindowController {
     const pageHeight = Math.max(0, height - pageTop);
     const devtoolsShown = this.isDevToolsDockedFor(tab);
     const devtoolsHeight = devtoolsShown ? Math.min(pageHeight, Math.max(120, Math.round(pageHeight * DEVTOOLS_DOCK_RATIO))) : 0;
+    const splitPartner = this.htmlFullscreenTabId ? null : this.syncSplitViews();
     if (tab && tab.view) {
       const palette = chromePalette(currentTheme(this), this.incognito);
-      tab.view.setBounds({
-        x: 0,
-        y: pageTop,
-        width,
-        height: Math.max(0, pageHeight - devtoolsHeight),
-      });
+      const pageH = Math.max(0, pageHeight - devtoolsHeight);
+      if (splitPartner && splitPartner.view) {
+        // Split view: host takes the left half, its partner the right half.
+        const leftW = Math.floor(width / 2);
+        tab.view.setBounds({ x: 0, y: pageTop, width: leftW, height: pageH });
+        try {
+          if (!this.win.contentView.children.includes(splitPartner.view)) this.win.contentView.addChildView(splitPartner.view);
+          splitPartner.view.setBounds({ x: leftW, y: pageTop, width: Math.max(0, width - leftW), height: pageH });
+          splitPartner.view.setVisible(true);
+        } catch { /* ignore */ }
+      } else {
+        tab.view.setBounds({
+          x: 0,
+          y: pageTop,
+          width,
+          height: pageH,
+        });
+      }
       try { tab.view.setBackgroundColor(palette.page); } catch { /* ignore */ }
     }
     if (this.devtoolsView) {
@@ -5631,7 +5645,7 @@ class BrowserWindowController {
   }
 
   focusActive() {
-    const tab = this.activeTab();
+    const tab = this.activePaneTab();
     if (tab && tab.wc) {
       try { tab.wc.focus(); } catch { /* ignore */ }
     }
@@ -5802,6 +5816,38 @@ class BrowserWindowController {
     return this.activeTabId ? this.tabs.get(this.activeTabId) || null : null;
   }
 
+  splitPartnerFor(tab) {
+    if (!tab || !tab.splitPartnerId) return null;
+    const partner = this.tabs.get(tab.splitPartnerId);
+    if (!partner || !partner.isSplitPartner || partner.splitHostId !== tab.id) return null;
+    return partner;
+  }
+
+  // The tab the toolbar acts on: the focused split pane when split view is
+  // open on the active tab, otherwise the active tab itself.
+  activePaneTab() {
+    const tab = this.activeTab();
+    if (!tab) return null;
+    const partner = this.splitPartnerFor(tab);
+    if (partner && this.splitFocusedId === partner.id) return partner;
+    return tab;
+  }
+
+  // A split partner is only visible while its host is the active tab (and
+  // neither window nor HTML fullscreen covers the page area). It keeps
+  // every other partner hidden like a background tab.
+  syncSplitViews() {
+    if (!this.win || this.win.isDestroyed()) return null;
+    const host = this.activeTab();
+    const partner = host ? this.splitPartnerFor(host) : null;
+    const show = Boolean(partner && !this.win.isFullScreen());
+    for (const tab of this.tabs.values()) {
+      if (!tab.isSplitPartner || !tab.view) continue;
+      try { tab.view.setVisible(Boolean(show && tab.id === partner.id)); } catch { /* ignore */ }
+    }
+    return show ? partner : null;
+  }
+
   // ----- Rattle core consumption -----
   // The Rattle browser-slice binary owns tab/navigation/bookmark/history
   // state. JS issues commands and applies the state-line replies; JS keeps
@@ -5873,6 +5919,7 @@ class BrowserWindowController {
       history = null,
       favicon = '',
       blockAudibleAutoplay = false,
+      splitPartnerOf = null,
     } = options;
 
     const id = allocTabId();
@@ -5908,6 +5955,13 @@ class BrowserWindowController {
       // playback on its own. The tab preload treats this as "no media
       // engagement" until the user actually interacts with the page.
       blockAudibleAutoplay: Boolean(blockAudibleAutoplay),
+      // Split view partner state: the partner is a real core-owned tab (its
+      // own navigation stack in Rattle) that is displayed as the right pane
+      // of its host instead of in the tab strip. The host names its partner;
+      // pane focus is view state and lives on the controller, not the core.
+      isSplitPartner: Boolean(splitPartnerOf),
+      splitHostId: splitPartnerOf || null,
+      splitPartnerId: null,
       zoom: 1,
       error: null,
       showingError: false,
@@ -6262,13 +6316,19 @@ class BrowserWindowController {
     // background: Chromium throttles their timers to ~1/min, so inbound
     // gateway frames and heartbeats stall and the chat/call session drops.
     const active = this.tabs.get(this.activeTabId);
+    // A visible split partner is on screen like the active tab: never
+    // throttle it.
+    const visiblePartner = active ? this.splitPartnerFor(active) : null;
     for (const tab of this.tabs.values()) {
-      if (!tab || tab === active || !tab.wc || tab.wc.isDestroyed()) continue;
+      if (!tab || tab === active || tab === visiblePartner || !tab.wc || tab.wc.isDestroyed()) continue;
       const keepAlive = tab.hasLiveConnections || isLiveConnectionTabUrl(tab.actualUrl || tab.url);
       try { tab.wc.setBackgroundThrottling(!keepAlive); } catch { /* ignore */ }
     }
     if (active && active.wc && !active.wc.isDestroyed()) {
       try { active.wc.setBackgroundThrottling(false); } catch { /* ignore */ }
+    }
+    if (visiblePartner && visiblePartner.id !== (active && active.id) && visiblePartner.wc && !visiblePartner.wc.isDestroyed()) {
+      try { visiblePartner.wc.setBackgroundThrottling(false); } catch { /* ignore */ }
     }
   }
 
@@ -6345,6 +6405,18 @@ class BrowserWindowController {
   activateTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    if (tab.isSplitPartner) {
+      // Partners are never the strip-active tab: activating one only moves
+      // pane focus within its host's split view (the core's active tab
+      // stays the host, so no core activation is issued here).
+      const host = this.tabs.get(tab.splitHostId);
+      if (host && host.id === this.activeTabId && this.splitPartnerFor(host)) {
+        this.splitFocusedId = tab.id;
+        this.layout();
+        this.notifyState();
+      }
+      return;
+    }
     const rattleId = rattleNumericTabId(tab);
     if (rattleRunning() && rattleId != null) {
       browserCore.activateTab(rattleId).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
@@ -6374,6 +6446,9 @@ class BrowserWindowController {
     if (!tab.view) return;
     const changed = this.activeTabId !== id;
     this.activeTabId = id;
+    // A freshly activated tab is its own focused pane; any stale split
+    // focus from the previous tab must not leak into the toolbar state.
+    this.splitFocusedId = id;
     tab.lastActiveAt = Date.now();
     tab.discarded = false;
     this.applyTabThrottling();
@@ -6423,6 +6498,21 @@ class BrowserWindowController {
   closeTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
+    if (tab.isSplitPartner) {
+      // Closing a partner never records it as a closed tab and never
+      // steals activation from its host.
+      const host = this.tabs.get(tab.splitHostId);
+      if (host && host.splitPartnerId === id) host.splitPartnerId = null;
+      if (this.splitFocusedId === id) this.splitFocusedId = host ? host.id : null;
+      options = { ...options, recordClosed: false };
+    } else if (tab.splitPartnerId) {
+      // Closing a split host closes its partner with it (the partner close
+      // runs first so the host branch below sees a clean tab list).
+      const partnerId = tab.splitPartnerId;
+      tab.splitPartnerId = null;
+      if (this.splitFocusedId === partnerId) this.splitFocusedId = null;
+      this.closeTab(partnerId, { recordClosed: false });
+    }
     if (this.devtoolsTabId === id) this.closeDockedDevTools();
     const closedHistory = tab.wc ? snapshotNavigationHistory(tab.wc)
       : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, tab.actualUrl || tab.targetUrl) : null);
@@ -6490,6 +6580,57 @@ class BrowserWindowController {
       this.notifyState();
     }
     this.scheduleSessionSave();
+  }
+
+  // ----- split view -----
+  // Chrome's "Open link in split view": the link opens in a second pane of
+  // the same window. The partner is a genuine core-owned tab (own Rattle
+  // navigation stack) that the strip never shows; the host stays the
+  // window's active tab in the core.
+  openLinkInSplitView(sourceTab, targetUrl) {
+    const url = String(targetUrl || '');
+    if (!sourceTab || !/^https?:\/\//i.test(url)) return null;
+    const host = sourceTab.isSplitPartner ? this.tabs.get(sourceTab.splitHostId) : sourceTab;
+    if (!host || host.id !== this.activeTabId) return null;
+    const existing = this.splitPartnerFor(host);
+    if (existing) {
+      this.splitFocusedId = existing.id;
+      this.navigateTab(existing, url);
+      this.layout();
+      this.notifyState();
+      return existing;
+    }
+    const partner = this.createTab({ url, activate: false, background: false, splitPartnerOf: host.id, blockAudibleAutoplay: true });
+    if (!partner) return null;
+    host.splitPartnerId = partner.id;
+    this.splitFocusedId = partner.id;
+    try {
+      if (partner.view && this.win && !this.win.isDestroyed() && !this.win.contentView.children.includes(partner.view)) {
+        this.win.contentView.addChildView(partner.view);
+      }
+    } catch { /* ignore */ }
+    this.applyTabThrottling();
+    this.layout();
+    this.notifyState();
+    this.scheduleSessionSave();
+    if (partner.wc && !partner.wc.isDestroyed()) {
+      try { partner.wc.focus(); } catch { /* ignore */ }
+    }
+    return partner;
+  }
+
+  closeSplitView() {
+    const host = this.activeTab();
+    const partner = host ? this.splitPartnerFor(host) : null;
+    if (!host || !partner) return false;
+    host.splitPartnerId = null;
+    this.splitFocusedId = host.id;
+    this.closeTab(partner.id, { recordClosed: false });
+    this.layout();
+    this.notifyState();
+    this.scheduleSessionSave();
+    this.focusActive();
+    return true;
   }
 
   moveTab(id, toIndex) {
@@ -6784,10 +6925,15 @@ class BrowserWindowController {
   }
 
   cycleTab(direction) {
-    if (this.tabOrder.length < 2) return;
-    const current = this.tabOrder.indexOf(this.activeTabId);
-    const next = (current + direction + this.tabOrder.length) % this.tabOrder.length;
-    this.activateTab(this.tabOrder[next]);
+    // Split partners are not strip tabs, so cycling skips them like Chrome.
+    const visible = this.tabOrder.filter((id) => {
+      const tab = this.tabs.get(id);
+      return tab && !tab.isSplitPartner;
+    });
+    if (visible.length < 2) return;
+    const current = visible.indexOf(this.activeTabId);
+    const next = (current + direction + visible.length) % visible.length;
+    this.activateTab(visible[next]);
   }
 
   selectTabByIndex(index) {
@@ -6896,7 +7042,7 @@ class BrowserWindowController {
   }
 
   navigateActiveInput(input) {
-    const tab = this.activeTab();
+    const tab = this.activePaneTab();
     if (!tab) return;
     // Typing a URL/search in the omnibox is a deliberate user navigation, so
     // the Chrome media-engagement rules apply to the destination again.
@@ -6905,7 +7051,7 @@ class BrowserWindowController {
   }
 
   goBack() {
-    const tab = this.activeTab();
+    const tab = this.activePaneTab();
     if (tab && tab.wc && tab.canGoBack) {
       bumpTabNavToken(tab);
       rattleExpectBackForward(tab);
@@ -6918,7 +7064,7 @@ class BrowserWindowController {
   }
 
   goForward() {
-    const tab = this.activeTab();
+    const tab = this.activePaneTab();
     if (tab && tab.wc && tab.canGoForward) {
       bumpTabNavToken(tab);
       rattleExpectBackForward(tab);
@@ -6947,7 +7093,7 @@ class BrowserWindowController {
   }
 
   stopLoading() {
-    const tab = this.activeTab();
+    const tab = this.activePaneTab();
     if (!tab) return;
     // Cancel any deferred navigation still waiting on extension restore.
     bumpTabNavToken(tab);
@@ -7766,6 +7912,13 @@ class BrowserWindowController {
     });
 
     wc.on('focus', () => {
+      // Clicking a split pane makes it the pane the toolbar acts on. Only
+      // track this while split view is actually open on the active tab —
+      // ordinary page focus must not manufacture a stale pane focus.
+      const host = this.activeTab();
+      if (host && this.splitPartnerFor(host) && (tab.id === host.id || tab.id === host.splitPartnerId)) {
+        this.splitFocusedId = tab.id;
+      }
       this.notifyState();
     });
   }
@@ -7905,6 +8058,7 @@ class BrowserWindowController {
       template.push(
         { label: 'Open link in new tab', enabled: linkAllowed, click: () => { if (linkAllowed) this.createTab({ url: params.linkURL, activate: false, background: true, blockAudibleAutoplay: true }); } },
         { label: 'Open link in new window', enabled: linkAllowed, click: () => { if (linkAllowed) createBrowserWindow({ incognito: this.incognito, initialUrl: params.linkURL }); } },
+        { label: 'Open link in split view', enabled: linkAllowed, click: () => { if (linkAllowed) this.openLinkInSplitView(tab, params.linkURL); } },
         {
           label: 'Open link in Incognito window',
           enabled: linkAllowed,
@@ -8619,6 +8773,10 @@ class BrowserWindowController {
     for (const id of this.tabOrder) {
       const tab = this.tabs.get(id);
       if (!tab) continue;
+      // Split partners are view state of their host, not session tabs:
+      // restoring a session brings the host back alone (documented v1
+      // limitation vs Chrome, which restores the pairing).
+      if (tab.isSplitPartner) continue;
       if (tab.id === this.activeTabId) activeIndex = tabs.length;
       const url = tab.error && tab.error.url ? tab.error.url : tab.actualUrl;
       tabs.push({
@@ -8688,6 +8846,8 @@ class BrowserWindowController {
       lastActiveAt: Number(tab.lastActiveAt) || 0,
       favicon: tab.favicon,
       isLoading: tab.isLoading,
+      isSplitPartner: Boolean(tab.isSplitPartner),
+      splitPartnerId: tab.splitPartnerId || null,
       canGoBack: tab.canGoBack,
       canGoForward: tab.canGoForward,
       isPinned: tab.isPinned,
@@ -8718,6 +8878,8 @@ class BrowserWindowController {
       incognito: this.incognito,
       theme,
       activeTabId: this.activeTabId,
+      splitPartnerTabId: (() => { const host = this.activeTab(); const partner = host ? this.splitPartnerFor(host) : null; return partner ? partner.id : null; })(),
+      splitFocusedTabId: (() => { const host = this.activeTab(); const partner = host ? this.splitPartnerFor(host) : null; if (!host || !partner) return null; return this.splitFocusedId === partner.id ? partner.id : host.id; })(),
       groups: [...this.tabGroups.values()].map((group) => ({ id: group.id, title: group.title, color: group.color, collapsed: Boolean(group.collapsed) })),
       tabs: this.tabOrder.map((id) => this.tabState(this.tabs.get(id))).filter(Boolean),
       canRestoreTabs: this.restorableTabCount() > 0,
@@ -10563,8 +10725,16 @@ class BrowserWindowController {
         this.goForward();
         break;
       case 'nav:reload':
-        this.reloadTab(payload.id ? this.tabs.get(payload.id) : active, Boolean(payload.ignoreCache));
+        this.reloadTab(payload.id ? this.tabs.get(payload.id) : this.activePaneTab(), Boolean(payload.ignoreCache));
         break;
+      case 'split:close':
+        this.closeSplitView();
+        break;
+      case 'split:open': {
+        const source = active;
+        if (source && payload.url) this.openLinkInSplitView(source, String(payload.url));
+        break;
+      }
       case 'nav:stop':
         this.stopLoading();
         break;
@@ -10575,10 +10745,11 @@ class BrowserWindowController {
         this.navigateActiveInput(payload.input || '');
         break;
       case 'nav:search': {
-        if (!active) break;
-        active.blockAudibleAutoplay = false;
+        const pane = this.activePaneTab();
+        if (!pane) break;
+        pane.blockAudibleAutoplay = false;
         const query = String(payload.query || '');
-        this.navigateTabResolved(active, {
+        this.navigateTabResolved(pane, {
           kind: 'search',
           page: '',
           url: searchUrlFor(store.settings.searchEngine, query),

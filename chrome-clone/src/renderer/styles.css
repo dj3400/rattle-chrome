@@ -1172,6 +1172,23 @@ html[data-theme="dark"] .restore-prompt-btn:active {
   cursor: default;
 }
 
+.split-close-chip {
+  height: 24px;
+  flex: none;
+  border: 0;
+  border-radius: 8px;
+  padding: 0 10px;
+  background: var(--chip-bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.split-close-chip:hover {
+  background: var(--toolbar-hover, var(--chip-bg));
+}
+
 .toolbar-right {
   display: flex;
   align-items: center;

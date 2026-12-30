@@ -25,6 +25,7 @@
   const reloadIcon = $('reloadIcon');
   const stopIcon = $('stopIcon');
   const homeBtn = $('homeBtn');
+  const splitCloseBtn = $('splitCloseBtn');
   const omnibox = $('omnibox');
   const omniboxInput = $('omniboxInput');
   const omniboxDropdown = $('omniboxDropdown');
@@ -191,7 +192,12 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   function activeTab() {
     if (!state) return null;
-    return state.tabs.find((tab) => tab.id === state.activeTabId) || null;
+    // In split view the toolbar follows the focused pane; the strip's
+    // active tab (and its highlight) stays the host.
+    const pane = state.splitFocusedTabId
+      ? state.tabs.find((tab) => tab.id === state.splitFocusedTabId)
+      : null;
+    return pane || state.tabs.find((tab) => tab.id === state.activeTabId) || null;
   }
 
   function hostOf(url) {
@@ -1085,7 +1091,8 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   function renderTabs() {
     if (!state) return;
-    const tabs = state.tabs || [];
+    // Split partners live in the right pane, never in the strip.
+    const tabs = (state.tabs || []).filter((tab) => !tab.isSplitPartner);
     // Reconcile tab nodes in place instead of rebuilding the strip. Title,
     // favicon, loading and audible updates now only touch the changed tab,
     // which removes flicker/stutter during page loads and tab switching.
@@ -1230,6 +1237,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     reloadBtn.setAttribute('aria-label', loading ? 'Stop loading' : 'Reload');
     reloadBtn.dataset.mode = loading ? 'stop' : 'reload';
     homeBtn.hidden = !(state.settings && state.settings.showHomeButton === true);
+    if (splitCloseBtn) splitCloseBtn.hidden = !state.splitPartnerTabId;
     translateBtn.hidden = !(tab && tab.canTranslate);
 
     if (!omniboxFocused) syncOmniboxFromActive();
@@ -1759,6 +1767,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     else api.command({ type: 'nav:reload' });
   });
   homeBtn.addEventListener('click', () => api.command({ type: 'nav:home' }));
+  if (splitCloseBtn) splitCloseBtn.addEventListener('click', () => api.command({ type: 'split:close' }));
 
   siteControlsBtn.addEventListener('mousedown', (event) => event.preventDefault());
   siteControlsBtn.addEventListener('click', () => {
