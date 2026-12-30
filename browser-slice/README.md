@@ -12,7 +12,7 @@ Implements (in Rattle, via the genuine Rattle compiler `cargo-rattle`):
 - `Bookmarks`: session-scoped in-memory bookmark state — add (idempotent
   per URL), remove (by URL), existence check, count and a best-effort
   list. The Electron store remains the persistence/sync authority
-  (tombstones, sync, indexes); the Rattle binary owns the in-session
+  (tombstones, sync, indexes); the Rattle binary tracks the in-session
   transitions.
 
 Run with the Rattle toolchain:
@@ -60,10 +60,10 @@ Run with: `browser_slice.exe ipc` (stdin/stdout protocol) or no arguments
 
 ## Integration status (Milestone 2)
 
-The slice is wired into the Electron main process as the owner of the Tab/Browser
-state transitions (tab creation, active-tab selection, navigation, loading-state
-finalization, back/forward stepping) and the session-scoped bookmark state
-(add/remove/has/count/list). The Electron app spawns the Rattle-compiled
+The slice is wired into the Electron main process as a parallel in-session mirror of
+the Tab/Browser state transitions (tab creation, active-tab selection, navigation,
+loading-state finalization, back/forward stepping) and the session-scoped bookmark
+state (add/remove/has/count/list). The Electron app spawns the Rattle-compiled
 binary and sends commands via stdin; the binary tracks the state independently of
 the JS tab/navigation/bookmark logic. The JS fallback remains for operations the
 Rattle binary cannot cover (e.g. closing tabs, pinning, tab groups, and the
@@ -82,4 +82,6 @@ Evidence (this session):
   `bookmark_remove` → `ok`; repeat remove → `missing`; `bookmark_count` → `0`.
 - Tests: `npm test` → 193/193; `npm run smoke` → 116/116.
 
-The slice owns navigation/tab state transitions; Chromium owns rendering and network.
+The slice tracks navigation/tab and bookmark state transitions as a parallel
+in-session mirror; JS remains the runtime authority for rendering and persistence,
+and Chromium owns rendering and network.

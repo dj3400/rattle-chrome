@@ -50,16 +50,16 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Subsystem | Owner now | Target owner | Status |
 |---|---|---|---|
 | Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — Electron prefers the Rattle-compiled binary (`rattle-browser-core.rattle.exe` on Windows, `.rattle` on Linux); Rust stand-in remains as parity-tested fallback |
-| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle owns Tab/Browser state transitions (create/activate/navigate/finish_load/go_back/go_forward); JS fallback for operations the slice cannot cover |
+| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle tracks a parallel in-session mirror of Tab/Browser state transitions (create/activate/navigate/finish_load/go_back/go_forward) via IPC; JS remains the runtime authority for rendering and persistence |
 | Profiles / sessions | JS store (`profile.json`) + Electron partitions | Rattle core | not started |
-| Bookmarks | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle owns session-scoped bookmark state transitions (add/remove/has/count/list) via IPC; JS store remains the persistence/sync authority (tombstones, sync, indexes) |
+| Bookmarks | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle tracks a parallel in-session mirror of bookmark transitions (add/remove/has/count/list) via IPC; JS store remains the persistence/sync/rendering authority (tombstones, sync, indexes) |
 | History (browsing) | JS store | Rattle core | not started |
 | Downloads / cookies / permissions | Electron / JS | Rattle core (policy) + Chromium (storage) | not started |
 | Rendering / GPU / media / DRM | Chromium (external) | Chromium (external) | boundary explicit — NOT Rattle |
 
 **Architecture requirement:** Rattle owns state transitions; JavaScript/Rust remain only at documented native boundaries (OS, Electron shell, Chromium). No silent Rust stand-in for migrated logic.
 
-**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary owns Tab/Browser state transitions and the session-scoped bookmark state (add/remove/has/count/list); the JS fallback remains for operations the slice cannot cover (closing tabs, pinning, tab groups, persistence/sync). The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`.
+**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary tracks a parallel in-session mirror of Tab/Browser state transitions and bookmark state transitions (add/remove/has/count/list); JS remains the runtime authority for rendering and persistence until the migration is complete. The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`. Genuine ownership requires the main process to read back from Rattle and render/persist from it — the remaining M2 step.
 
 ---
 

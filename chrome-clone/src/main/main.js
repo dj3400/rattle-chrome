@@ -2499,9 +2499,10 @@ function getCoreExecutable() {
 }
 
 function getBrowserCoreExecutable() {
-  // The Rattle-compiled browser-slice binary is the genuinely-compiled Rattle
-  // owner of Tab/Browser state transitions. It is preferred over the JS
-  // tab/navigation logic.
+  // The Rattle-compiled browser-slice binary tracks a parallel in-session
+  // mirror of Tab/Browser and bookmark state transitions. It is preferred
+  // over the JS tab/navigation logic; JS remains the runtime authority for
+  // rendering and persistence until the migration is complete.
   const candidates = [];
   if (app.isPackaged) {
     candidates.push(path.join(process.resourcesPath, 'browser_slice.exe'));
@@ -5406,9 +5407,10 @@ class BrowserWindowController {
     return this.activeTabId ? this.tabs.get(this.activeTabId) || null : null;
   }
 
-  // Send a tab/navigation state transition to the Rattle-compiled browser-slice
-  // binary. The Rattle binary owns the Tab/Browser state transitions; the JS
-  // tab/navigation logic remains as the fallback. Fire-and-forget: failures are
+  // Send a tab/navigation/bookmark state transition to the Rattle-compiled
+  // browser-slice binary. The Rattle binary tracks a parallel in-session
+  // mirror of the state; the JS tab/navigation/bookmark logic remains as the
+  // runtime authority. Fire-and-forget: failures are
   // logged but never block the UI. Newlines are stripped so a title containing
   // a line break can never split the line-delimited IPC protocol.
   _trackInRattle(command) {

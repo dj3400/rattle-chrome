@@ -3,10 +3,12 @@
 // RattleBrowserCore: the Rattle-native browser core (browser-slice).
 //
 // Spawns the Rattle-compiled browser-slice binary and drives it over a
-// line-delimited stdin/stdout protocol. The Rattle binary owns Tab/Browser
-// state transitions (tab creation, active-tab selection, navigation, loading
-// state, back/forward stepping). The Electron main process calls these
-// methods instead of the JS tab/navigation logic when the binary is present.
+// line-delimited stdin/stdout protocol. The Rattle binary tracks a parallel
+// in-session mirror of Tab/Browser state transitions (tab creation, active-tab
+// selection, navigation, loading state, back/forward stepping) and of
+// session-scoped bookmark state (add/remove/has/count/list). The Electron main
+// process sends these transitions via _trackInRattle; JS remains the runtime
+// authority for rendering and persistence until the migration completes.
 //
 // Protocol (one command per line, one response per line):
 //   create <id> <title>  -> ok
