@@ -1473,9 +1473,35 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       if (!key || seenUrls.has(key)) continue;
       seenUrls.add(key);
       const type = entry.source === 'bookmark' ? 'bookmark' : 'history';
-      items.push({ type, primary: entry.title || entry.url, secondary: entry.url, url: entry.url });
+      items.push({ type, primary: entry.title || entry.url, secondary: entry.url, url: entry.url, favicon: entry.favicon || '' });
     }
     return items.slice(0, 10);
+  }
+
+  // Chrome bolds the typed match inside each suggestion's primary text.
+  function appendMatchedText(parent, text, needle) {
+    const hay = String(text == null ? '' : text);
+    const q = String(needle == null ? '' : needle).trim().toLowerCase();
+    if (!q || !hay) {
+      parent.appendChild(document.createTextNode(hay));
+      return;
+    }
+    const lower = hay.toLowerCase();
+    let at = 0;
+    let idx = lower.indexOf(q, at);
+    if (idx === -1) {
+      parent.appendChild(document.createTextNode(hay));
+      return;
+    }
+    while (idx !== -1 && at < hay.length) {
+      if (idx > at) parent.appendChild(document.createTextNode(hay.slice(at, idx)));
+      const strong = el('strong', 'row-match');
+      strong.textContent = hay.slice(idx, idx + q.length);
+      parent.appendChild(strong);
+      at = idx + q.length;
+      idx = lower.indexOf(q, at);
+    }
+    if (at < hay.length) parent.appendChild(document.createTextNode(hay.slice(at)));
   }
 
   function renderDropdown() {
@@ -1490,7 +1516,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     omniboxDropdown.classList.toggle('stale', suggestionsStale);
     omniboxInput.setAttribute('aria-expanded', 'true');
     if (!suggestionsStale) omniboxInput.setAttribute('aria-activedescendant', `omni-row-${selectedSuggestion}`);
-    const signature = `${suggestionsStale ? 1 : 0}|${selectedSuggestion}|${suggestionItems.map((item) => `${item.type}~${item.primary}~${item.secondary || ''}~${item.value || item.url || ''}`).join('|')}`;
+    const signature = `${suggestionsStale ? 1 : 0}|${selectedSuggestion}|${suggestionItems.map((item) => `${item.type}~${item.primary}~${item.secondary || ''}~${item.value || item.url || ''}~${item.favicon ? 1 : 0}`).join('|')}`;
     if (signature === dropdownSignature) return;
     dropdownSignature = signature;
     omniboxDropdown.textContent = '';
@@ -1507,11 +1533,21 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       const iconName = item.type === 'search' ? 'i-search'
         : item.type === 'url' ? 'i-globe'
           : item.type === 'history' ? 'i-history' : 'i-bookmark';
-      leading.appendChild(svgIcon(iconName, 'icon icon-18'));
+      if ((item.type === 'history' || item.type === 'bookmark') && item.favicon) {
+        const img = document.createElement('img');
+        img.className = 'row-favicon';
+        img.src = item.favicon;
+        img.alt = '';
+        leading.appendChild(img);
+      } else {
+        leading.appendChild(svgIcon(iconName, 'icon icon-18'));
+      }
       row.appendChild(leading);
 
       const textWrap = el('span', 'row-text');
-      textWrap.appendChild(el('span', 'row-primary', item.primary));
+      const primarySpan = el('span', 'row-primary');
+      appendMatchedText(primarySpan, item.primary, suggestionText);
+      textWrap.appendChild(primarySpan);
       if (item.secondary) textWrap.appendChild(el('span', 'row-secondary', item.secondary));
       row.appendChild(textWrap);
 

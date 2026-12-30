@@ -3843,6 +3843,16 @@ const MAX_FAVICON_BYTES = 24 * 1024;
 const faviconInFlight = new Map(); // host -> Promise
 const faviconAttempted = new Set(); // hosts whose /favicon.ico was already tried
 
+// Cached favicon (data URL) for a URL's host, for suggestion rows. Only
+// already-fetched icons are returned — omnibox rows never trigger fetches.
+function cachedFaviconFor(url) {
+  const host = faviconHostFor(url);
+  if (!host) return '';
+  const hit = store.data.favicons && store.data.favicons[host];
+  const data = hit && typeof hit.data === 'string' ? hit.data : '';
+  return (/^(data:image\/|https:\/\/)/i.test(data) && data.length <= 65536) ? data : '';
+}
+
 function faviconHostFor(url) {
   try {
     const parsed = new URL(url);
@@ -9092,12 +9102,14 @@ class BrowserWindowController {
     const history = store.searchHistory(q, 10).map((item) => ({
       title: item.title,
       url: item.url,
+      favicon: cachedFaviconFor(item.url),
       lastVisitTime: item.lastVisitTime,
       visitCount: item.visitCount,
     }));
     const bookmarks = store.searchBookmarks(q, 10).map((item) => ({
       title: item.title,
       url: item.url,
+      favicon: cachedFaviconFor(item.url),
       dateAdded: item.dateAdded,
     }));
     const local = rankLocalSuggestions(q, history, bookmarks, 10);
