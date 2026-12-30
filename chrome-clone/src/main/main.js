@@ -2178,6 +2178,18 @@ function buildExtensionWorkerHandlers() {
 const activeDownloadItems = new Map(); // download record id -> Electron DownloadItem
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)
 const permissionDecisions = new Map(); // `${partition}|${origin}|${permission}` -> 'allow' | 'deny'
+
+// In-session bookmark/history transitions tracked so the mirror check can
+// verify the Rattle binary's own record of them. The binary tracks an
+// in-session mirror only; the JS store remains the persistence authority.
+const rattleSessionBookmarks = new Map(); // url -> true | false (existence state)
+const rattleSessionHistory = new Map(); // url -> true (recorded in this session)
+
+function _recordInSessionTransition(kind, url, added) {
+  if (!url) return;
+  const set = kind === 'bookmark' ? rattleSessionBookmarks : rattleSessionHistory;
+  set.set(url, Boolean(added));
+}
 // Hosts the user explicitly continued past a certificate warning this session
 // (Chrome's "Proceed to site (unsafe)" behavior). Kept in memory only.
 const certificateBypassHosts = new Set();
@@ -2285,6 +2297,38 @@ async function verifyRattleMirror(controller) {
         if (nav.loading !== Boolean(active.isLoading)) {
           mismatches.push(`loading rattle=${nav.loading} js=${Boolean(active.isLoading)}`);
         }
+      }
+    }
+  }
+  // In-session bookmark/history transitions recorded by the JS are verified
+  // against the binary's own record of them. The binary is the in-session
+  // mirror; the store persists across sessions, so only in-session URLs are
+  // checked here.
+  if (process.env.RATTLE_DEBUG_MIRROR) {
+    console.log('[mirror-debug] bookmarks tracked=', rattleSessionBookmarks.size, 'history tracked=', rattleSessionHistory.size);
+  }
+  if (rattleSessionBookmarks.size) {
+    for (const [url, exists] of rattleSessionBookmarks) {
+      try {
+        const raw = await browserCore.hasBookmark(url);
+        const binaryHas = String(raw).trim().toLowerCase() === 'true';
+        if (binaryHas !== exists) {
+          mismatches.push(`bookmark rattle=${binaryHas} js=${exists} (${url})`);
+        }
+      } catch (error) {
+        console.warn('[core] bookmark check failed:', error.message);
+      }
+    }
+  }
+  if (rattleSessionHistory.size) {
+    for (const url of rattleSessionHistory.keys()) {
+      try {
+        const raw = await browserCore.hasHistory(url);
+        if (String(raw).trim().toLowerCase() !== 'true') {
+          mismatches.push(`history rattle=false js=true (${url})`);
+        }
+      } catch (error) {
+        console.warn('[core] history check failed:', error.message);
       }
     }
   }
@@ -6585,6 +6629,7 @@ class BrowserWindowController {
     if (existing) {
       store.removeBookmark(existing.id);
       this._trackInRattle(`bookmark_remove ${url}`);
+      _recordInSessionTransition('bookmark', url, false);
     } else {
       let title = tab.title && tab.title !== url ? tab.title : hostOf(url);
       try {
@@ -6593,6 +6638,7 @@ class BrowserWindowController {
       } catch { /* ignore */ }
       store.addBookmark({ url, title });
       this._trackInRattle(`bookmark_add ${url} ${title}`.trimEnd());
+      _recordInSessionTransition('bookmark', url, true);
       if (!this.incognito) ensureSiteFavicon(url);
       this.sendToShell({ type: 'ui:toast', text: 'Bookmark added' });
     }
@@ -6622,6 +6668,7 @@ class BrowserWindowController {
       if (/^https?:\/\//i.test(url) && !store.findBookmark(url)) {
         store.addBookmark({ url, title: tab.title || hostOf(url) });
         this._trackInRattle(`bookmark_add ${url} ${tab.title || hostOf(url)}`.trimEnd());
+        _recordInSessionTransition('bookmark', url, true);
         if (!this.incognito) ensureSiteFavicon(url);
         count += 1;
       }
@@ -7290,6 +7337,7 @@ class BrowserWindowController {
     const title = tab.title && tab.title !== url ? tab.title : hostOf(url);
     store.addHistory(url, title);
     this._trackInRattle(`history_record ${url} ${title}`.trimEnd());
+    _recordInSessionTransition('history', url, true);
   }
 
   downloadUrlWithPrompt(tab, url) {
@@ -7667,7 +7715,20 @@ class BrowserWindowController {
     };
     const RANGE_MS = { hour: 3600e3, day: 86400e3, week: 7 * 86400e3, 'four-weeks': 28 * 86400e3 };
     const windowMs = RANGE_MS[opts.range];
-    if (opts.history) store.clearHistory(windowMs ? Date.now() - windowMs : 0);
+    if (opts.history) {
+      store.clearHistory(windowMs ? Date.now() - windowMs : 0);
+      // A full clear also empties the Rattle mirror and its in-session record.
+      // A time-windowed clear only affects the persisted store; the binary has
+      // no partial-clear command, and in-session records are newer than the
+      // window, so they survive in both authorities.
+      if (!windowMs) {
+        if (browserCore && browserCore.isRunning()) {
+          browserCore.send('history_clear').catch(() => { /* logged by the class */ });
+        }
+        rattleSessionHistory.clear();
+        scheduleRattleMirrorCheck(this);
+      }
+    }
     try {
       const ses = session.fromPartition(PERSIST_PARTITION);
       if (opts.cache) await ses.clearCache();
@@ -8358,12 +8419,22 @@ class BrowserWindowController {
         if (!this.incognito) store.removeHistory(payload.ids || []);
         break;
       case 'history.clear':
-        if (!this.incognito) store.clearHistory();
+        if (!this.incognito) {
+          store.clearHistory();
+          if (browserCore && browserCore.isRunning()) {
+            browserCore.send('history_clear').catch(() => { /* logged by the class */ });
+          }
+          rattleSessionHistory.clear();
+          scheduleRattleMirrorCheck(this);
+        }
         break;
       case 'bookmarks.remove': {
         const existing = (store.data.bookmarks || []).find((item) => item.id === payload.id);
         store.removeBookmark(payload.id);
-        if (existing) this._trackInRattle(`bookmark_remove ${existing.url}`);
+        if (existing) {
+          this._trackInRattle(`bookmark_remove ${existing.url}`);
+          _recordInSessionTransition('bookmark', existing.url, false);
+        }
         break;
       }
       case 'reading-list.add':
@@ -8380,7 +8451,10 @@ class BrowserWindowController {
         break;
       case 'bookmarks.add': {
         const added = store.addBookmark(payload);
-        if (added && added.url) this._trackInRattle(`bookmark_add ${added.url} ${added.title || ''}`.trimEnd());
+        if (added && added.url) {
+          this._trackInRattle(`bookmark_add ${added.url} ${added.title || ''}`.trimEnd());
+          _recordInSessionTransition('bookmark', added.url, true);
+        }
         if (!this.incognito) ensureSiteFavicon(payload && payload.url);
         break;
       }
@@ -9291,11 +9365,18 @@ class BrowserWindowController {
       case 'bookmark:all':
         this.bookmarkAllTabs();
         break;
-      case 'bookmark:remove':
+      case 'bookmark:remove': {
+        // Collect the URL before removal so the Rattle mirror is synced too.
+        const existing = (store.data.bookmarks || []).find((item) => item.id === (payload.id || payload.url) || item.url === (payload.id || payload.url));
         store.removeBookmark(payload.id || payload.url);
+        if (existing) {
+          this._trackInRattle(`bookmark_remove ${existing.url}`);
+          _recordInSessionTransition('bookmark', existing.url, false);
+        }
         this.notifyState();
         broadcastInternalData();
         break;
+      }
       case 'zoom:in':
         this.zoomBy(0.1);
         break;
