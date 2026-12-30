@@ -37,6 +37,10 @@ const safetyTools = require('./safety');
 const { PasswordVault, normalizeOrigin: normalizePasswordOrigin } = require('./password-vault');
 const { checkPasswordBreach, sha1Hex: breachSha1Hex } = require('./breach-check');
 const { mapPrintOptions } = require('./print-options');
+const crypto = require('node:crypto');
+// Certificates Chromium presented on real TLS connections (hostname ->
+// summary), filled by the certificate observer in registerIpc().
+const observedCertificates = new Map();
 const { PaymentVault } = require('./payment-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
@@ -10003,6 +10007,16 @@ class BrowserWindowController {
         }
         break;
       }
+      case 'siteinfo.observed-cert': {
+        // Test/debug surface for the certificate observer: returns the
+        // summary of the certificate Chromium presented for a host on a
+        // real connection (public cert data only), or null.
+        try {
+          const host = new URL(String((payload && payload.url) || '')).hostname.toLowerCase();
+          actionResult = { host, observed: observedCertificates.get(host) || null };
+        } catch { actionResult = { host: '', observed: null }; }
+        break;
+      }
       case 'print.source': {
         let printers = [];
         try {
@@ -11383,13 +11397,60 @@ function registerIpc() {
     return `${partitionKey}|${origin}|${permission}`;
   };
 
-  ipcMain.handle('shell:site-certificate', async (_event, rawUrl) => {
-    let parsed;
-    try { parsed = new URL(String(rawUrl || '')); } catch { return { error: 'Invalid URL' }; }
-    if (parsed.protocol !== 'https:') return { error: 'Certificates are only available for HTTPS sites' };
-    const host = parsed.hostname;
-    const port = parsed.port ? Number(parsed.port) : 443;
-    return await new Promise((resolve) => {
+  // Certificates Chromium actually presented/validated on real
+  // connections, observed via setCertificateVerifyProc. The site-info
+  // certificate viewer prefers these over a fresh TLS handshake from
+  // main, so a MITM/proxy-presented cert cannot differ from what
+  // Chromium validated for the host. The delegate code preserves the
+  // default verification outcome exactly (probed on this Electron
+  // build: valid sites load, bad-cert sites stay blocked).
+  function recordObservedCertificate(request) {
+    try {
+      const host = String((request && request.hostname) || '').toLowerCase();
+      const cert = request && request.certificate;
+      if (!host || !cert) return;
+      let fingerprint256 = '';
+      try {
+        const der = Buffer.from(String(cert.data || '').replace(/-----BEGIN CERTIFICATE-----/g, '').replace(/-----END CERTIFICATE-----/g, '').replace(/\s+/g, ''), 'base64');
+        if (der.length) fingerprint256 = crypto.createHash('sha256').update(der).digest('hex').toUpperCase().replace(/../g, '$&:').slice(0, -1);
+      } catch { /* fingerprint stays empty */ }
+      observedCertificates.set(host, {
+        subjectCN: (cert.subject && cert.subject.commonName) || cert.subjectName || '',
+        subjectO: (cert.subject && cert.subject.organizations || []).join(', '),
+        issuerCN: (cert.issuer && cert.issuer.commonName) || cert.issuerName || '',
+        issuerO: (cert.issuer && cert.issuer.organizations || []).join(', '),
+        validFrom: cert.validStart ? new Date(cert.validStart * 1000).toUTCString() : '',
+        validTo: cert.validExpiry ? new Date(cert.validExpiry * 1000).toUTCString() : '',
+        fingerprint256,
+        fingerprint: cert.fingerprint || '',
+        serialNumber: cert.serialNumber || '',
+        verificationResult: String(request.verificationResult || ''),
+        seenAt: Date.now(),
+      });
+      while (observedCertificates.size > 256) {
+        observedCertificates.delete(observedCertificates.keys().next().value);
+      }
+    } catch { /* observation is best-effort */ }
+  }
+  function installCertificateObserver(ses) {
+    try {
+      if (!ses || typeof ses.setCertificateVerifyProc !== 'function') return;
+      ses.setCertificateVerifyProc((request, callback) => {
+        recordObservedCertificate(request);
+        // -3 delegates to Chromium's default verification (probed on
+        // this Electron build: valid HTTPS loads normally and a
+        // self-signed site stays blocked; -2 rejects even valid certs).
+        callback(-3);
+      });
+    } catch { /* observer is best-effort */ }
+  }
+  try {
+    installCertificateObserver(session.defaultSession);
+    app.on('session-created', (ses) => installCertificateObserver(ses));
+  } catch { /* observer is best-effort */ }
+
+  function fetchFreshCertificate(host, port) {
+    return new Promise((resolve) => {
       let settled = false;
       const done = (value) => { if (!settled) { settled = true; resolve(value); } };
       const socket = tls.connect({ host, port, servername: host, rejectUnauthorized: false, timeout: 6000 }, () => {
@@ -11418,6 +11479,48 @@ function registerIpc() {
       socket.on('timeout', () => { try { socket.destroy(); } catch {} done({ error: 'Connection timed out' }); });
       socket.on('error', (error) => done({ error: String(error && error.message || error) }));
     });
+  }
+
+  ipcMain.handle('shell:site-certificate', async (_event, rawUrl) => {
+    let parsed;
+    try { parsed = new URL(String(rawUrl || '')); } catch { return { error: 'Invalid URL' }; }
+    if (parsed.protocol !== 'https:') return { error: 'Certificates are only available for HTTPS sites' };
+    const host = parsed.hostname;
+    const port = parsed.port ? Number(parsed.port) : 443;
+    const observed = port === 443 ? observedCertificates.get(host.toLowerCase()) : null;
+    const fresh = await fetchFreshCertificate(host, port);
+    if (observed) {
+      // Prefer the certificate Chromium validated for this host. If the
+      // fresh handshake presents the identical certificate (same
+      // SHA-256), borrow its SAN list/protocol; otherwise trust the
+      // observed one alone.
+      if (fresh && !fresh.error && fresh.fingerprint256 && observed.fingerprint256
+          && fresh.fingerprint256 === observed.fingerprint256) {
+        return {
+          subjectCN: observed.subjectCN, subjectO: observed.subjectO,
+          issuerCN: observed.issuerCN, issuerO: observed.issuerO,
+          validFrom: observed.validFrom, validTo: observed.validTo,
+          subjectAltName: fresh.subjectAltName || '',
+          fingerprint256: observed.fingerprint256,
+          protocol: fresh.protocol || '',
+          authorized: Boolean(fresh.authorized),
+          authorizationError: fresh.authorizationError || '',
+          source: 'browser-connection',
+        };
+      }
+      return {
+        subjectCN: observed.subjectCN, subjectO: observed.subjectO,
+        issuerCN: observed.issuerCN, issuerO: observed.issuerO,
+        validFrom: observed.validFrom, validTo: observed.validTo,
+        subjectAltName: '',
+        fingerprint256: observed.fingerprint256,
+        protocol: '',
+        authorized: observed.verificationResult === 'OK',
+        authorizationError: observed.verificationResult && observed.verificationResult !== 'OK' ? observed.verificationResult : '',
+        source: 'browser-connection',
+      };
+    }
+    return { ...fresh, source: 'fresh-connection' };
   });
 
   ipcMain.handle('shell:site-cookies', async (_event, tabId) => {

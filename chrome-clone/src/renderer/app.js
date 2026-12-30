@@ -3151,6 +3151,11 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
       ? 'This certificate is trusted by the system store.'
       : `The certificate chain could not be fully verified${cert.authorizationError ? ` (${cert.authorizationError})` : ''}.`;
     siteInfoPanel.appendChild(el('div', 'site-info-note', trust));
+    if (cert.source === 'browser-connection') {
+      siteInfoPanel.appendChild(el('div', 'site-info-note', 'Shown from the certificate this browser connection presented for this site.'));
+    } else if (cert.source === 'fresh-connection') {
+      siteInfoPanel.appendChild(el('div', 'site-info-note', 'Shown from a fresh TLS connection to this site (no browser connection certificate recorded yet).'));
+    }
     positionSiteInfoPanel();
   }
 
