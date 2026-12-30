@@ -63,7 +63,16 @@
           <option value="none">None</option>
         </select>
       </section>
+      <section>
+        <label class="print-label" for="printDuplex">Two-sided</label>
+        <select id="printDuplex" class="settings-dropdown print-select">
+          <option value="single">Single-sided</option>
+          <option value="long">Flip on long edge</option>
+          <option value="short">Flip on short edge</option>
+        </select>
+      </section>
       <label class="print-check"><input id="printBackground" type="checkbox" checked> Background graphics</label>
+      <label class="print-check"><input id="printHeadersFooters" type="checkbox"> Headers and footers</label>
       <div id="printSourceInfo" class="print-source"></div>
       <button id="printRunBtn" class="btn primary print-run" type="button">Print</button>
       <button id="printCancelBtn2" class="btn print-cancel" type="button">Cancel</button>

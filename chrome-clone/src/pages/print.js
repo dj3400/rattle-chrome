@@ -25,12 +25,21 @@
       paper: ($('printPaper') || {}).value || 'Letter',
       color: ($('printColor') || {}).value || 'color',
       margins: ($('printMargins') || {}).value || 'default',
+      duplex: ($('printDuplex') || {}).value || 'single',
+      headersFooters: Boolean($('printHeadersFooters') && $('printHeadersFooters').checked),
       background: Boolean($('printBackground') && $('printBackground').checked),
     };
   }
   function updateRunLabel() {
     if (!runBtn) return;
     runBtn.textContent = destEl && destEl.value === 'pdf' ? 'Save as PDF' : 'Print';
+    // Duplex is a printer setting; it has no meaning for Save as PDF.
+    const duplexEl = $('printDuplex');
+    if (duplexEl) {
+      const isPdf = !destEl || destEl.value === 'pdf';
+      duplexEl.disabled = isPdf;
+      duplexEl.title = isPdf ? 'Two-sided printing applies to a printer destination' : '';
+    }
   }
 
   let refreshTimer = 0;
@@ -87,7 +96,7 @@
   }
 
   function bindEvents() {
-    for (const id of ['printOrientation', 'printPaper', 'printColor', 'printMargins', 'printBackground']) {
+    for (const id of ['printOrientation', 'printPaper', 'printColor', 'printMargins', 'printBackground', 'printHeadersFooters']) {
       const el = $(id);
       if (el) el.addEventListener('change', scheduleRefresh);
     }
@@ -121,6 +130,25 @@
       if (titleEl) titleEl.textContent = out.title ? `Print — ${out.title}` : 'Print';
       if (sourceInfoEl) sourceInfoEl.textContent = out.url;
       if (destEl) {
+        const labelFor = (value) => {
+          if (value === 'pdf') return 'Save as PDF';
+          const printer = (out.printers || []).find((p) => p.name === value);
+          return printer && printer.isDefault ? `${printer.name} (default)` : value;
+        };
+        // Chrome groups recently used destinations at the top and
+        // preselects the last one used.
+        const recents = Array.isArray(out.recents) ? out.recents : [];
+        if (recents.length) {
+          const group = document.createElement('optgroup');
+          group.label = 'Recent';
+          for (const value of recents) {
+            const opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = labelFor(value);
+            group.appendChild(opt);
+          }
+          destEl.appendChild(group);
+        }
         const pdfOpt = document.createElement('option');
         pdfOpt.value = 'pdf';
         pdfOpt.textContent = 'Save as PDF';
@@ -131,6 +159,9 @@
           opt.textContent = printer.isDefault ? `${printer.name} (default)` : printer.name;
           if (printer.isDefault) opt.selected = true;
           destEl.appendChild(opt);
+        }
+        if (recents.length && Array.from(destEl.options).some((o) => o.value === recents[0])) {
+          destEl.value = recents[0];
         }
         if (!destEl.value) destEl.value = 'pdf';
       }

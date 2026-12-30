@@ -36,6 +36,7 @@ const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
 const { PasswordVault, normalizeOrigin: normalizePasswordOrigin } = require('./password-vault');
 const { checkPasswordBreach, sha1Hex: breachSha1Hex } = require('./breach-check');
+const { mapPrintOptions } = require('./print-options');
 const { PaymentVault } = require('./payment-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
@@ -2231,6 +2232,49 @@ function persistDeclinedPasswordOrigins(list) {
     store.data.passwordSaveDeclined = [...new Set(list)].slice(0, 256);
     store.save();
   } catch { /* persistence is best-effort */ }
+}
+// Recent print destinations (Chrome's Recent group in the destination
+// picker): most-recent-first destination values ('pdf' or a printer
+// name), persisted like the other small lists above.
+function printDestinationRecents() {
+  try {
+    const list = store && store.data && store.data.printDestinations;
+    return Array.isArray(list) ? list.filter((v) => typeof v === 'string' && v).slice(0, 5) : [];
+  } catch { return []; }
+}
+function rememberPrintDestination(dest) {
+  try {
+    if (!store || !store.data || !dest) return;
+    store.data.printDestinations = [dest, ...printDestinationRecents().filter((v) => v !== dest)].slice(0, 5);
+    store.save();
+  } catch { /* persistence is best-effort */ }
+}
+// printToPDF has no header/footer option (wc.print does), so the PDF
+// path stamps fixed-position header/footer divs into the hidden render
+// window; position:fixed repeats on every printed page. Calling with
+// enabled=false removes any previous stamp.
+async function stampPrintHeaderFooter(wc, enabled, title, url) {
+  if (!wc || wc.isDestroyed()) return;
+  const payload = JSON.stringify({ enabled: !!enabled, title: String(title || ''), url: String(url || '') })
+    .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  try {
+    await wc.executeJavaScript(`(() => {
+      const s = ${payload};
+      document.querySelectorAll('[data-rattle-print-hf]').forEach((el) => el.remove());
+      if (!s.enabled) return true;
+      const host = document.body || document.documentElement;
+      const mk = (txt, isHeader) => {
+        const d = document.createElement('div');
+        d.setAttribute('data-rattle-print-hf', '');
+        d.textContent = txt;
+        d.style.cssText = 'position:fixed;' + (isHeader ? 'top:0;' : 'bottom:0;') + 'left:0;right:0;text-align:center;font:10px sans-serif;color:#444;z-index:2147483647;pointer-events:none;background:transparent;';
+        host.appendChild(d);
+      };
+      if (s.title) mk(s.title, true);
+      if (s.url) mk(s.url, false);
+      return true;
+    })()`, true);
+  } catch { /* ignore: PDF still renders without furniture */ }
 }
 // Origin of the frame that sent a password action, from Electron's sender
 // frame (never page-supplied data). Falls back to the tab's top URL for
@@ -8315,7 +8359,8 @@ class BrowserWindowController {
   async _renderPrintPdf(tab, options) {
     const mapped = mapPrintOptions(options);
     const wc = await this._printSourceContents(tab);
-    const cacheKey = `${tab._printSourceUrl}|${tab._printLiveStateKey || ''}|${JSON.stringify(mapped.pdf)}`;
+    await stampPrintHeaderFooter(wc, Boolean(options && options.headersFooters), tab._printSourceTitle, tab._printSourceUrl);
+    const cacheKey = `${tab._printSourceUrl}|${tab._printLiveStateKey || ''}|hf${options && options.headersFooters ? 1 : 0}|${JSON.stringify(mapped.pdf)}`;
     if (!this._printPdfCache) this._printPdfCache = new Map();
     const hit = this._printPdfCache.get(cacheKey);
     if (hit) return { buffer: hit, pages: countPdfPages(hit), cached: true };
@@ -9970,6 +10015,7 @@ class BrowserWindowController {
               url: senderTab._printSourceUrl,
               title: senderTab._printSourceTitle || '',
               printers: printers.map((p) => ({ name: p.name, isDefault: Boolean(p.isDefault) })),
+              recents: printDestinationRecents().filter((v) => v === 'pdf' || printers.some((p) => p.name === v)),
             }
           : { expired: true };
         break;
@@ -9998,15 +10044,21 @@ class BrowserWindowController {
               actionResult = { cancelled: true };
             } else {
               fs.writeFileSync(chosen.filePath, rendered.buffer);
+              rememberPrintDestination('pdf');
               actionResult = { saved: true, path: chosen.filePath };
             }
           } else {
             const wc = await this._printSourceContents(senderTab);
-            const mapped = mapPrintOptions(options);
+            const mapped = mapPrintOptions({
+              ...options,
+              headerTitle: (senderTab && senderTab._printSourceTitle) || '',
+              headerUrl: (senderTab && senderTab._printSourceUrl) || '',
+            });
             await new Promise((resolve, reject) => {
               wc.print({ silent: true, deviceName: destination, ...mapped.print },
                 (success, reason) => (success ? resolve() : reject(new Error(reason || 'Printing failed'))));
             });
+            rememberPrintDestination(destination);
             actionResult = { printed: true };
           }
         } catch (error) { actionError = error.message; }
@@ -11029,18 +11081,6 @@ function parseTasklistCsv(stdout) {
 }
 
 // --- Print preview helpers -------------------------------------------------
-function parsePrintRanges(text) {
-  const out = [];
-  for (const part of String(text || '').split(',')) {
-    const m = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(part);
-    if (!m) continue;
-    const from = Math.max(1, Number(m[1]));
-    const to = Math.max(from, Number(m[2] || m[1]));
-    out.push({ from: from - 1, to: to - 1 });
-  }
-  return out.length ? out : null;
-}
-
 // Live form-state carry-over for the print/save hidden render windows:
 // Chrome prints/saves the page as the user left it (typed values,
 // selections, checked boxes), but our hidden window reloads the URL
@@ -11112,32 +11152,6 @@ async function applyLiveFormState(wc, state) {
       return true;
     })()`, true);
   } catch { /* ignore: preview still renders the fresh page */ }
-}
-
-function mapPrintOptions(options) {
-  const o = options && typeof options === 'object' ? options : {};
-  const landscape = o.orientation === 'landscape';
-  const color = o.color !== 'bw';
-  const background = o.background !== false;
-  const pageSize = o.paper === 'A4' ? 'A4' : 'Letter';
-  const copies = Math.max(1, Math.min(999, Number(o.copies) || 1));
-  const ranges = o.pagesMode === 'range' ? parsePrintRanges(o.pageRange) : null;
-  const preset = o.margins === 'none' || o.margins === 'minimum' ? o.margins : 'default';
-  const pdfMargins = preset === 'none'
-    ? { marginType: 'none' }
-    : preset === 'minimum'
-      ? { marginType: 'custom', top: 0.2, bottom: 0.2, left: 0.2, right: 0.2 }
-      : { marginType: 'default' };
-  const printMargins = preset === 'none'
-    ? { marginType: 'none' }
-    : preset === 'minimum'
-      ? { marginType: 'custom', top: 19, bottom: 19, left: 19, right: 19 }
-      : { marginType: 'default' };
-  const pdf = { landscape, color, printBackground: background, pageSize, margins: pdfMargins };
-  if (ranges) pdf.pageRanges = ranges;
-  const print = { landscape, color, printBackground: background, copies, margins: printMargins };
-  if (ranges) print.pageRanges = ranges;
-  return { pdf, print };
 }
 
 function countPdfPages(buffer) {
