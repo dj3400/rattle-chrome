@@ -2979,7 +2979,7 @@ function popupWindowOptions(controller, features) {
       sandbox: true,
       nodeIntegration: false,
       webSecurity: true,
-      spellcheck: false,
+      spellcheck: !(store && store.settings && store.settings.spellCheckerEnabled === false),
       partition,
       autoplayPolicy: 'no-user-gesture-required',
       additionalArguments: [`--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`],
@@ -3115,6 +3115,67 @@ async function handleRattleProtocol(request) {
   }
 }
 
+// Spell checking (Chromium hunspell): applied per session so the Settings
+// toggle and preferred language take effect without a relaunch. The tab
+// webPreferences also enable it; this session call is the runtime switch.
+//
+// Dictionaries are bundled (dictionaries/*.bdic, from the Electron
+// hunspell_dictionaries release, licenses/ holds their COPYING files) and
+// seeded into the profile's Dictionaries/Hunspell folders: in this build
+// the default CDN download never fires, so without seeding hunspell has
+// no dictionary to check against and silently marks nothing.
+const SPELLCHECK_LANGUAGE_MAP = { en: 'en-US', es: 'es-ES', fr: 'fr-FR', de: 'de-DE', it: 'it-IT', pt: 'pt-PT', ru: 'ru-RU', ja: 'ja', 'zh-CN': 'zh-CN', ko: 'ko', ar: 'ar', hi: 'hi-IN' };
+const SPELLCHECK_DICTIONARY_FILES = {
+  'en-US': 'en-US-10-2.bdic', 'es-ES': 'es-ES-3-0.bdic', 'fr-FR': 'fr-FR-3-0.bdic',
+  'de-DE': 'de-DE-3-0.bdic', 'it-IT': 'it-IT-3-0.bdic', 'pt-PT': 'pt-PT-3-0.bdic',
+  'ru-RU': 'ru-RU-3-0.bdic', ko: 'ko-3-0.bdic', 'hi-IN': 'hi-IN-3-0.bdic',
+};
+function seedSpellCheckerDictionary(ses, lang) {
+  try {
+    const file = SPELLCHECK_DICTIONARY_FILES[lang];
+    if (!file) return;
+    const src = path.join(app.getAppPath(), 'dictionaries', file);
+    if (!fs.existsSync(src)) return;
+    // Partitioned sessions report a per-partition userData path, but the
+    // hunspell service resolves dictionaries under the main profile dir;
+    // seed both bases (and both folder names this build has used).
+    const bases = new Set([app.getPath('userData')]);
+    try { if (typeof ses.getUserDataPath === 'function') bases.add(ses.getUserDataPath()); } catch { /* main profile path only */ }
+    const data = fs.readFileSync(src);
+    for (const base of bases) {
+      for (const dirName of ['Dictionaries', 'Hunspell']) {
+        const dir = path.join(base, dirName);
+        fs.mkdirSync(dir, { recursive: true });
+        for (const name of [file, `${lang}.bdic`]) {
+          const dest = path.join(dir, name);
+          if (!fs.existsSync(dest)) fs.writeFileSync(dest, data);
+        }
+      }
+    }
+  } catch { /* dictionary seeding is best-effort */ }
+}
+function applySpellChecker(ses) {
+  try {
+    const settings = (store && store.data && store.data.settings) || {};
+    const enabled = settings.spellCheckerEnabled !== false;
+    ses.setSpellCheckerEnabled(enabled);
+    if (!enabled) return;
+    let lang = SPELLCHECK_LANGUAGE_MAP[settings.language || 'en'] || 'en-US';
+    try {
+      const avail = ses.availableSpellCheckerLanguages;
+      if (Array.isArray(avail) && avail.length && !avail.includes(lang)) {
+        lang = avail.includes('en-US') ? 'en-US' : avail[0];
+      }
+    } catch { /* keep mapped language */ }
+    seedSpellCheckerDictionary(ses, lang);
+    ses.setSpellCheckerLanguages([lang]);
+  } catch { /* spellcheck is best-effort */ }
+}
+const spellcheckSessions = new Set();
+function applySpellCheckerToAllSessions() {
+  for (const ses of spellcheckSessions) applySpellChecker(ses);
+}
+
 function ensureSession(partition) {
   const ses = partition ? session.fromPartition(partition) : session.defaultSession;
   if (configuredSessions.has(ses)) return ses;
@@ -3127,6 +3188,8 @@ function ensureSession(partition) {
     console.warn('[session] protocol registration failed:', error.message);
   }
   ses.setUserAgent(userAgentForSession(), 'en-US,en');
+  spellcheckSessions.add(ses);
+  applySpellChecker(ses);
   // Persist cookie rotations and site storage promptly. Netflix and other
   // sites rotate session cookies while browsing; if the app is closed or
   // restarted shortly afterwards, waiting for Chromium's periodic flush can
@@ -5918,7 +5981,7 @@ class BrowserWindowController {
         sandbox: true,
         nodeIntegration: false,
         webSecurity: true,
-        spellcheck: false,
+        spellcheck: !(store && store.settings && store.settings.spellCheckerEnabled === false),
         partition,
         additionalArguments: [`--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`],
         // Chromium's native policy is relaxed here and the tab preload applies
@@ -7746,6 +7809,17 @@ class BrowserWindowController {
     this._pageContextMenu = null;
 
     const template = [];
+    // Spellcheck corrections come first when the click landed on a
+    // misspelled word, exactly like Chrome's context menu.
+    if (params.misspelledWord && Array.isArray(params.dictionarySuggestions) && params.dictionarySuggestions.length) {
+      for (const suggestion of params.dictionarySuggestions.slice(0, 5)) {
+        template.push({
+          label: String(suggestion),
+          click: () => { try { if (tab.wc && !tab.wc.isDestroyed()) tab.wc.replaceMisspelling(String(suggestion)); } catch { /* ignore */ } },
+        });
+      }
+      template.push({ type: 'separator' });
+    }
     const hasLink = Boolean(params.linkURL);
     // params.linkURL comes from page content, so it must pass the same
     // allowlist as window.open and will-navigate before opening a tab/window.
@@ -9755,6 +9829,9 @@ class BrowserWindowController {
 
   updateSettings(patch) {
     store.updateSettings(patch);
+    if (patch && (Object.prototype.hasOwnProperty.call(patch, 'spellCheckerEnabled') || Object.prototype.hasOwnProperty.call(patch, 'language'))) {
+      applySpellCheckerToAllSessions();
+    }
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'reduceMotion')) {
       for (const controller of controllers) {
         for (const tab of controller.tabs.values()) controller._applyReduceMotion(tab);
@@ -11115,6 +11192,9 @@ if (!gotLock) {
     startLoopLagSampler();
     const protectedContentPromise = ensureProtectedContentReady();
     store = new Store(path.join(app.getPath('userData'), 'profile.json'), { parsed: earlyProfileData });
+    // Sessions configured before the store existed may have applied the
+    // spellcheck default; re-apply now that settings are readable.
+    applySpellCheckerToAllSessions();
     earlyProfileData = null;
     passwordVault = new PasswordVault({
       filePath: path.join(app.getPath('userData'), 'passwords.enc'),

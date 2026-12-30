@@ -168,6 +168,7 @@
     setToggle(memorySaverToggle, settings.memorySaver !== false);
     setToggle(energySaverToggle, settings.energySaver === true);
     setToggle(translateToggle, settings.offerToTranslate !== false);
+    setToggle($('spellcheckToggle'), settings.spellCheckerEnabled !== false);
     setSelect(languageSelect, settings.language || 'en', 'en');
     setToggle(askWhereToggle, settings.askWhereToSave === true);
     setToggle(hardwareToggle, settings.hardwareAcceleration !== false);
@@ -367,6 +368,7 @@
   bindToggle(memorySaverToggle, 'memorySaver');
   bindToggle(energySaverToggle, 'energySaver');
   bindToggle(translateToggle, 'offerToTranslate');
+  bindToggle($('spellcheckToggle'), 'spellCheckerEnabled');
   bindToggle(askWhereToggle, 'askWhereToSave');
   bindToggle(hardwareToggle, 'hardwareAcceleration');
   bindToggle($('reduceMotionToggle'), 'reduceMotion');
