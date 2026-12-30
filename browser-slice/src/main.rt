@@ -22,6 +22,10 @@ impl Tab {
         self.index > 0
     }
 
+    fn can_go_forward(&self) -> bool {
+        self.index + 1 < self.history.len()
+    }
+
     fn go_back(&mut self) {
         if self.can_go_back() {
             self.index = self.index - 1;
@@ -213,26 +217,29 @@ impl Browser {
         None
     }
 
-    fn navigate_active(&mut self, url: String) {
-        if let Some(id) = self.active {
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                t.navigate(url);
-            }
+    fn navigate(&mut self, id: u32, url: String) -> bool {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.navigate(url);
+            true
+        } else {
+            false
         }
     }
 
-    fn finish_load_active(&mut self) {
-        if let Some(id) = self.active {
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                t.finish_load();
-            }
+    fn finish_load(&mut self, id: u32) -> bool {
+        let before = self.tabs.len();
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.finish_load();
+            return true;
         }
+        self.tabs.len() != before
     }
 
     fn go_back_active(&mut self) {
         if let Some(id) = self.active {
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                 t.go_back();
+                t.loading = true;
             }
         }
     }
@@ -241,6 +248,7 @@ impl Browser {
         if let Some(id) = self.active {
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                 t.go_forward();
+                t.loading = true;
             }
         }
     }
@@ -252,6 +260,16 @@ impl Browser {
             self.active = None;
         }
         self.tabs.len() != before
+    }
+
+    fn tab_state(&self, id: u32) -> Option<String> {
+        if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+            let can_back = if t.can_go_back() { String::from("true") } else { String::from("false") };
+            let can_fwd = if t.can_go_forward() { String::from("true") } else { String::from("false") };
+            let loading = if t.is_loading() { String::from("true") } else { String::from("false") };
+            return Some(format!("{}|{}|{}|{}|{}|{}", t.id, t.index, t.history.len(), can_back, can_fwd, loading));
+        }
+        None
     }
 
     fn active_is_loading(&self) -> bool {
@@ -303,10 +321,10 @@ fn main() {
     b.create_tab(1, String::from("Tab 1"));
     b.create_tab(2, String::from("Tab 2"));
     b.activate(1);
-    b.navigate_active(String::from("https://example.com/"));
-    b.navigate_active(String::from("https://example.com/a"));
-    b.navigate_active(String::from("https://example.com/a/b"));
-    b.finish_load_active();
+    b.navigate(1, String::from("https://example.com/"));
+    b.navigate(1, String::from("https://example.com/a"));
+    b.navigate(1, String::from("https://example.com/a/b"));
+    b.finish_load(1);
     b.go_back_active();
     b.go_back_active();
     println!("active index after 2x go_back: {:?}", b.active_index());
@@ -348,12 +366,24 @@ fn run_ipc() {
                 let _ = writeln!(out, "ok");
             }
             "navigate" => {
-                b.navigate_active(String::from(arg));
-                let _ = writeln!(out, "ok");
+                let mut parts = arg.splitn(2, ' ');
+                let id: u32 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let url = parts.next().unwrap_or("").trim().to_string();
+                let ok = b.navigate(id, String::from(url));
+                if ok {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
             }
             "finish_load" => {
-                b.finish_load_active();
-                let _ = writeln!(out, "ok");
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                let finished = b.finish_load(id);
+                if finished {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
             }
             "go_back" => {
                 b.go_back_active();
@@ -368,6 +398,15 @@ fn run_ipc() {
                 let removed = b.close_tab(id);
                 if removed {
                     let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "missing");
+                }
+            }
+            "tab_state" => {
+                let id: u32 = arg.trim().parse().unwrap_or(0);
+                let state = b.tab_state(id);
+                if let Some(text) = state {
+                    let _ = writeln!(out, "{}", text);
                 } else {
                     let _ = writeln!(out, "missing");
                 }
@@ -461,9 +500,9 @@ fn go_back_step_and_forward() {
     let mut b = Browser::new();
     b.create_tab(1, String::from("Tab 1"));
     b.activate(1);
-    b.navigate_active(String::from("https://example.com/"));
-    b.navigate_active(String::from("https://example.com/a"));
-    b.navigate_active(String::from("https://example.com/a/b"));
+    b.navigate(1, String::from("https://example.com/"));
+    b.navigate(1, String::from("https://example.com/a"));
+    b.navigate(1, String::from("https://example.com/a/b"));
     assert!(b.active_index() == Some(2));
     b.go_back_active();
     assert!(b.active_index() == Some(1));
@@ -533,6 +572,20 @@ fn close_tab_removes_and_clears_active() {
     assert!(!b.close_tab(1));
     assert!(b.tabs.len() == 1);
     assert!(b.active_id() == None);
+}
+
+#[test]
+fn tab_state_reports_per_tab_navigation() {
+    let mut b = Browser::new();
+    b.create_tab(1, String::from("Tab 1"));
+    b.create_tab(2, String::from("Tab 2"));
+    b.activate(1);
+    b.navigate(1, String::from("https://example.com/"));
+    b.navigate(1, String::from("https://example.com/a"));
+    let text = b.tab_state(1).unwrap();
+    assert!(text.contains("|2|"));
+    assert!(text.contains("true|true"));
+    assert!(b.tab_state(99) == None);
 }
 
 #[test]

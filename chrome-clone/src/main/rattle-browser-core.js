@@ -14,11 +14,12 @@
 // Protocol (one command per line, one response per line):
 //   create <id> <title>  -> ok
 //   activate <id>        -> ok
-//   navigate <url>       -> ok
-//   finish_load          -> ok
+//   navigate <id> <url>  -> ok | missing
+//   finish_load <id>      -> ok | missing
 //   go_back              -> ok
 //   go_forward           -> ok
 //   close <id>           -> ok | missing
+//   tab_state <id>       -> id|index|len|can_back|can_forward|loading | missing
 //   state                -> active=<id> tabs=<n> index=<i> loading=<bool>
 //   bookmark_add <url> <title> -> ok | exists
 //   bookmark_remove <url>      -> ok | missing
@@ -124,12 +125,13 @@ class RattleBrowserCore {
     return this.send(`activate ${id}`);
   }
 
-  async navigateActive(url) {
-    return this.send(`navigate ${url}`);
+  async navigate(id, url) {
+    return this.send(`navigate ${id} ${url}`);
   }
 
-  async finishLoadActive() {
-    return this.send('finish_load');
+
+  async finishLoad(id) {
+    return this.send(`finish_load ${id}`);
   }
 
   async goBack() {
@@ -142,6 +144,10 @@ class RattleBrowserCore {
 
   async closeTab(id) {
     return this.send(`close ${id}`);
+  }
+
+  async tabState(id) {
+    return this.send(`tab_state ${id}`);
   }
 
   async state() {
@@ -235,6 +241,21 @@ class RattleBrowserCore {
       else if (key === 'loading') out.loading = value === 'true';
     }
     return out;
+  }
+
+  parseTabState(line) {
+    // id|index|len|can_back|can_forward|loading — or the literal "missing".
+    if (!line || line.trim() === '' || line.trim() === 'missing') return null;
+    const parts = line.trim().split('|');
+    if (parts.length !== 6) return null;
+    return {
+      id: Number(parts[0]),
+      index: Number(parts[1]),
+      historyLen: Number(parts[2]),
+      canBack: parts[3] === 'true',
+      canForward: parts[4] === 'true',
+      loading: parts[5] === 'true',
+    };
   }
 
   async quit() {

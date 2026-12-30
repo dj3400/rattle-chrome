@@ -2,7 +2,7 @@
 
 **Status legend:** `done` = implemented and verified · `partial` = implemented with limits · `not started` = absent · `blocked` = blocked on an external dependency.
 
-**Baseline re-verified (this session):** `npm test` 193/193 · `npm run smoke` 116/116 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice exercised via npm e2e (4/4, see Blocked for WSL2 test runner) · production VMP signature valid.
+**Baseline re-verified (this session):** `npm test` 196/196 · `npm run smoke` 118/118 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice exercised via npm e2e (7/7, see Blocked for WSL2 test runner) · production VMP signature valid.
 
 This is a plan, not a completion claim. Where a milestone is not met, it is marked so honestly.
 
@@ -12,7 +12,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 
 | Check | Result |
 |---|---|
-| `npm test` (chrome-clone) | 193/193 pass |
+| `npm test` (chrome-clone) | 196/196 pass |
 | `npm run smoke` | 116/116 checks pass |
 | `cargo test` (rattle-core) | 8/8 pass |
 | `sync-rattle --check` | up to date |
@@ -35,7 +35,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Compile an actual `.rt` program | done | `browser-slice` compiles via `cargo-rattle`; rattle-core .rt compiles via `cargo-rattle build` |
 | Execute the compiled program | done | `cargo-rattle run` → `active index after 2x go_back: Some(0)` |
 | Integration with the Windows browser | done (Windows) / partial (Linux) | Electron prefers the genuinely-compiled Rattle binary: `rattle-browser-core.rattle.exe` (Windows x86_64) or `rattle-browser-core.rattle` (Linux x86_64); Rust stand-in remains as parity-tested fallback |
-| Automated tests prove Rattle execution | done | `cargo-rattle test` (browser-slice) — not run on Windows (package limitation; WSL2 distro unavailable); `cargo test` (rattle-core Rust stand-in) 8/8; `npm test` 193/193 (incl. RattleBrowserCore 4/4) |
+| Automated tests prove Rattle execution | done | `cargo-rattle test` (browser-slice) — not run on Windows (package limitation; WSL2 distro unavailable); `cargo test` (rattle-core Rust stand-in) 8/8; `npm test` 196/196 (incl. RattleBrowserCore 7/7) |
 
 **Critical-path dependency:** the WSL2 distro is currently unavailable (`This account is currently not available`), so the Rattle slice and .rt files cannot be re-verified right now. The previously verified evidence stands in `docs/rattle-compiler-verification.md`.
 
@@ -50,7 +50,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Subsystem | Owner now | Target owner | Status |
 |---|---|---|---|
 | Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — Electron prefers the Rattle-compiled binary (`rattle-browser-core.rattle.exe` on Windows, `.rattle` on Linux); Rust stand-in remains as parity-tested fallback |
-| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle tracks a parallel in-session mirror of Tab/Browser state transitions (create/activate/close/navigate/finish_load/go_back/go_forward) via IPC; tab ids are globally unique across windows so the shared binary is unambiguous; the main process performs a debounced read-back (`state`) after transitions and logs loudly when the mirror diverges from the JS state; JS remains the runtime authority for rendering and persistence |
+| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle tracks a parallel in-session mirror of Tab/Browser state transitions (create/activate/close/navigate/finish_load/go_back/go_forward) via IPC; navigation is per-tab (`navigate <id> <url>`), not active-tab; tab ids are globally unique across windows so the shared binary is unambiguous; the main process performs a debounced read-back (`state` + per-tab `tab_state` for the active tab, incl. canBack/canForward/loading) after transitions and logs loudly when the mirror diverges from the JS state; JS remains the runtime authority for rendering and persistence |
 | Profiles / sessions | JS store (`profile.json`) + Electron partitions | Rattle core | not started |
 | Bookmarks | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle tracks a parallel in-session mirror of bookmark transitions (add/remove/has/count/list) via IPC; JS store remains the persistence/sync/rendering authority (tombstones, sync, indexes) |
 | History | JS store (persistence/sync) + Rattle (`browser-slice`, in-session) | Rattle core | partial — Rattle tracks a parallel in-session mirror of browsing-history transitions (record/has/visits/count/list/clear, deduped by URL with visit counter) via IPC; JS store remains the persistence/sync/rendering authority (indexes, media engagement, cap 5000) |
@@ -60,7 +60,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 
 **Architecture requirement:** Rattle owns state transitions; JavaScript/Rust remain only at documented native boundaries (OS, Electron shell, Chromium). No silent Rust stand-in for migrated logic.
 
-**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary tracks a parallel in-session mirror of Tab/Browser state transitions (including tab destruction), bookmark state transitions (add/remove/has/count/list) and browsing-history state transitions (record/has/visits/count/list/clear); the main process performs a debounced read-back after transitions and logs loudly when the mirror diverges from the JS state. JS remains the runtime authority for rendering and persistence until the migration is complete. The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`. Genuine ownership requires the main process to read back from Rattle and render/persist from it — the remaining M2 step.
+**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary tracks a parallel in-session mirror of Tab/Browser state transitions (including tab destruction), bookmark state transitions (add/remove/has/count/list) and browsing-history state transitions (record/has/visits/count/list/clear); navigation is tracked per tab (`navigate <id> <url>`) so the mirror is unambiguous for background tabs; loading state is cleared per tab (`finish_load <id>`); the main process performs a debounced read-back (`state` + per-tab `tab_state` for the active tab, incl. canBack/canForward/loading) after transitions and logs loudly when the mirror diverges from the JS state. JS remains the runtime authority for rendering and persistence until the migration is complete. The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`. Genuine ownership requires the main process to read back from Rattle and render/persist from it — the remaining M2 step.
 
 ---
 
@@ -143,7 +143,7 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 
 ## Milestone 9 — Quality assurance
 
-**Verified:** 193/193 unit, 116/116 smoke, 8/8 cargo, Discord live-socket repro, RattleBrowserCore 4/4 (incl. bookmark round-trip).
+**Verified:** 196/196 unit, 118/118 smoke, 8/8 cargo, Discord live-socket repro, RattleBrowserCore 7/7 (incl. bookmark/history/tab-state round-trips).
 
 **Gaps:** visual regression (Chrome-vs-Rattle screenshots); long-session memory-leak test; crash recovery test; extension security test.
 

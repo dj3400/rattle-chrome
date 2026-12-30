@@ -40,15 +40,15 @@ test('RattleBrowserCore runs the browser-slice binary end-to-end', { skip: !HAVE
     await core.createTab(1, 'Tab One');
     await core.createTab(2, 'Tab Two');
     await core.activateTab(1);
-    await core.navigateActive('https://example.com/');
-    await core.navigateActive('https://example.com/a');
+    await core.navigate(1, 'https://example.com/');
+    await core.navigate(1, 'https://example.com/a');
     const state = await core.state();
     const parsed = core.parseState(state);
     assert.equal(parsed.active, 1);
     assert.equal(parsed.tabs, 2);
     assert.equal(parsed.index, 1);
     assert.equal(parsed.loading, true);
-    await core.finishLoadActive();
+    await core.finishLoad(1);
     const afterFinish = await core.state();
     assert.equal(core.parseState(afterFinish).loading, false);
     await core.goBack();
@@ -116,6 +116,36 @@ test('RattleBrowserCore closes tabs through the binary', { skip: !HAVE_SLICE && 
     await core.activateTab(2);
     parsed = core.parseState(await core.state());
     assert.equal(parsed.active, 2);
+  } finally {
+    await core.quit();
+  }
+});
+
+test('RattleBrowserCore reports per-tab navigation state', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
+  const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
+  core.start();
+  try {
+    await core.createTab(1, 'Tab One');
+    await core.createTab(2, 'Tab Two');
+    await core.activateTab(1);
+    await core.navigate(1, 'https://example.com/');
+    await core.navigate(1, 'https://example.com/a');
+    await core.finishLoad(1);
+    let nav = core.parseTabState(await core.tabState(1));
+    assert.equal(nav.id, 1);
+    assert.equal(nav.index, 1);
+    assert.equal(nav.historyLen, 2);
+    assert.equal(nav.canBack, true);
+    assert.equal(nav.canForward, false);
+    assert.equal(nav.loading, false);
+    await core.goBack();
+    nav = core.parseTabState(await core.tabState(1));
+    assert.equal(nav.index, 0);
+    assert.equal(nav.canBack, false);
+    assert.equal(nav.canForward, true);
+    // A tab that does not exist reports "missing".
+    nav = core.parseTabState(await core.tabState(99));
+    assert.equal(nav, null);
   } finally {
     await core.quit();
   }

@@ -7,9 +7,10 @@ Implements (in Rattle, via the genuine Rattle compiler `cargo-rattle`):
 - `Tab` records: id, title, loading state, navigation history and the
   back/forward cursor index.
 - `Browser`: tab creation, active-tab selection, tab destruction (the active
-  tab is cleared when its owning tab is removed), navigation of the active
-  tab, loading-state finalization, and back/forward stepping for the
-  active tab.
+  tab is cleared when its owning tab is removed), per-tab navigation
+  (loading state and history pushed onto the target tab, not the active
+  tab), per-tab loading-state finalization, and back/forward stepping for
+  the active tab. `tab_state <id>` reports a per-tab navigation record.
 - `Bookmarks`: session-scoped in-memory bookmark state — add (idempotent
   per URL), remove (by URL), existence check, count and a best-effort
   list. The Electron store remains the persistence/sync authority
@@ -50,8 +51,9 @@ one response per line:
 |---|---|
 | `create <id> <title>` | `ok` |
 | `activate <id>` | `ok` |
-| `navigate <url>` | `ok` |
-| `finish_load` | `ok` |
+| `navigate <id> <url>` | `ok` or `missing` (tab not present) |
+| `finish_load <id>` | `ok` or `missing` (tab not present) |
+| `tab_state <id>` | `id|index|len|can_back|can_forward|loading` or `missing` |
 | `go_back` | `ok` |
 | `go_forward` | `ok` |
 | `close <id>` | `ok` or `missing` (tab not present) |
@@ -81,8 +83,9 @@ state (add/remove/has/count/list) and the session-scoped browsing-history state
 (record/has/visits/count/list/clear). The Electron app spawns the Rattle-compiled
 binary and sends commands via stdin; the binary tracks the state independently of
 the JS tab/navigation/bookmark logic. The Electron main process also performs a
-debounced read-back (`state`) after state transitions and logs loudly when the
-Rattle mirror diverges from the JS state. The JS fallback remains for operations
+debounced read-back (`state` plus per-tab `tab_state` for the active tab) after
+state transitions and logs loudly when the Rattle mirror diverges from the JS
+state. The JS fallback remains for operations
 the Rattle binary cannot cover (e.g. pinning, tab groups, and the persisted bookmark
 store — sync, tombstones, indexes).
 

@@ -2266,11 +2266,25 @@ async function verifyRattleMirror(controller) {
     if (jsActiveId != null && parsed.active != null && parsed.active !== jsActiveId) {
       mismatches.push(`active rattle=${parsed.active} js=${active ? active.id : 'none'}`);
     }
-    if (!mismatches.length && active) {
-      // Only compare loading when tabs and active match — otherwise the reading
-      // is meaningless and transient.
-      if (parsed.loading !== Boolean(active.isLoading)) {
-        mismatches.push(`loading rattle=${parsed.loading} js=${Boolean(active.isLoading)}`);
+    // Per-tab navigation state is compared against the binary's own record of
+    // the active tab — the binary is the in-session mirror for navigation, so
+    // a divergence here is a real drift between the two authorities.
+    if (!mismatches.length && active && jsActiveId != null) {
+      const navRaw = await browserCore.tabState(jsActiveId);
+      const nav = browserCore.parseTabState(navRaw);
+      if (!nav) {
+        mismatches.push(`tab_state missing for active tab (${active.id})`);
+      } else {
+        if (process.env.RATTLE_DEBUG_MIRROR) console.log('[mirror-debug] active=', active.id, 'nav=', JSON.stringify(nav), 'jsLoading=', active.isLoading, 'jsCanBack=', active.canGoBack, 'jsCanForward=', active.canGoForward);
+        if (nav.canBack !== Boolean(active.canGoBack)) {
+          mismatches.push(`canBack rattle=${nav.canBack} js=${Boolean(active.canGoBack)}`);
+        }
+        if (nav.canForward !== Boolean(active.canGoForward)) {
+          mismatches.push(`canForward rattle=${nav.canForward} js=${Boolean(active.canGoForward)}`);
+        }
+        if (nav.loading !== Boolean(active.isLoading)) {
+          mismatches.push(`loading rattle=${nav.loading} js=${Boolean(active.isLoading)}`);
+        }
       }
     }
   }
@@ -5700,6 +5714,9 @@ class BrowserWindowController {
     try { wc.setZoomFactor(savedZoom); } catch { /* ignore */ }
     const startLoad = () => {
       if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed() || tab.navToken !== token) return;
+      // The Rattle mirror must see the initial load too, or its loading state
+      // stays false while the JS tab reports isLoading.
+      this._trackInRattle(`navigate ${String(tab.id).replace(/^t/, '')} ${target}`);
       // Restore back/forward history when a discarded tab is woken up. Only the
       // lightweight URL/title entries are kept; pageState blobs are dropped so a
       // sleeping tab holds almost no memory.
@@ -6385,7 +6402,6 @@ class BrowserWindowController {
 
   navigateTab(tab, targetUrl, displayUrl = null) {
     if (!tab) return;
-    this._trackInRattle(`navigate ${targetUrl}`);
     // Any navigation means the user has left the omnibox (submit, search,
     // suggestion click, in-page link), so cancel any pending Ctrl+T focus
     // reclaim before it can re-focus the input or reopen suggestions.
@@ -6428,6 +6444,9 @@ class BrowserWindowController {
     const wc = tab.wc;
     const loadTarget = () => {
       if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token || wc.isDestroyed()) return;
+      // Track the actual load — the Rattle mirror must see it, or its loading
+      // state stays false while the JS tab reports isLoading.
+      this._trackInRattle(`navigate ${String(tab.id).replace(/^t/, '')} ${target}`);
       try {
         const pending = wc.loadURL(target);
         if (pending && typeof pending.catch === 'function') pending.catch(() => { /* did-fail-load handles it */ });
@@ -6461,6 +6480,7 @@ class BrowserWindowController {
     tab.isLoading = true;
     this.notifyState();
     if (tab.wc) {
+      this._trackInRattle(`navigate ${String(tab.id).replace(/^t/, '')} ${warningUrl}`);
       try {
         tab.wc.loadURL(warningUrl).catch(() => {
           if (this.tabs.has(tab.id)) {
@@ -6914,7 +6934,7 @@ class BrowserWindowController {
       const tStop = HITCH_DEBUG ? performance.now() : 0;
       if (HITCH_DEBUG) hitchLog('did-stop-start', { url: String(wc.getURL() || '').slice(0, 70) });
       tab.isLoading = false;
-      this._trackInRattle('finish_load');
+      this._trackInRattle(`finish_load ${String(tab.id).replace(/^t/, '')}`);
       this.syncNav(tab);
       this.notifyState();
       const tEmit0 = HITCH_DEBUG ? performance.now() : 0;
