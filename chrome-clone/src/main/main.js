@@ -5253,6 +5253,8 @@ class BrowserWindowController {
     this.tabGroupSeq = 0;
     this.activeTabId = null;
     this.splitFocusedId = null;
+    const savedSplitRatio = Number(store && store.data && store.data.splitRatio);
+    this.splitRatio = Number.isFinite(savedSplitRatio) ? Math.min(0.8, Math.max(0.2, savedSplitRatio)) : 0.5;
     this.closedTabs = [];
     this.closedTabsLoaded = false;
     this.restorableSession = null;
@@ -5622,12 +5624,16 @@ class BrowserWindowController {
       const palette = chromePalette(currentTheme(this), this.incognito);
       const pageH = Math.max(0, pageHeight - devtoolsHeight);
       if (splitPartner && splitPartner.view) {
-        // Split view: host takes the left half, its partner the right half.
-        const leftW = Math.floor(width / 2);
-        tab.view.setBounds({ x: 0, y: pageTop, width: leftW, height: pageH });
+        // Split view: host left, partner right, boundary at splitRatio.
+        // A 6px gutter between the views stays uncovered by native
+        // views so the shell renderer's divider handle receives drags.
+        const ratio = Math.min(0.8, Math.max(0.2, Number(this.splitRatio) || 0.5));
+        const boundary = Math.round(width * ratio);
+        const gutter = 3;
+        tab.view.setBounds({ x: 0, y: pageTop, width: Math.max(0, boundary - gutter), height: pageH });
         try {
           if (!this.win.contentView.children.includes(splitPartner.view)) this.win.contentView.addChildView(splitPartner.view);
-          splitPartner.view.setBounds({ x: leftW, y: pageTop, width: Math.max(0, width - leftW), height: pageH });
+          splitPartner.view.setBounds({ x: boundary + gutter, y: pageTop, width: Math.max(0, width - boundary - gutter), height: pageH });
           splitPartner.view.setVisible(true);
         } catch { /* ignore */ }
       } else {
@@ -6665,6 +6671,17 @@ class BrowserWindowController {
       try { partner.wc.focus(); } catch { /* ignore */ }
     }
     return partner;
+  }
+
+  setSplitRatio(ratio) {
+    const clamped = Math.min(0.8, Math.max(0.2, Number(ratio)));
+    if (!Number.isFinite(clamped) || clamped === this.splitRatio) return;
+    this.splitRatio = clamped;
+    try {
+      if (store && store.data) { store.data.splitRatio = clamped; store.save(); }
+    } catch { /* persistence is best-effort */ }
+    this.layout();
+    this.notifyState();
   }
 
   closeSplitView() {
@@ -8939,6 +8956,7 @@ class BrowserWindowController {
       theme,
       activeTabId: this.activeTabId,
       splitPartnerTabId: (() => { const host = this.activeTab(); const partner = host ? this.splitPartnerFor(host) : null; return partner ? partner.id : null; })(),
+      splitRatio: this.splitRatio || 0.5,
       splitFocusedTabId: (() => { const host = this.activeTab(); const partner = host ? this.splitPartnerFor(host) : null; if (!host || !partner) return null; return this.splitFocusedId === partner.id ? partner.id : host.id; })(),
       groups: [...this.tabGroups.values()].map((group) => ({ id: group.id, title: group.title, color: group.color, collapsed: Boolean(group.collapsed) })),
       tabs: this.tabOrder.map((id) => this.tabState(this.tabs.get(id))).filter(Boolean),
@@ -10806,6 +10824,9 @@ class BrowserWindowController {
         break;
       case 'split:close':
         this.closeSplitView();
+        break;
+      case 'split:resize':
+        this.setSplitRatio(payload && payload.ratio);
         break;
       case 'split:open': {
         const source = active;

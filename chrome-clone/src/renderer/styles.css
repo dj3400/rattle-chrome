@@ -1237,6 +1237,34 @@ html[data-theme="dark"] .restore-prompt-btn:active {
   background: var(--toolbar-hover, var(--chip-bg));
 }
 
+/* Draggable split divider: sits in the 6px gutter main leaves between
+   the host/partner native views, so pointer events reach the shell. */
+.split-divider {
+  position: fixed;
+  bottom: 0;
+  width: 6px;
+  margin-left: -3px;
+  cursor: ew-resize;
+  z-index: 60;
+  touch-action: none;
+}
+.split-divider::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  margin-left: -0.5px;
+  background: var(--border, #888);
+  opacity: 0.55;
+}
+.split-divider:hover::after,
+.split-divider.dragging::after {
+  background: var(--accent, #1a73e8);
+  opacity: 1;
+}
+
 .toolbar-right {
   display: flex;
   align-items: center;
