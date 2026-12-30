@@ -18,7 +18,7 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 | Drag to pin / drag out of window | Implemented with differences | Pinning is available via the tab context menu (not by dragging onto the pinned region); dragging a tab off the strip tears it off into a new window. Same-profile cross-window drops insert at the measured tab position; cross-incognito drops fall back to tear-off. |
 | Incognito windows | Implemented | Ctrl+Shift+N, separate in-memory partition, dark Incognito chrome, no history/session persistence; downloads are still written to disk. |
 | Omnibox resolution | Implemented | Rattle-dialect core binary verified asynchronously against a parity-tested JS twin; URL / search / internal-page classification, scheme defaulting, UTF-8 percent encoding. |
-| Omnibox suggestions | Approximation | Local history and bookmarks ranked together (match tier + frecency, dedup, 10-row cap), typed search row first, then Google Suggest merged in; arrow/Tab/Enter/Escape navigation. Simpler ranking; no rich suggestions, site chips or history thumbnails. |
+| Omnibox suggestions | Implemented with differences | Rich entities (calculator result, weather card), URL suggestions, search suggestions (typed search row first, then Google Suggest merged in), local history and bookmarks ranked together (match tier + frecency, dedup, 10-row cap); arrow/Tab/Enter/Escape navigation. No site chips or history thumbnails. |
 | Omnibox security chip | Approximation | Icon varies by scheme; opens a measured site-info card (secure/insecure, cookies, site data, settings actions). No certificate viewer, cookies dialog or per-site permission controls. |
 | AI Mode | Implemented (bring-your-own-key AI) | Chip inside the focused New Tab omnibox; More tools -> AI Mode opens the AI Mode page. No separate Ask Gemini title-bar pill. |
 | Media controls | Implemented | Toolbar media button appears only while a tab is playing; bubble lists playing tabs with mute/pause/switch. Autoplay follows Chrome media-engagement policy. |
@@ -28,7 +28,7 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 | Main menu | Approximation | Three-dot menu with profile row, New tab/window/Incognito, History/Downloads/Bookmarks and lists/Extensions submenus, zoom row, Print, Cast-save-share, More tools, Edit, Help, Settings, Exit. |
 | Page context menu | Approximation | Open link in new tab/window, copy link, edit roles, copy / search Google for selection, back/forward/reload, Save as, Print, View page source, Inspect; on images: open image in new tab, copy image address, "Search image with Google Lens". No media or cast entries. |
 | Bookmark bar | Implemented | 34 px bar, chips with favicons, middle-click to open in background tab, chip context menu (open in new tab/window, remove), toggle with Ctrl+Shift+B and in Settings. |
-| Bookmarks manager | Approximation | List, search, add, edit, delete; live mirroring with an installed Google Chrome profile. No folder tree UI, no manual export, no reading list. |
+| Bookmarks manager | Implemented with differences | List, search, add, edit, delete; folder tree sidebar (Bookmarks bar / Other bookmarks / Mobile bookmarks, with subfolders and counts); live mirroring with an installed Google Chrome profile. No manual export, no reading list. |
 | History | Approximation | Day-grouped list, search, delete entry, clear all. No "Tabs from other devices". |
 | Downloads | Implemented with gaps | Real Chromium downloads; bubble and chrome://downloads with progress, pause/resume/cancel, open, show in folder, remove, clear. Executable file types are quarantined with Keep/Discard. No drag-out. |
 | Settings | Approximation | Theme (system/light/dark), bookmarks bar, search engine (Google only), on-startup, clear browsing data, Incognito note, download folder picker, reset, about/version, extensions link. Not Chrome's settings set (no autofill, passwords, privacy sandbox, languages, default browser, site settings). |
@@ -46,7 +46,7 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 | Print | Approximation | Ctrl+P opens Electron's system print dialog, not Chrome's print preview. |
 | View source | Approximation | Ctrl+U / context menu open view-source:<url> in a new tab. |
 | DevTools | Implemented (docked) | F12 / Ctrl+Shift+I / Ctrl+Shift+J / Ctrl+Shift+C / Inspect open DevTools docked to the bottom of the page, bound to the active tab; the strip is removed when that tab is left, closed or discarded. |
-| Error pages | Approximation | One generic error page (code/description + Retry) instead of Chrome's per-error pages. |
+| Error pages | Implemented with differences | Per-error copy for ERR_INTERNET_DISCONNECTED, ERR_NAME_NOT_RESOLVED, ERR_CONNECTION_REFUSED, ERR_TIMED_OUT, ERR_CONNECTION_CLOSED, ERR_EMPTY_RESPONSE, ERR_CERT/ERR_SSL, ERR_RENDERER_GONE, ERR_ABORTED, ERR_FILE_NOT_FOUND, ERR_UNSAFE_PORT, plus a generic fallback. Certificate errors show a Chrome-style interstitial with Advanced/Proceed. |
 | Zoom | Implemented | Per-site zoom 25 %-500 % via Ctrl+ -/0, Ctrl+wheel and zoom chip; persisted per origin; Incognito in-memory. |
 | Theme | Implemented | Light, dark, system, applied to chrome, internal pages and native title-bar overlay. |
 | Session restore | Implemented | Default startup opens a single New Tab; Restore pages? prompt restores up to 24 tabs; closed-tab stack restored. Per-tab back/forward history not restored. |
@@ -60,7 +60,7 @@ These require Google proprietary services or Chromium components that are not av
 - Full Chrome profile migration; profile switching.
 - Cross-device sync: "Tabs from other devices", "Send to your devices", "Reading list" menu entries, OneDrive sync.
 - Tab-strip editing (edge dragging/reordering gestures).
-- Bookmarks folder tree UI, manual export; reading list UI.
+- Manual export; reading list UI.
 - Per-site permission controls, cookies dialog, certificate viewer.
 - Full Chrome settings set (autofill, passwords, privacy sandbox, languages, default browser, site settings).
 - Omnibox rich suggestions, site chips, history thumbnails; New Tab Discover feed, doodles.
