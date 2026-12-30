@@ -1175,6 +1175,16 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (to !== from) api.command({ type: 'tab:move', id, index: to });
   }
 
+  // Chrome scrolls the tab strip horizontally on mouse-wheel over it once
+  // tabs have compressed to their minimum width and the strip overflows.
+  tabstrip.addEventListener('wheel', (event) => {
+    if (tabstrip.scrollWidth <= tabstrip.clientWidth) return;
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    if (!delta) return;
+    event.preventDefault();
+    tabstrip.scrollLeft += delta;
+  }, { passive: false });
+
   tabstrip.addEventListener('dragover', (event) => {
     // Links dragged from<web>page content onto the strip open in a new tab.
     if (!draggedTabId && event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('text/uri-list')) {
