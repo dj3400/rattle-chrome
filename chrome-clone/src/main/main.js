@@ -34,7 +34,7 @@ const { rankLocalSuggestions } = require('../shared/omnibox');
 const { parseCoreOutput, isCoreInputCacheable } = require('../shared/core-protocol');
 const IPC = require('../shared/protocol');
 const safetyTools = require('./safety');
-const { PasswordVault } = require('./password-vault');
+const { PasswordVault, normalizeOrigin: normalizePasswordOrigin } = require('./password-vault');
 const { PaymentVault } = require('./payment-vault');
 const aiTools = require('./ai-service');
 const googleAccountTools = require('./google-account');
@@ -9036,7 +9036,7 @@ class BrowserWindowController {
     };
   }
 
-  async handleInternalAction(action, payload, senderTab) {
+  async handleInternalAction(action, payload, senderTab, senderFrameUrl) {
     let actionError = null;
     let actionResult = null;
     switch (action) {
@@ -9502,6 +9502,40 @@ class BrowserWindowController {
       }
       case 'passwords.touch': {
         try { passwordVault.touch(payload.id); } catch (error) { actionError = error.message; }
+        break;
+      }
+      case 'passwords.autofill-availability': {
+        // Called from tab preloads on login-field focus. The origin is
+        // derived from Electron's sender frame (never page-supplied data,
+        // so a lookalike page cannot claim another site's origin), and
+        // only display labels come back — passwords move only on the
+        // explicit pick in passwords.fill below.
+        let origin = '';
+        try {
+          origin = normalizePasswordOrigin(senderFrameUrl
+            || (senderTab && senderTab.wc && senderTab.wc.getURL ? senderTab.wc.getURL() : ''));
+        } catch { origin = ''; }
+        const items = (!this.incognito && passwordVault && origin)
+          ? passwordVault.find(origin).map((e) => ({ id: e.id, label: e.username || e.site || origin, detail: '••••••••' }))
+          : [];
+        actionResult = { enabled: items.length > 0, kind: 'password', items };
+        break;
+      }
+      case 'passwords.fill': {
+        if (this.incognito) { actionError = 'Password autofill is not available in an Incognito window.'; break; }
+        if (!passwordVault) { actionError = 'Password vault unavailable.'; break; }
+        let origin = '';
+        try {
+          origin = normalizePasswordOrigin(senderFrameUrl
+            || (senderTab && senderTab.wc && senderTab.wc.getURL ? senderTab.wc.getURL() : ''));
+        } catch { origin = ''; }
+        const entry = passwordVault.list().find((e) => e.id === (payload && payload.id));
+        if (!entry || !origin || entry.origin !== origin) {
+          actionError = 'That password is for a different site.';
+          break;
+        }
+        try { passwordVault.touch(entry.id); } catch { /* best effort */ }
+        actionResult = { kind: 'password', fill: { username: entry.username, password: entry.password } };
         break;
       }
       case 'autofill.profiles.list': {
@@ -11046,7 +11080,8 @@ function registerIpc() {
   ipcMain.handle(IPC.INTERNAL_ACTION, async (event, message = {}) => {
     const entry = tabRegistry.get(event.sender.id);
     if (!entry) return null;
-    return entry.controller.handleInternalAction(message.action, message.payload || {}, entry.tab);
+    const frameUrl = event.senderFrame && event.senderFrame.url ? event.senderFrame.url : '';
+    return entry.controller.handleInternalAction(message.action, message.payload || {}, entry.tab, frameUrl);
   });
 
   // Installed extension IDs for the Chrome Web Store page patch (Add to

@@ -24,6 +24,7 @@
   const usernameInput = document.getElementById('pwUsername');
   const passwordInput = document.getElementById('pwPassword');
   const revealBtn = document.getElementById('pwReveal');
+  const generateBtn = document.getElementById('pwGenerate');
   const notesInput = document.getElementById('pwNotes');
   const errorEl = document.getElementById('pwError');
   const cancelBtn = document.getElementById('pwCancel');
@@ -387,6 +388,50 @@
   }
 
   revealBtn.addEventListener('click', () => setModalPasswordVisible(!modalPasswordVisible));
+
+  // Chrome-style strong password suggestion: 20 characters drawn from
+  // crypto.getRandomValues (rejection-sampled, no modulo bias), at least
+  // one character from each class. Twin of generateStrongPassword() in
+  // src/preload/tab-preload.js.
+  function randInt(maxExclusive) {
+    const limit = Math.floor(256 / maxExclusive) * maxExclusive;
+    const buf = new Uint8Array(1);
+    for (;;) {
+      crypto.getRandomValues(buf);
+      if (buf[0] < limit) return buf[0] % maxExclusive;
+    }
+  }
+
+  function generateStrongPassword() {
+    const sets = [
+      'abcdefghjkmnpqrstuvwxyz',
+      'ABCDEFGHJKLMNPQRSTUVWXYZ',
+      '23456789',
+      '!@#$%^&*-_=+?',
+    ];
+    const all = sets.join('');
+    const pick = (chars) => chars[randInt(chars.length)];
+    const out = sets.map(pick);
+    while (out.length < 20) out.push(pick(all));
+    for (let i = out.length - 1; i > 0; i -= 1) {
+      const j = randInt(i + 1);
+      const tmp = out[i];
+      out[i] = out[j];
+      out[j] = tmp;
+    }
+    return out.join('');
+  }
+
+  if (generateBtn) {
+    generateBtn.addEventListener('click', () => {
+      clearError();
+      passwordInput.value = generateStrongPassword();
+      setModalPasswordVisible(true);
+      passwordInput.focus();
+      passwordInput.select();
+      toast('Strong password suggested — review it before saving');
+    });
+  }
   addBtn.addEventListener('click', () => openModal());
   cancelBtn.addEventListener('click', () => { if (!saving) closeModal(); });
   modal.addEventListener('mousedown', (event) => {

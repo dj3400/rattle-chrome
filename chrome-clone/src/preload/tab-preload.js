@@ -905,7 +905,10 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
 // show a small suggestion popup. Only on an explicit user pick do we fetch
 // the fill payload for that one profile/card. Card numbers are never
 // included in availability responses, and CVC fields are never filled
-// (Chrome leaves CVC for the user to type as well).
+// (Chrome leaves CVC for the user to type as well). Login forms also offer
+// saved passwords for the page origin (availability carries labels only;
+// main verifies the sender frame's origin again on fill) and a
+// "Suggest strong password" generator on password fields.
 (() => {
   if (!/^https?:$/.test(window.location.protocol)) return;
   const ADDRESS_TOKENS = new Set([
@@ -923,7 +926,14 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
   function classify(el) {
     if (!el || el.tagName !== 'INPUT') return null;
     const type = (el.type || 'text').toLowerCase();
-    if (el.disabled || el.readOnly || type === 'password' || type === 'checkbox'
+    if (type === 'password') {
+      if (el.disabled || el.readOnly) return null;
+      const ptoks = tokensOf(el);
+      const phay = `${el.name || ''} ${el.id || ''}`.toLowerCase();
+      return (ptoks.some((t) => t === 'current-password' || t === 'new-password')
+        || /(pass|pwd)/.test(phay)) ? 'password' : null;
+    }
+    if (el.disabled || el.readOnly || type === 'checkbox'
       || type === 'radio' || type === 'submit' || type === 'button' || type === 'hidden') return null;
     const toks = tokensOf(el);
     if (toks.some((t) => t === 'cc-csc' || t === 'cc-cvv')) return 'card';
@@ -966,6 +976,61 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
     } catch { el.value = String(value); }
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function isPasswordInput(el) {
+    return Boolean(el && el.tagName === 'INPUT'
+      && (el.type || '').toLowerCase() === 'password' && !el.disabled && !el.readOnly);
+  }
+  function isUsernameField(el) {
+    if (!el || el.tagName !== 'INPUT' || el.disabled || el.readOnly) return false;
+    const type = (el.type || 'text').toLowerCase();
+    if (!['text', 'email', 'tel', 'search', ''].includes(type)) return false;
+    const toks = tokensOf(el);
+    if (toks.some((t) => t.startsWith('cc-') || t === 'street-address'
+      || t === 'address-line1' || t === 'address-line2' || t === 'postal-code')) return false;
+    if (toks.some((t) => t === 'username' || t === 'email' || t === 'tel')) return true;
+    const hay = `${el.name || ''} ${el.id || ''}`.toLowerCase();
+    return /(user[-_]?name|login|e[-_]?mail|account)/.test(hay);
+  }
+  function passwordFieldInScope(field) {
+    const scope = (field && field.form) || document;
+    const fields = [...scope.querySelectorAll('input[type="password"]')].filter(isPasswordInput);
+    return fields[0] || null;
+  }
+  function applyPasswordFill(fill, pwField) {
+    if (!fill || !pwField) return;
+    const scope = pwField.form || document;
+    const candidates = [...scope.querySelectorAll('input')].filter(isUsernameField);
+    const userField = candidates.find((el) => !el.value) || candidates[0] || null;
+    if (userField && fill.username) setValue(userField, fill.username);
+    if (fill.password) setValue(pwField, fill.password);
+  }
+  function randInt(maxExclusive) {
+    const limit = Math.floor(256 / maxExclusive) * maxExclusive;
+    const buf = new Uint8Array(1);
+    for (;;) {
+      crypto.getRandomValues(buf);
+      if (buf[0] < limit) return buf[0] % maxExclusive;
+    }
+  }
+  function generateStrongPassword() {
+    const sets = [
+      'abcdefghjkmnpqrstuvwxyz',
+      'ABCDEFGHJKLMNPQRSTUVWXYZ',
+      '23456789',
+      '!@#$%^&*-_=+?',
+    ];
+    const all = sets.join('');
+    const pick = (chars) => chars[randInt(chars.length)];
+    const out = sets.map(pick);
+    while (out.length < 20) out.push(pick(all));
+    for (let i = out.length - 1; i > 0; i -= 1) {
+      const j = randInt(i + 1);
+      const tmp = out[i];
+      out[i] = out[j];
+      out[j] = tmp;
+    }
+    return out.join('');
   }
   function applyFill(kind, fill) {
     if (!fill) return;
@@ -1011,6 +1076,7 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
   }
   function showPopup(field, kind, items) {
     dismiss();
+    const pwField = kind === 'password' ? passwordFieldInScope(field) : null;
     const rect = field.getBoundingClientRect();
     popup = document.createElement('div');
     popup.setAttribute('role', 'listbox');
@@ -1023,7 +1089,7 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
       'padding:4px 0', 'overflow:hidden',
     ].join(';');
     const note = document.createElement('div');
-    note.textContent = kind === 'card' ? 'Payment methods' : 'Addresses';
+    note.textContent = kind === 'card' ? 'Payment methods' : kind === 'password' ? 'Saved passwords' : 'Addresses';
     note.style.cssText = 'padding:6px 12px 2px;color:#5f6368;font-size:11px;text-transform:uppercase;letter-spacing:.04em';
     popup.appendChild(note);
     for (const item of items) {
@@ -1038,13 +1104,39 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
       btn.addEventListener('mousedown', async (event) => {
         event.preventDefault();
         try {
-          const res = await ipcRenderer.invoke('internal:action', {
-            action: 'autofill.fill',
-            payload: { kind, id: item.id },
-          });
+          const res = kind === 'password'
+            ? await ipcRenderer.invoke('internal:action', {
+              action: 'passwords.fill',
+              payload: { id: item.id },
+            })
+            : await ipcRenderer.invoke('internal:action', {
+              action: 'autofill.fill',
+              payload: { kind, id: item.id },
+            });
           const fill = res && res.actionResult && res.actionResult.fill;
-          if (fill) applyFill(kind, fill);
+          if (fill) {
+            if (kind === 'password') applyPasswordFill(fill, pwField);
+            else applyFill(kind, fill);
+          }
         } catch { /* ignore */ }
+        dismiss();
+      });
+      btn.addEventListener('mouseenter', () => { btn.style.background = '#f1f3f4'; });
+      btn.addEventListener('mouseleave', () => { btn.style.background = 'none'; });
+      popup.appendChild(btn);
+    }
+    if (kind === 'password' && pwField && isPasswordInput(field)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      btn.style.cssText = [
+        'display:block;width:100%;text-align:left;background:none;border:0;',
+        'padding:7px 12px;cursor:pointer;font:13px system-ui,sans-serif;color:#202124',
+      ].join('');
+      btn.textContent = 'Suggest strong password';
+      btn.addEventListener('mousedown', (event) => {
+        event.preventDefault();
+        setValue(pwField, generateStrongPassword());
         dismiss();
       });
       btn.addEventListener('mouseenter', () => { btn.style.background = '#f1f3f4'; });
@@ -1057,20 +1149,26 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
   }
   let lastAsk = 0;
   async function maybeOffer(field) {
-    const kind = classify(field);
+    // Login forms: a password field (or its username field) offers saved
+    // passwords for this origin; the password field itself also offers a
+    // generated strong password even when nothing is saved yet.
+    const pwField = isPasswordInput(field) ? field
+      : (isUsernameField(field) ? passwordFieldInScope(field) : null);
+    const kind = pwField ? 'password' : classify(field);
     if (!kind) return;
     const now = Date.now();
     if (now - lastAsk < 800) return;
     lastAsk = now;
     try {
       const res = await ipcRenderer.invoke('internal:action', {
-        action: 'autofill.availability',
+        action: kind === 'password' ? 'passwords.autofill-availability' : 'autofill.availability',
         payload: { kind },
       });
       const data = res && res.actionResult;
-      if (data && data.enabled && Array.isArray(data.items) && data.items.length
-        && document.contains(field)) {
-        showPopup(field, kind, data.items);
+      if (data && document.contains(field)
+        && ((data.enabled && Array.isArray(data.items) && data.items.length)
+          || (kind === 'password' && isPasswordInput(field)))) {
+        showPopup(field, kind, Array.isArray(data.items) ? data.items : []);
       }
     } catch { /* ignore */ }
   }
