@@ -22,6 +22,9 @@ const INTERNAL_PAGES = new Map([
   ['ai-mode', 'ai-mode'],
   ['safe-browsing', 'safe-browsing'],
   ['task-manager', 'task-manager'],
+  ['print', 'print'],
+  ['save-page', 'save-page'],
+  ['lens', 'lens'],
 ]);
 
 const INTERNAL_TITLES = {
@@ -38,6 +41,9 @@ const INTERNAL_TITLES = {
   'ai-mode': 'AI Mode',
   'safe-browsing': 'Safety warning',
   'task-manager': 'Task Manager',
+  print: 'Print',
+  'save-page': 'Save page',
+  lens: 'Search with Google Lens',
 };
 
 const INTERNAL_HOSTS = Object.keys(INTERNAL_TITLES);
