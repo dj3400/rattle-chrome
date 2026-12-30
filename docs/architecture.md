@@ -179,6 +179,10 @@ component updater to download/update the Widevine Content Decryption Module into
   `/SignOut?lnkctr=mL`, which redirects to `/logout`; that is why a freshly signed-in
   account is immediately redirected back to the login page on a development VMP build.
   Signing the package with EVS is the missing requirement for production Netflix playback.
+  As of 2026-12-29 the packaged build is production-VMP signed again: `npm.cmd run sign`
+  (`scripts/evs-sign.mjs`) succeeded (single presigned upload, 1296 days left) and
+  `python -m castlabs_evs.vmp verify-pkg` reports `Signature is valid: streaming, 1296 days left`.
+  Re-sign after every repackage; the `.sig` file lives under gitignored `dist/`.
 
 ## Omnibox resolution data flow
 

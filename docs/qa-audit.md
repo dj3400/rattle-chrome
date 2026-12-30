@@ -1077,3 +1077,16 @@ on everything (not only YouTube), and asked to keep the app light and optimized.
 
 - Probes: `test-output/probe-capture-video.mjs`, `test-output/probe-capture-share.mjs`, `test-output/probe-gpu-guard.mjs`, `test-output/probe-bg-tab.mjs`; logs `test-output/capvid-pass23-rattle.log`, `capshare-pass23.log`, `sign-pass23.log`.
 - Honest limits: real Discord desktop WGC still not directly scripted here; verification uses Electron's WGC-based desktop capture probe plus genuine focus-loss probes. Unfocused active-tab animations run at ~60 fps (or ~6.7 fps under GPU escalation); video keeps full frame rate. Background/minimized tabs remain throttled. rAF wrapper covers main-frame main world; iframes may use independent scheduling.
+
+## Fix pass 24 — Netflix E100 / "not available to watch instantly" (missing production VMP signature)
+
+**Scope:** user screenshot on netflix.com showed "Pardon the interruption — This title is not available to watch instantly. Please try another title. - 1044 / Error Code E100".
+
+**Root cause:** the packaged build under `dist/` had no production VMP signature. `python -m castlabs_evs.vmp verify-pkg` failed with `InvalidDataError: Failed to read signature` (`Rattle Chrome.exe.sig` missing — the earlier signing attempt had failed with `RequestTimeTooSkewed` on the multipart upload path, and the last rebuild had wiped the signature). Production Netflix rejects a development/unsigned build, so playback is denied.
+
+| Area | Fix | Verification |
+|---|---|---|
+| Packaged build signature | Re-ran `npm.cmd run sign` (`scripts/evs-sign.mjs`). The script already routes uploads through the broker-issued single presigned upload (`EVS_MULTIPART_THRESHOLD=500`, binary 239.5 MB < threshold) instead of multipart SigV4, which was the failure mode before. | `python -m castlabs_evs.vmp verify-pkg "dist/Rattle Chrome-win32-x64"` → `- Signature is valid: streaming, 1296 days left`. `dist/Rattle Chrome-win32-x64/Rattle Chrome.exe.sig` present (1,418 bytes). |
+| Regression | Full suite after the change. | `npm test` 182/182; `npm run smoke` 116/116; `cargo test` (rattle-core) 8/8. |
+
+- Honest limits: the signature takes effect on the next launch of the packaged build; the currently running Rattle Chrome instance was launched before the signing and will need a relaunch to load the production VMP signature. The `.sig` file lives under gitignored `dist/` and is not tracked in git — re-sign after every repackage (`npm.cmd run package` + `npm.cmd run sign`).
