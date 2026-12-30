@@ -196,7 +196,7 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 |---|---|
 | WSL2 Rattle toolchain re-verification | WSL distro reports `This account is currently not available` — needs the environment restored (or a native Linux / Linux CI runner) |
 | Production VMP signature reload | Running instance predates the signature; relaunch required |
-| 185× speedup claim | Unverified — no benchmark matrix has been run |
+| 185× speedup claim | Superseded — `docs/benchmarks.md` publishes measured startup/tab/RSS numbers vs Chrome 159; the 185× figure is not reproduced or claimed |
 | Genuine Rattle execution inside Electron | FIXED (Windows) — Electron prefers `rattle-browser-core.rattle.exe` (omnibox) and `browser_slice.exe` (tabs/navigation) via IPC; Linux toolchain still blocked on WSL2 |
 
 ## Do NOT do (explicit)
@@ -206,3 +206,19 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 - Do not claim Chrome parity that is not tested.
 - Do not close or modify the running application.
 - Do not delete or overwrite user data.
+
+
+## 1.0 status — 2026-12-30
+
+Delivered and verified this cycle (see `docs/1.0-delivery-report.md`):
+Chrome migration v2 (snapshot-only, opt-in DPAPI passwords), autofill
+(addresses + encrypted card vault, CVC never stored), full settings
+audit incl. AI innovations + Accessibility sections, download
+drag-out, Chrome-style print preview with real printers, Rattle core
+crash restart + state rebuild, reproducible benchmarks, and a
+launch-verified candidate package in `dist-verify/` (running `dist/`
+untouched). Tests 225/225, smoke 118/118, ownership/multi-window/
+core-restart/print/autofill/reduce-motion/omnibox probes green.
+
+Remaining external blockers: Discord live acceptance (user session),
+production VMP re-sign (vendor), Linux toolchain (WSL2).

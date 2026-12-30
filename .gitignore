@@ -21,3 +21,6 @@ chrome-clone/.tmp-*/
 chrome-clone/.tmp*/
 chrome-clone/test-output/
 chrome-clone/.packaged-verify-profile/
+chrome-clone/dist-verify/
+chrome-clone/test/.probe-multi-profile/
+chrome-clone/test/.probe-ownership-profile/
