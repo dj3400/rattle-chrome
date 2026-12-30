@@ -2245,6 +2245,131 @@ function findControllerAndTabForFrame(frame) {
 
 // ----- Rattle tripwire -----
 // The core owns tab/bookmark/history state and JS applies its replies, so
+// --- Core seeding + crash recovery -----------------------------------------
+// Seed a core client's bookmark/history sets from the persisted store
+// projection and (re)reserve the tab-id pool it mints from. Used at boot
+// and by crash recovery; the caller owns pool reset/burn-in ordering.
+async function seedCoreFromStore(core) {
+  tabIdPool.attach(core);
+  const t0 = Date.now();
+  const seedBookmarks = ((store.data && store.data.bookmarks) || []).filter((b) => b && b.url);
+  const seedHistory = ((store.data && store.data.history) || []).filter((h) => h && h.url);
+  const jobs = [];
+  for (const b of seedBookmarks) jobs.push(core.addBookmark(b.url, b.title || '').catch(() => {}));
+  for (const h of seedHistory) jobs.push(core.seedHistory(h.url, h.title || '', h.visitCount || 1).catch(() => {}));
+  await Promise.all(jobs);
+  const reserved = await tabIdPool.refill(512);
+  if (reserved > 0) {
+    console.log(`[core] Rattle authoritative: seeded ${seedBookmarks.length} bookmarks + ${seedHistory.length} history entries, reserved ${reserved} tab ids (${Date.now() - t0}ms)`);
+  } else {
+    console.warn('[core] RATTLE UNAVAILABLE: tab id reservation failed — JS fallback ids in use');
+  }
+}
+
+let coreShuttingDown = false;
+let coreRebuildPromise = null;
+let coreRestartTimer = null;
+function scheduleCoreRestart() {
+  if (coreShuttingDown || coreRestartTimer) return;
+  coreRestartTimer = setTimeout(() => {
+    coreRestartTimer = null;
+    rebuildRattleCore().catch(() => {});
+  }, 400);
+  if (coreRestartTimer.unref) coreRestartTimer.unref();
+}
+
+function tabHistoryForRebuild(tab) {
+  try {
+    if (tab.wc && !tab.wc.isDestroyed()) {
+      const nav = tab.wc.navigationHistory;
+      const entries = nav.getAllEntries().map((e) => e && e.url).filter(Boolean);
+      if (entries.length) {
+        const index = nav.getActiveIndex();
+        return { entries, index: index >= 0 ? index : entries.length - 1 };
+      }
+    }
+  } catch { /* fall through */ }
+  if (tab.discardedHistory && Array.isArray(tab.discardedHistory.entries) && tab.discardedHistory.entries.length) {
+    return {
+      entries: tab.discardedHistory.entries.map((e) => e && e.url).filter(Boolean),
+      index: Math.max(0, Number(tab.discardedHistory.index) || 0),
+    };
+  }
+  const url = tab.actualUrl || '';
+  return url ? { entries: [url], index: 0 } : { entries: [], index: 0 };
+}
+
+// Restart a dead browser-slice and rebuild its authoritative state:
+// re-seed bookmark/history sets from the store projection, burn the fresh
+// core's id counter past every live JS tab id (so pooled ids can never
+// collide with tabs minted before the crash), then create every live tab
+// in the new core with its existing id, title and history stack. Two
+// reconcile passes absorb tabs created/closed during the outage itself.
+async function rebuildRattleCore() {
+  if (coreShuttingDown) return;
+  if (coreRebuildPromise) return coreRebuildPromise;
+  coreRebuildPromise = (async () => {
+    const executable = getBrowserCoreExecutable();
+    if (!executable) {
+      console.warn('[core] RATTLE UNAVAILABLE: core died and no browser-slice executable exists to restart from. Continuing in degraded JS-only mode.');
+      return;
+    }
+    console.warn('[core] RATTLE CORE LOST — restarting browser-slice and rebuilding authoritative state from the live tabs…');
+    const client = new RattleBrowserCore(executable);
+    client.onExit = () => scheduleCoreRestart();
+    client.start();
+    try {
+      await client.state();
+    } catch (error) {
+      console.warn('[core] RATTLE UNAVAILABLE: restarted core did not answer:', error && error.message);
+      return;
+    }
+    browserCore = client;
+    tabIdPool.reset(client);
+    await seedCoreFromStore(client).catch(() => {});
+    let maxId = 0;
+    for (const controller of controllers) {
+      for (const tab of controller.tabs.values()) {
+        const nid = rattleNumericTabId(tab);
+        if (nid != null && nid > maxId) maxId = nid;
+      }
+    }
+    if (maxId > 0) {
+      try {
+        await client.allocIds(maxId + 1);
+        tabIdPool.reset(client);
+        await tabIdPool.refill(512);
+      } catch { /* pool refills lazily via allocTabId */ }
+    }
+    const reconcile = async () => {
+      for (const controller of controllers) {
+        await client.windowNew(controller.id).catch(() => {});
+        const coreTabs = await client.tabsInWindow(controller.id).catch(() => []);
+        const coreIds = new Set(coreTabs.map((t) => t.id));
+        for (const tabId of controller.tabOrder) {
+          const tab = controller.tabs.get(tabId);
+          const nid = rattleNumericTabId(tab);
+          if (!tab || nid == null || coreIds.has(nid)) continue;
+          await client.createTab(nid, controller.id, tab.title || 'Tab').catch(() => {});
+          const hist = tabHistoryForRebuild(tab);
+          if (hist.entries.length) await client.seedTabHistory(nid, hist.entries, hist.index).catch(() => {});
+          coreIds.add(nid);
+        }
+        for (const coreTab of coreTabs) {
+          if (!controller.tabs.has(`t${coreTab.id}`)) await client.closeTab(coreTab.id).catch(() => {});
+        }
+        const activeId = rattleNumericTabId(controller.tabs.get(controller.activeTabId));
+        if (activeId != null) await client.activateTab(activeId).catch(() => {});
+      }
+    };
+    await reconcile();
+    await reconcile();
+    console.warn('[core] RATTLE CORE REBUILT: authoritative state restored from live tabs.');
+    scheduleRattleTripwire();
+  })();
+  try { await coreRebuildPromise; } finally { coreRebuildPromise = null; }
+}
+
 // there is no mirror left to read back. What remains is a cheap tripwire:
 // after state changes, compare COUNTS (tabs / bookmarks / history entries)
 // between the core and the persisted projection. Any divergence means a
@@ -10782,25 +10907,15 @@ if (!gotLock) {
       console.warn('[core] browser-slice executable not found; using the JS tab/navigation state only');
     }
     if (browserCore) {
+      // Crash recovery: if the core dies mid-session, restart it and
+      // rebuild authoritative state from the live tab projection.
+      browserCore.onExit = () => scheduleCoreRestart();
       // Genuine ownership starts here: seed the core's bookmark/history sets
       // from the persisted projection and reserve the tab-id pool the whole
       // session mints from. Awaited so no tab can be created before the core
       // is ready to own it. Failures degrade loudly, never silently.
       try {
-        tabIdPool.attach(browserCore);
-        const t0 = Date.now();
-        const seedBookmarks = ((store.data && store.data.bookmarks) || []).filter((b) => b && b.url);
-        const seedHistory = ((store.data && store.data.history) || []).filter((h) => h && h.url);
-        const jobs = [];
-        for (const b of seedBookmarks) jobs.push(browserCore.addBookmark(b.url, b.title || '').catch(() => {}));
-        for (const h of seedHistory) jobs.push(browserCore.seedHistory(h.url, h.title || '', h.visitCount || 1).catch(() => {}));
-        await Promise.all(jobs);
-        const reserved = await tabIdPool.refill(512);
-        if (reserved > 0) {
-          console.log(`[core] Rattle authoritative: seeded ${seedBookmarks.length} bookmarks + ${seedHistory.length} history entries, reserved ${reserved} tab ids (${Date.now() - t0}ms)`);
-        } else {
-          console.warn('[core] RATTLE UNAVAILABLE: tab id reservation failed — JS fallback ids in use');
-        }
+        await seedCoreFromStore(browserCore);
       } catch (error) {
         console.warn('[core] Rattle startup seeding failed:', error && error.message);
       }
@@ -10977,6 +11092,7 @@ if (!gotLock) {
       clearInterval(chromeWatcherTimer);
       chromeWatcherTimer = null;
     }
+    coreShuttingDown = true;
     if (browserCore) {
       try { browserCore.destroy(); } catch { /* ignore */ }
       browserCore = null;

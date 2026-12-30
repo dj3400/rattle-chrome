@@ -89,6 +89,9 @@ class RattleBrowserCore {
     this.pending = new Map(); // id -> { resolve, reject }
     this.nextId = 0;
     this._stopping = false;
+    // Optional hook invoked on unexpected exit (not during destroy()). The
+    // main process uses it to restart the core and rebuild its state.
+    this.onExit = null;
   }
 
   isRunning() {
@@ -122,6 +125,9 @@ class RattleBrowserCore {
       for (const [id, entry] of this.pending) {
         entry.reject(new Error('Rattle browser core exited'));
         this.pending.delete(id);
+      }
+      if (!this._stopping && typeof this.onExit === 'function') {
+        try { this.onExit(code, signal); } catch { /* ignore */ }
       }
     });
     this.process.on('error', (error) => {
@@ -457,6 +463,14 @@ class TabIdPool {
 
   attach(core) {
     this.core = core;
+  }
+
+  // Drop every pooled id (they belong to a dead core instance) and point
+  // the pool at a fresh core. Used by core-crash recovery.
+  reset(core) {
+    this.core = core || null;
+    this.queue = [];
+    this.head = 0;
   }
 
   available() {
