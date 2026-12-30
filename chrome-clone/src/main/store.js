@@ -6,14 +6,14 @@ const crypto = require('node:crypto');
 
 const SEARCH_ENGINES = new Set(['google', 'bing', 'duckduckgo', 'yahoo', 'ecosia', 'brave']);
 const LANGUAGES = new Set(['en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh-CN', 'ko', 'ar', 'hi']);
-const BOOLEAN_DEFAULT_FALSE = ['showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs', 'chromeSyncWriteEnabled'];
+const BOOLEAN_DEFAULT_FALSE = ['showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs', 'chromeSyncWriteEnabled', 'reduceMotion'];
 // Entry-count limits alone do not bound memory: a query key can be megabytes.
 const SEARCH_QUERY_CACHE_MAX_LENGTH = 512;
 
 const BOOLEAN_DEFAULT_TRUE = [
   'bookmarksBar', 'chromeSyncEnabled', 'memorySaver',
   'safeBrowsing', 'offerToTranslate', 'autofillPayments', 'autofillAddresses',
-  'hardwareAcceleration',
+  'hardwareAcceleration', 'aiEnabled',
 ];
 
 const DEFAULT_SETTINGS = Object.freeze({
@@ -42,6 +42,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   autofillPayments: true,
   autofillAddresses: true,
   hardwareAcceleration: true,
+  aiEnabled: true,
+  reduceMotion: false,
 });
 
 function sanitizeSettings(settings) {

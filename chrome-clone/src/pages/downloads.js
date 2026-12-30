@@ -73,6 +73,14 @@
     if (cached && cached._rattleSignature === signature) return cached;
     const row = P.el('div', 'row');
     row._rattleSignature = signature;
+    if (item.state === 'completed' && item.path) {
+      // Chrome parity: drag a finished download out to Explorer/desktop.
+      row.draggable = true;
+      row.title = 'Drag to move this file out of the browser';
+      row.addEventListener('dragstart', () => {
+        bridge.action('downloads.start-drag', { id: item.id });
+      });
+    }
     row.appendChild(fileBadge(item.filename));
 
     const main = P.el('div', 'row-main');

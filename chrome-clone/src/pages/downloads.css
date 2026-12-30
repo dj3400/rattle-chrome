@@ -153,3 +153,5 @@ html[data-theme="dark"] .dl-progress::-webkit-progress-value {
 .downloads-page .dl-card .row-main {
   margin-left: 34px;
 }
+.row[draggable="true"] { cursor: grab; }
+.row[draggable="true"]:active { cursor: grabbing; }

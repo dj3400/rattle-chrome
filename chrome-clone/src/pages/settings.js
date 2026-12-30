@@ -156,6 +156,9 @@
       homepageInput.value = settings.homepage || '';
     }
     setSelect(pageZoomSelect, settings.defaultZoom == null ? '1' : Number(settings.defaultZoom), '1');
+    setSelect($('a11yZoomSelect'), settings.defaultZoom == null ? '1' : Number(settings.defaultZoom), '1');
+    setToggle($('reduceMotionToggle'), settings.reduceMotion === true);
+    setToggle($('aiEnabledToggle'), settings.aiEnabled !== false);
     setSelect(searchEngineSelect, settings.searchEngine || 'google', 'google');
 
     setToggle(paymentsToggle, settings.autofillPayments !== false);
@@ -366,6 +369,15 @@
   bindToggle(translateToggle, 'offerToTranslate');
   bindToggle(askWhereToggle, 'askWhereToSave');
   bindToggle(hardwareToggle, 'hardwareAcceleration');
+  bindToggle($('reduceMotionToggle'), 'reduceMotion');
+  bindToggle($('aiEnabledToggle'), 'aiEnabled');
+  const a11yZoomSelect = $('a11yZoomSelect');
+  if (a11yZoomSelect) a11yZoomSelect.addEventListener('change', () => {
+    const zoom = Number(a11yZoomSelect.value);
+    if (Number.isFinite(zoom)) act('settings.update', { patch: { defaultZoom: zoom } });
+  });
+  const openAiModeBtn = $('openAiModeBtn');
+  if (openAiModeBtn) openAiModeBtn.addEventListener('click', () => bridge.openUrl('rattle://ai-mode/'));
 
   homepageSaveBtn.addEventListener('click', async () => {
     const raw = homepageInput.value.trim();
@@ -722,6 +734,13 @@
       render();
     }
     refreshAutofill().catch(() => {});
+    try {
+      const aiCfg = (bootInfo && bootInfo.data && bootInfo.data.ai) || {};
+      const aiInfo = $('aiProviderInfo');
+      if (aiInfo) aiInfo.textContent = aiCfg.provider
+        ? `${aiCfg.provider}${aiCfg.model ? ` \u00b7 ${aiCfg.model}` : ''} \u2014 configure providers inside AI mode.`
+        : 'Not configured yet \u2014 open AI mode to add a provider.';
+    } catch { /* keep static hint */ }
     // Deep links such as rattle://settings/privacy and rattle://settings/#privacy
     // open scrolled to the matching section once the page has rendered.
     requestAnimationFrame(() => applyHashTarget(true));

@@ -17,6 +17,7 @@ const {
   components,
   screen,
   desktopCapturer,
+  nativeImage,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -7111,6 +7112,8 @@ class BrowserWindowController {
     });
 
     wc.on('did-finish-load', () => {
+      tab._reduceMotionKey = null; // inserted CSS does not survive navigation
+      this._applyReduceMotion(tab);
       if (HITCH_DEBUG) hitchLog('did-finish-load', { url: String(wc.getURL() || '').slice(0, 70) });
     });
 
@@ -8960,6 +8963,10 @@ class BrowserWindowController {
         break;
       }
       case 'ai.chat': {
+        if (store.settings.aiEnabled !== true) {
+          actionError = 'AI features are turned off in Settings \u2192 AI innovations.';
+          break;
+        }
         try {
           const messages = Array.isArray(payload.messages) ? payload.messages : [];
           const options = { timeoutMs: 60000 };
@@ -9142,6 +9149,23 @@ class BrowserWindowController {
       case 'shortcuts.remove':
         store.removeShortcut(payload.url);
         break;
+      case 'downloads.start-drag': {
+        // Drag a completed download out of the browser (Chrome parity):
+        // the downloads page fires this from its dragstart handler.
+        const rec = this.allDownloads().find((e) => e.id === (payload && payload.id));
+        const wc = senderTab && senderTab.wc;
+        if (rec && rec.state === 'completed' && rec.path && fs.existsSync(rec.path) && wc && !wc.isDestroyed()) {
+          try {
+            if (!this._dragIcon) {
+              this._dragIcon = nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==');
+            }
+            wc.startDrag({ file: rec.path, icon: this._dragIcon });
+          } catch (error) { actionError = error.message; }
+        } else {
+          actionError = 'Only completed downloads can be dragged out.';
+        }
+        break;
+      }
       case 'downloads.open':
       case 'downloads.show':
       case 'downloads.remove':
@@ -9345,8 +9369,30 @@ class BrowserWindowController {
     };
   }
 
+  // Accessibility: reduce-motion CSS (animations/transitions ~disabled).
+  _applyReduceMotion(tab) {
+    const wc = tab && tab.wc;
+    if (!wc || wc.isDestroyed()) return;
+    const enabled = Boolean(store && store.settings && store.settings.reduceMotion);
+    if (enabled) {
+      if (tab._reduceMotionKey) return;
+      wc.insertCSS('@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms !important;animation-iteration-count:1 !important;transition-duration:0.01ms !important;scroll-behavior:auto !important}}')
+        .then((key) => { tab._reduceMotionKey = key; })
+        .catch(() => {});
+    } else if (tab._reduceMotionKey) {
+      const key = tab._reduceMotionKey;
+      tab._reduceMotionKey = null;
+      wc.removeInsertedCSS(key).catch(() => {});
+    }
+  }
+
   updateSettings(patch) {
     store.updateSettings(patch);
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'reduceMotion')) {
+      for (const controller of controllers) {
+        for (const tab of controller.tabs.values()) controller._applyReduceMotion(tab);
+      }
+    }
     for (const controller of controllers) {
       applyTitleBarColors(controller);
       // Toggling the bookmarks bar changes the chrome height, so the active
@@ -9793,6 +9839,7 @@ class BrowserWindowController {
         this.resetZoom();
         break;
       case 'ai:open': {
+        if (store.settings.aiEnabled !== true) break;
         const existing = [...this.tabs.values()].find((tab) => /^rattle:\/\/ai-mode\//i.test(tab.actualUrl || ''));
         if (existing) {
           this.activateTab(existing.id, { focusOmnibox: false });
