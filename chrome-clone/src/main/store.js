@@ -12,7 +12,7 @@ const SEARCH_QUERY_CACHE_MAX_LENGTH = 512;
 
 const BOOLEAN_DEFAULT_TRUE = [
   'bookmarksBar', 'chromeSyncEnabled', 'memorySaver',
-  'safeBrowsing', 'offerToTranslate', 'autofillPayments', 'autofillAddresses',
+  'safeBrowsing', 'offerToTranslate', 'autofillPayments', 'autofillAddresses', 'offerToSavePasswords',
   'hardwareAcceleration', 'aiEnabled', 'spellCheckerEnabled',
 ];
 
@@ -41,6 +41,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   language: 'en',
   autofillPayments: true,
   autofillAddresses: true,
+  offerToSavePasswords: true,
   hardwareAcceleration: true,
   aiEnabled: true,
   spellCheckerEnabled: true,

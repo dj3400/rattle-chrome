@@ -1178,6 +1178,97 @@ if (/^https?:$/.test(window.location.protocol) && /(^|\.)chromewebstore\.google\
   }, true);
   window.addEventListener('scroll', dismiss, true);
   window.addEventListener('resize', dismiss, true);
+
+  // ----- Save-password prompt (Chrome's "Save password?" bubble) -----
+  // On login-form submit we ask main whether to offer a save (username
+  // only — the typed password stays in this page until the user clicks
+  // Save). The bubble lives in this document, so a full-page navigation
+  // on submit drops it (SPA submits, the common case, are unaffected).
+  let saveBox = null;
+  let saveTimer = null;
+  function dismissSaveBox() {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (saveBox) { saveBox.remove(); saveBox = null; }
+  }
+  function showSaveBox(username, password) {
+    dismissSaveBox();
+    const box = document.createElement('div');
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', 'Save password?');
+    box.style.cssText = [
+      'position:fixed', 'top:12px', 'right:12px', 'z-index:2147483647',
+      'width:300px', 'max-width:calc(100vw - 24px)', 'background:#fff', 'color:#202124',
+      'border:1px solid #dadce0', 'border-radius:12px', 'box-shadow:0 8px 28px rgba(0,0,0,.28)',
+      'font:13px system-ui,sans-serif', 'padding:14px 16px',
+    ].join(';');
+    const title = document.createElement('div');
+    title.textContent = 'Save password?';
+    title.style.cssText = 'font-size:15px;font-weight:600;margin-bottom:6px';
+    box.appendChild(title);
+    const detail = document.createElement('div');
+    detail.textContent = `${username || 'This account'} · ${window.location.host}`;
+    detail.style.cssText = 'color:#5f6368;font-size:12px;margin-bottom:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+    detail.title = detail.textContent;
+    box.appendChild(detail);
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+    const mkBtn = (label, primary, onPick) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.style.cssText = [
+        'border:1px solid ' + (primary ? '#1a73e8' : '#dadce0'),
+        'border-radius:8px', 'padding:6px 14px', 'cursor:pointer',
+        'font:13px system-ui,sans-serif',
+        'background:' + (primary ? '#1a73e8' : '#fff'),
+        'color:' + (primary ? '#fff' : '#1a73e8'),
+      ].join(';');
+      btn.addEventListener('mousedown', async (event) => {
+        event.preventDefault();
+        dismissSaveBox();
+        try {
+          if (primary) {
+            await ipcRenderer.invoke('internal:action', {
+              action: 'passwords.save-from-page',
+              payload: { username, password },
+            });
+          } else {
+            await ipcRenderer.invoke('internal:action', {
+              action: 'passwords.decline',
+              payload: {},
+            });
+          }
+        } catch { /* ignore */ }
+      });
+      return btn;
+    };
+    row.appendChild(mkBtn('Never', false, null));
+    row.appendChild(mkBtn('Save', true, null));
+    box.appendChild(row);
+    document.documentElement.appendChild(box);
+    saveBox = box;
+    saveTimer = setTimeout(dismissSaveBox, 30000);
+  }
+  async function offerSavePassword(username, password) {
+    try {
+      const res = await ipcRenderer.invoke('internal:action', {
+        action: 'passwords.save-check',
+        payload: { username },
+      });
+      const data = res && res.actionResult;
+      if (data && data.offer) showSaveBox(username, password);
+    } catch { /* ignore */ }
+  }
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (!form || form.tagName !== 'FORM') return;
+    const pwFields = [...form.querySelectorAll('input[type="password"]')].filter(isPasswordInput);
+    const pw = pwFields.find((el) => el.value) || null;
+    if (!pw) return;
+    const userCandidates = [...form.querySelectorAll('input')].filter(isUsernameField);
+    const userField = userCandidates.find((el) => el.value) || userCandidates[0] || null;
+    void offerSavePassword(userField ? userField.value : '', pw.value);
+  }, true);
 })();
 
 if (window.location.protocol === 'rattle:') {

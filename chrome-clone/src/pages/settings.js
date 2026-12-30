@@ -37,6 +37,7 @@
   const safeBrowsingSelect = $('safeBrowsingSelect');
   const languageSelect = $('languageSelect');
   const paymentsToggle = $('paymentsToggle');
+  const savePasswordsToggle = $('savePasswordsToggle');
   const addressesToggle = $('addressesToggle');
   const dntToggle = $('dntToggle');
   const memorySaverToggle = $('memorySaverToggle');
@@ -161,6 +162,7 @@
     setToggle($('aiEnabledToggle'), settings.aiEnabled !== false);
     setSelect(searchEngineSelect, settings.searchEngine || 'google', 'google');
 
+    setToggle(savePasswordsToggle, settings.offerToSavePasswords !== false);
     setToggle(paymentsToggle, settings.autofillPayments !== false);
     setToggle(addressesToggle, settings.autofillAddresses !== false);
     setToggle(dntToggle, settings.doNotTrack === true);
@@ -362,6 +364,7 @@
   }
 
   bindToggle(homeButtonToggle, 'showHomeButton');
+  bindToggle(savePasswordsToggle, 'offerToSavePasswords');
   bindToggle(paymentsToggle, 'autofillPayments');
   bindToggle(addressesToggle, 'autofillAddresses');
   bindToggle(dntToggle, 'doNotTrack');

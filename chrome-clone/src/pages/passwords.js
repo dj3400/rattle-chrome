@@ -8,6 +8,8 @@
   const searchInput = document.getElementById('pwSearch');
   const addBtn = document.getElementById('pwAddBtn');
   const listEl = document.getElementById('pwList');
+  const declinedSection = document.getElementById('pwDeclined');
+  const declinedListEl = document.getElementById('pwDeclinedList');
   const summaryEl = document.getElementById('pwSummary');
   const statusEl = document.getElementById('pwStatus');
   const statusIconEl = document.getElementById('pwStatusIcon');
@@ -278,10 +280,46 @@
     return row;
   }
 
+  function renderDeclined() {
+    if (!declinedSection || !declinedListEl) return;
+    const declined = Array.isArray(data.declinedSites) ? data.declinedSites : [];
+    declinedSection.hidden = declined.length === 0;
+    if (!declined.length) return;
+    declinedListEl.textContent = '';
+    const card = P.el('div', 'card pw-card');
+    for (const origin of declined) {
+      const row = P.el('div', 'row pw-row');
+      row.appendChild(P.faviconIcon(origin, data.favicons || {}));
+      const main = P.el('div', 'row-main pw-row-main');
+      const originEl = P.el('span', 'pw-origin', origin);
+      originEl.title = origin;
+      main.appendChild(originEl);
+      row.appendChild(main);
+      const actions = P.el('div', 'row-actions pw-actions');
+      const allowBtn = P.el('button', 'btn', 'Allow saving');
+      allowBtn.type = 'button';
+      allowBtn.setAttribute('aria-label', `Allow saving passwords for ${origin}`);
+      allowBtn.addEventListener('click', async () => {
+        try {
+          const updated = await bridge.action('passwords.undecline', { origin });
+          if (updated && typeof updated === 'object') {
+            setData(updated);
+            render();
+          }
+        } catch { /* ignore */ }
+      });
+      actions.appendChild(allowBtn);
+      row.appendChild(actions);
+      card.appendChild(row);
+    }
+    declinedListEl.appendChild(card);
+  }
+
   function render() {
     const all = entries();
     const items = filteredEntries();
     renderStatus();
+    renderDeclined();
     summaryEl.textContent = all.length
       ? `${all.length} saved ${all.length === 1 ? 'password' : 'passwords'}`
       : 'No saved passwords yet';

@@ -2213,6 +2213,32 @@ function persistPermissionDecisions() {
   } catch { /* persistence is best-effort; in-memory decisions still apply */ }
 }
 
+// Sites the user chose "Never" on a save-password prompt (Chrome keeps
+// these across restarts). store.data.passwordSaveDeclined mirrors the
+// list; same write-through pattern as sitePermissions above.
+function declinedPasswordOrigins() {
+  try {
+    const list = store && store.data && store.data.passwordSaveDeclined;
+    return Array.isArray(list) ? list.filter((v) => typeof v === 'string' && v) : [];
+  } catch { return []; }
+}
+function persistDeclinedPasswordOrigins(list) {
+  try {
+    if (!store || !store.data) return;
+    store.data.passwordSaveDeclined = [...new Set(list)].slice(0, 256);
+    store.save();
+  } catch { /* persistence is best-effort */ }
+}
+// Origin of the frame that sent a password action, from Electron's sender
+// frame (never page-supplied data). Falls back to the tab's top URL for
+// renderer-originated calls that carry no sender frame.
+function senderOriginForPasswordAction(senderTab, senderFrameUrl) {
+  try {
+    return normalizePasswordOrigin(senderFrameUrl
+      || (senderTab && senderTab.wc && senderTab.wc.getURL ? senderTab.wc.getURL() : ''));
+  } catch { return ''; }
+}
+
 // Bookmark/history ownership lives in the Rattle browser-slice core: the
 // JS store is its persisted projection (see the tripwire below and the
 // Rattle-first mutation paths). No parallel mirror state is kept here.
@@ -8996,6 +9022,7 @@ class BrowserWindowController {
         const passwords = passwordVault ? passwordVault.list() : [];
         return {
           passwords,
+          declinedSites: declinedPasswordOrigins(),
           passwordVaultEncrypted: Boolean(passwordVault && passwordVault.isEncrypted()),
           favicons: this._internalFaviconsFor('passwords', passwords.map((entry) => entry && (entry.origin || entry.site))),
         };
@@ -9510,11 +9537,7 @@ class BrowserWindowController {
         // so a lookalike page cannot claim another site's origin), and
         // only display labels come back — passwords move only on the
         // explicit pick in passwords.fill below.
-        let origin = '';
-        try {
-          origin = normalizePasswordOrigin(senderFrameUrl
-            || (senderTab && senderTab.wc && senderTab.wc.getURL ? senderTab.wc.getURL() : ''));
-        } catch { origin = ''; }
+        const origin = senderOriginForPasswordAction(senderTab, senderFrameUrl);
         const items = (!this.incognito && passwordVault && origin)
           ? passwordVault.find(origin).map((e) => ({ id: e.id, label: e.username || e.site || origin, detail: '••••••••' }))
           : [];
@@ -9524,11 +9547,7 @@ class BrowserWindowController {
       case 'passwords.fill': {
         if (this.incognito) { actionError = 'Password autofill is not available in an Incognito window.'; break; }
         if (!passwordVault) { actionError = 'Password vault unavailable.'; break; }
-        let origin = '';
-        try {
-          origin = normalizePasswordOrigin(senderFrameUrl
-            || (senderTab && senderTab.wc && senderTab.wc.getURL ? senderTab.wc.getURL() : ''));
-        } catch { origin = ''; }
+        const origin = senderOriginForPasswordAction(senderTab, senderFrameUrl);
         const entry = passwordVault.list().find((e) => e.id === (payload && payload.id));
         if (!entry || !origin || entry.origin !== origin) {
           actionError = 'That password is for a different site.';
@@ -9536,6 +9555,72 @@ class BrowserWindowController {
         }
         try { passwordVault.touch(entry.id); } catch { /* best effort */ }
         actionResult = { kind: 'password', fill: { username: entry.username, password: entry.password } };
+        break;
+      }
+      case 'passwords.save-check': {
+        // A login form was submitted (detected by the tab preload). The
+        // typed password is deliberately NOT part of this request — only
+        // the username — so deciding whether to offer a save never moves
+        // the secret. The password is sent only if the user clicks Save
+        // (passwords.save-from-page), and the origin always comes from
+        // Electron's sender frame, never from page-supplied data.
+        const origin = senderOriginForPasswordAction(senderTab, senderFrameUrl);
+        if (this.incognito || !passwordVault || !origin
+          || store.settings.offerToSavePasswords === false) {
+          actionResult = { offer: false, kind: 'password' };
+          break;
+        }
+        if (declinedPasswordOrigins().includes(origin)) {
+          actionResult = { offer: false, kind: 'password' };
+          break;
+        }
+        const username = payload && typeof payload.username === 'string' ? payload.username : '';
+        const existing = passwordVault.find(origin).find((e) => e.username === username);
+        actionResult = { offer: !existing, exists: Boolean(existing), kind: 'password' };
+        break;
+      }
+      case 'passwords.save-from-page': {
+        if (this.incognito) { actionError = 'Passwords cannot be saved from an Incognito window.'; break; }
+        if (!passwordVault) { actionError = 'Password vault unavailable.'; break; }
+        if (store.settings.offerToSavePasswords === false) {
+          actionError = 'Saving passwords is turned off in Settings.';
+          break;
+        }
+        const origin = senderOriginForPasswordAction(senderTab, senderFrameUrl);
+        if (!origin) { actionError = 'Could not determine the site origin.'; break; }
+        if (declinedPasswordOrigins().includes(origin)) {
+          actionError = 'This site is on your never-save list.';
+          break;
+        }
+        try {
+          const saved = passwordVault.add({
+            origin,
+            username: payload && typeof payload.username === 'string' ? payload.username : '',
+            password: payload && typeof payload.password === 'string' ? payload.password : '',
+          });
+          actionResult = { saved: true, id: saved.id, kind: 'password' };
+        } catch (error) { actionError = error.message; }
+        break;
+      }
+      case 'passwords.decline': {
+        const origin = senderOriginForPasswordAction(senderTab, senderFrameUrl);
+        if (origin) {
+          const list = declinedPasswordOrigins();
+          if (!list.includes(origin)) {
+            list.push(origin);
+            persistDeclinedPasswordOrigins(list);
+          }
+          actionResult = { declined: true, kind: 'password' };
+        }
+        break;
+      }
+      case 'passwords.undecline': {
+        let origin = '';
+        try { origin = normalizePasswordOrigin(payload && payload.origin); } catch { origin = ''; }
+        if (origin) {
+          persistDeclinedPasswordOrigins(declinedPasswordOrigins().filter((o) => o !== origin));
+        }
+        actionResult = { declinedSites: declinedPasswordOrigins(), kind: 'password' };
         break;
       }
       case 'autofill.profiles.list': {
