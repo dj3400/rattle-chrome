@@ -138,9 +138,11 @@ Status per `docs/parity-checklist.md` (Implemented / Approximation / Not impleme
 
 **Verified:** process isolation (Electron), sandbox, DNR ad blocking, local Safe Browsing blocklist + OpenPhish feed, encrypted password vault, certificate warnings, download quarantine for executable types, silent-permission handling, cookie flush on quit.
 
-**Not implemented / unverified:** independent Safe Browsing-compatible protection (local blocklist only); certificate viewer; full threat model.
+**Not implemented / unverified:** independent Safe Browsing-compatible protection (local blocklist only); certificate viewer; CRX signature verification; full threat-model verification suite.
 
-**Executable work:** add threat-model documentation and a meaningful test suite for the permission boundary; verify CRX/extension security.
+**Documented (this session):** `docs/threat-model.md` — process/partition isolation, permission boundary, Safe Browsing (local + OpenPhish, not Google's API), download quarantine, vault encryption, certificate bypass scope, extension parsing, IPC boundary, honest limitations.
+
+**Executable work:** add a meaningful test suite for the permission boundary; verify CRX/extension security.
 
 ---
 
