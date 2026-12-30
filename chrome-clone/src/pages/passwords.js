@@ -7,6 +7,8 @@
   // ----- element handles -----
   const searchInput = document.getElementById('pwSearch');
   const addBtn = document.getElementById('pwAddBtn');
+  const importBtn = document.getElementById('pwImportBtn');
+  const importInput = document.getElementById('pwImportFile');
   const listEl = document.getElementById('pwList');
   const declinedSection = document.getElementById('pwDeclined');
   const declinedListEl = document.getElementById('pwDeclinedList');
@@ -471,6 +473,59 @@
     });
   }
   addBtn.addEventListener('click', () => openModal());
+
+  // ----- CSV import (Chrome/Firefox passwords export) -----
+  // The file is read here and sent to main, which parses/dedupes it in the
+  // vault (passwords.import-csv). A row matching an existing origin +
+  // username updates that password; identical rows are skipped.
+  if (importBtn && importInput) {
+    importBtn.addEventListener('click', () => {
+      clearBanner();
+      importInput.click();
+    });
+    importInput.addEventListener('change', async () => {
+      const file = importInput.files && importInput.files[0];
+      importInput.value = ''; // allow picking the same file again later
+      if (!file) return;
+      if (file.size > 5000000) {
+        showBanner('That file is too large to import (the limit is 5 MB).');
+        return;
+      }
+      let text;
+      try {
+        text = await file.text();
+      } catch {
+        showBanner('Couldn’t read that file. Choose the CSV export again.');
+        return;
+      }
+      try {
+        const updated = await bridge.action('passwords.import-csv', { text });
+        if (!updated || typeof updated !== 'object') {
+          showBanner('Couldn’t import those passwords. Please try again.');
+          return;
+        }
+        setData(updated);
+        render();
+        if (updated.actionError) {
+          showBanner(str(updated.actionError));
+          return;
+        }
+        const r = updated.actionResult || {};
+        const parts = [];
+        if (r.added) parts.push(`imported ${r.added}`);
+        if (r.updated) parts.push(`updated ${r.updated}`);
+        if (r.unchanged) parts.push(`skipped ${r.unchanged} unchanged`);
+        if (r.invalid) parts.push(`skipped ${r.invalid} invalid`);
+        const message = parts.length
+          ? `Passwords: ${parts.join(', ')}.`
+          : 'No passwords were imported from that file.';
+        if (r.invalid) showBanner(message);
+        else toast(message);
+      } catch {
+        showBanner('Couldn’t import those passwords. Please try again.');
+      }
+    });
+  }
   cancelBtn.addEventListener('click', () => { if (!saving) closeModal(); });
   modal.addEventListener('mousedown', (event) => {
     if (event.target === modal && !saving) closeModal();

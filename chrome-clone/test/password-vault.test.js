@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { PasswordVault, normalizeOrigin, siteFromOrigin, ENVELOPE_VERSION } = require('../src/main/password-vault');
+const { PasswordVault, normalizeOrigin, siteFromOrigin, parsePasswordsCsv, ENVELOPE_VERSION } = require('../src/main/password-vault');
 
 // ----- helpers -----
 
@@ -607,6 +607,83 @@ test('load: deleting or replacing the file between loads resets in-memory state'
   fs.writeFileSync(filePath, 'corrupted', 'utf8');
   assert.deepEqual(vault.load(), []);
   assert.equal(vault.isEncrypted(), false);
+});
+
+test('parsePasswordsCsv: Chrome + Firefox headers, quoted fields, CRLF, BOM', () => {
+  const chromeCsv = '\uFEFFname,url,username,password,note\r\n'
+    + 'Example,https://example.com/login,alice,"p,w""ord","note, with comma"\r\n'
+    + 'Plain,https://plain.example/,bob,pw2,';
+  assert.deepEqual(parsePasswordsCsv(chromeCsv), [
+    { name: 'Example', url: 'https://example.com/login', username: 'alice', password: 'p,w"ord', note: 'note, with comma' },
+    { name: 'Plain', url: 'https://plain.example/', username: 'bob', password: 'pw2', note: '' },
+  ]);
+
+  // Firefox export header order differs; columns are matched by name.
+  const firefoxCsv = 'url,username,password,httpRealm,formActionOrigin,guid,timeCreated\n'
+    + 'https://moz.example/,carol,fx-pw,,,,';
+  assert.deepEqual(parsePasswordsCsv(firefoxCsv), [
+    { name: '', url: 'https://moz.example/', username: 'carol', password: 'fx-pw', note: '' },
+  ]);
+
+  assert.throws(() => parsePasswordsCsv('a,b,c\n1,2,3'), /Not a passwords CSV/);
+  assert.throws(() => parsePasswordsCsv(''), /Not a passwords CSV/);
+  assert.throws(() => parsePasswordsCsv(42), /too large/);
+  assert.throws(() => parsePasswordsCsv('x'.repeat(5000001)), /too large/);
+});
+
+test('importCsv: adds, updates changed, skips unchanged and invalid rows, persists once', (t) => {
+  const { vault, filePath, box } = makeVault(t);
+  const existing = vault.add({ origin: 'https://example.com/', username: 'alice', password: 'old-pw', notes: 'keep' });
+
+  const csv = [
+    'name,url,username,password,note',
+    'Example,https://example.com/login,alice,new-pw,', // changed password -> updated
+    'Example,https://EXAMPLE.com/,alice,new-pw,keep', // now identical -> unchanged
+    'New Site,https://new.example/signin,dave,"pw,with""quote",n1', // added
+    'Bare Host,bare.example.org,erin,pw-erin,', // bare host -> https, added
+    'App Login,android://com.example.app/,frank,pw-frank,', // app login -> invalid
+    'No Password,https://empty.example/,grace,,', // empty password -> invalid
+    'Bad Url,not a url,heidi,pw-heidi,', // invalid
+  ].join('\n');
+
+  const counts = vault.importCsv(csv);
+  assert.deepEqual(counts, { added: 2, updated: 1, unchanged: 1, invalid: 3, total: 7 });
+
+  const list = vault.list();
+  assert.equal(list.length, 3);
+  const alice = list.find((e) => e.username === 'alice');
+  assert.equal(alice.id, existing.id, 'update keeps the existing entry id');
+  assert.equal(alice.password, 'new-pw');
+  assert.equal(alice.notes, 'keep', 'empty imported note keeps existing notes');
+  assert.ok(alice.updatedAt >= existing.updatedAt);
+
+  const dave = list.find((e) => e.username === 'dave');
+  assert.equal(dave.origin, 'https://new.example');
+  assert.equal(dave.site, 'New Site');
+  assert.equal(dave.password, 'pw,with"quote');
+  assert.equal(dave.notes, 'n1');
+
+  const erin = list.find((e) => e.username === 'erin');
+  assert.equal(erin.origin, 'https://bare.example.org');
+  assert.equal(erin.site, 'Bare Host');
+
+  // Everything persisted in the encrypted envelope; no plaintext on disk.
+  const raw = fs.readFileSync(filePath, 'utf8');
+  assert.equal(raw.includes('new-pw'), false);
+  const reloaded = new PasswordVault({ filePath, cryptoBox: box });
+  reloaded.load();
+  assert.deepEqual(reloaded.list(), list);
+
+  // Re-importing the same file is a no-op (unchanged/invalid only).
+  const again = vault.importCsv(csv);
+  assert.deepEqual(again, { added: 0, updated: 0, unchanged: 4, invalid: 3, total: 7 });
+});
+
+test('importCsv: rejects non-passwords CSV without mutating the vault', (t) => {
+  const { vault } = makeVault(t);
+  vault.add({ origin: 'https://example.com/', username: 'alice', password: 'pw' });
+  assert.throws(() => vault.importCsv('foo,bar\n1,2'), /Not a passwords CSV/);
+  assert.equal(vault.list().length, 1);
 });
 
 test('constructor requires a filePath', () => {

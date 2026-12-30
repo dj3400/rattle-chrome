@@ -9527,6 +9527,24 @@ class BrowserWindowController {
         try { passwordVault.remove(payload.id); } catch (error) { actionError = error.message; }
         break;
       }
+      case 'passwords.import-csv': {
+        // The Password Manager page reads a user-chosen CSV file (a Chrome
+        // or Firefox passwords export) and hands the text here; parsing and
+        // dedupe happen in the vault, which commits once. Incognito never
+        // writes passwords, so it never imports either.
+        if (this.incognito) { actionError = 'Importing passwords is not available in an Incognito window.'; break; }
+        if (!passwordVault) { actionError = 'Password vault unavailable.'; break; }
+        const csvText = payload && typeof payload.text === 'string' ? payload.text : '';
+        if (!csvText) { actionError = 'No CSV content was provided.'; break; }
+        try {
+          actionResult = passwordVault.importCsv(csvText);
+        } catch (error) {
+          actionError = error.message === 'Not a passwords CSV'
+            ? 'That file does not look like a passwords CSV export (expected columns like name,url,username,password,note).'
+            : error.message;
+        }
+        break;
+      }
       case 'passwords.touch': {
         try { passwordVault.touch(payload.id); } catch (error) { actionError = error.message; }
         break;

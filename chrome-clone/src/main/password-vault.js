@@ -68,6 +68,89 @@ function siteFromOrigin(origin) {
   }
 }
 
+// ----- CSV import (Chrome/Firefox password exports) -----
+
+const IMPORT_MAX_ROWS = 10000;
+const IMPORT_MAX_TEXT = 5000000;
+
+// Minimal RFC 4180-style CSV parser: quoted fields may contain commas,
+// quotes (escaped by doubling) and newlines; CRLF and LF endings work.
+function parseCsvRows(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+  let fieldStarted = false;
+  const pushField = () => { row.push(field); field = ''; fieldStarted = false; };
+  const pushRow = () => { pushField(); rows.push(row); row = []; };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i += 2; continue; }
+        quoted = false; i += 1; continue;
+      }
+      field += ch; i += 1; continue;
+    }
+    if (ch === '"' && !fieldStarted && field === '') { quoted = true; fieldStarted = true; i += 1; continue; }
+    if (ch === ',') { pushField(); i += 1; continue; }
+    if (ch === '\r') { i += 1; continue; }
+    if (ch === '\n') { pushRow(); i += 1; continue; }
+    field += ch; fieldStarted = true; i += 1;
+  }
+  if (fieldStarted || field !== '' || row.length > 0) pushRow();
+  return rows.filter((r) => !(r.length === 1 && r[0] === ''));
+}
+
+// Parses a passwords CSV export into [{name, url, username, password, note}].
+// Accepts the Chrome export header (name,url,username,password,note) and
+// the Firefox one (url,username,password,...), matched case-insensitively
+// by header name. Throws Error('Not a passwords CSV') when the header does
+// not contain url + password columns.
+function parsePasswordsCsv(text) {
+  if (typeof text !== 'string' || text.length > IMPORT_MAX_TEXT) {
+    throw new Error('CSV file is too large (max 5 MB).');
+  }
+  const body = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+  const rows = parseCsvRows(body);
+  if (!rows.length) throw new Error('Not a passwords CSV');
+  const header = rows[0].map((cell) => String(cell).trim().toLowerCase());
+  const col = (...names) => {
+    for (const name of names) {
+      const idx = header.indexOf(name);
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+  const urlCol = col('url', 'origin', 'website');
+  const passwordCol = col('password');
+  if (urlCol < 0 || passwordCol < 0) throw new Error('Not a passwords CSV');
+  const nameCol = col('name', 'title');
+  const usernameCol = col('username', 'user');
+  const noteCol = col('note', 'notes');
+  const cell = (r, idx) => (idx >= 0 && idx < r.length ? String(r[idx]) : '');
+  return rows.slice(1).map((r) => ({
+    name: cell(r, nameCol),
+    url: cell(r, urlCol),
+    username: cell(r, usernameCol),
+    password: cell(r, passwordCol),
+    note: cell(r, noteCol),
+  }));
+}
+
+// Chrome exports sometimes carry bare hosts (example.com) instead of full
+// URLs; like the Password Manager page, treat those as https. Anything with
+// an explicit scheme is left alone so normalizeOrigin can reject it
+// (android:// app logins, file:, ...).
+function coerceImportUrl(value) {
+  const t = String(value == null ? '' : value).trim();
+  if (!t) return t;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return t;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d+(?:[/?#]|$)/i.test(t)) return t;
+  return `https://${t}`;
+}
+
 function newId() {
   return crypto.randomBytes(ID_BYTES).toString('hex');
 }
@@ -332,6 +415,68 @@ class PasswordVault {
   }
 
   /**
+   * Imports rows from a Chrome/Firefox passwords CSV export in a single
+   * commit. A row whose origin+username already exists updates the stored
+   * password when it differs (counted as `updated`); an identical row is
+   * `unchanged`. Rows with unusable origins (android:// app logins,
+   * file:, ...), empty passwords or over-long fields are `invalid`.
+   * Returns { added, updated, unchanged, invalid, total }.
+   */
+  importCsv(text) {
+    const parsed = parsePasswordsCsv(text);
+    const counts = { added: 0, updated: 0, unchanged: 0, invalid: 0, total: parsed.length };
+    const now = Date.now();
+    const next = [...this._entries];
+    const indexByKey = new Map(next.map((entry, i) => [`${entry.origin}\n${entry.username}`, i]));
+    for (const row of parsed.slice(0, IMPORT_MAX_ROWS)) {
+      let origin;
+      try {
+        origin = normalizeOrigin(coerceImportUrl(row.url));
+      } catch {
+        counts.invalid += 1;
+        continue;
+      }
+      const username = typeof row.username === 'string' ? row.username.trim() : '';
+      const password = typeof row.password === 'string' ? row.password : '';
+      if (!password || password.length > 1024 || username.length > 320) {
+        counts.invalid += 1;
+        continue;
+      }
+      const site = typeof row.name === 'string' && row.name.trim()
+        ? row.name.trim().slice(0, 300)
+        : (siteFromOrigin(origin) || origin);
+      const notes = typeof row.note === 'string' ? row.note.slice(0, 4000) : '';
+      const key = `${origin}\n${username}`;
+      const index = indexByKey.get(key);
+      if (index === undefined) {
+        next.push({
+          id: newId(), origin, site, username, password, notes,
+          createdAt: now, updatedAt: now, lastUsedAt: null,
+        });
+        indexByKey.set(key, next.length - 1);
+        counts.added += 1;
+      } else {
+        const existing = next[index];
+        if (existing.password === password && (!notes || existing.notes === notes)) {
+          counts.unchanged += 1;
+          continue;
+        }
+        next[index] = {
+          ...existing,
+          password,
+          notes: notes || existing.notes,
+          site: existing.site || site,
+          updatedAt: Math.max(now, existing.updatedAt || 0),
+        };
+        counts.updated += 1;
+      }
+    }
+    if (parsed.length > IMPORT_MAX_ROWS) counts.invalid += parsed.length - IMPORT_MAX_ROWS;
+    if (counts.added > 0 || counts.updated > 0) this._commit(next);
+    return counts;
+  }
+
+  /**
    * Updates a credential by id. Supported patch fields: origin, site,
    * username, password, notes. Returns the updated entry, or null when the id
    * is unknown. Throws on validation errors (bad origin, empty password, or a
@@ -414,5 +559,6 @@ module.exports = {
   PasswordVault,
   normalizeOrigin,
   siteFromOrigin,
+  parsePasswordsCsv,
   ENVELOPE_VERSION,
 };
