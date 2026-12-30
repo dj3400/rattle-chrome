@@ -7380,21 +7380,42 @@ class BrowserWindowController {
           }
         }
         const SKIP = 'script,style,noscript,textarea,code,pre,kbd,samp,svg,canvas,iframe,[translate="no"],.notranslate';
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-          acceptNode(node) {
-            const parent = node.parentElement;
-            if (!parent || parent.closest(SKIP)) return NodeFilter.FILTER_REJECT;
-            const value = node.nodeValue || '';
-            const trimmed = value.trim();
-            if (!trimmed || trimmed.length > 4000) return NodeFilter.FILTER_REJECT;
-            return NodeFilter.FILTER_ACCEPT;
+        // Same-origin iframes are walked too (Chrome translates embedded
+        // frames); cross-origin frames expose no contentDocument and are
+        // skipped. Node references stay valid across documents, so the
+        // apply/restore passes need no per-frame handling.
+        const docs = [];
+        const collectDocs = (doc, depth) => {
+          if (!doc || !doc.body || docs.length >= 16) return;
+          docs.push(doc);
+          if (depth >= 3) return;
+          let frames = [];
+          try { frames = doc.querySelectorAll('iframe,frame'); } catch { return; }
+          for (const frame of frames) {
+            let child = null;
+            try { child = frame.contentDocument; } catch { child = null; }
+            if (child) collectDocs(child, depth + 1);
           }
-        });
+        };
+        collectDocs(document, 0);
         const nodes = [];
         const originals = [];
-        while (walker.nextNode() && nodes.length < 80) {
-          nodes.push(walker.currentNode);
-          originals.push(walker.currentNode.nodeValue);
+        for (const doc of docs) {
+          if (nodes.length >= 80) break;
+          const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+              const parent = node.parentElement;
+              if (!parent || parent.closest(SKIP)) return NodeFilter.FILTER_REJECT;
+              const value = node.nodeValue || '';
+              const trimmed = value.trim();
+              if (!trimmed || trimmed.length > 4000) return NodeFilter.FILTER_REJECT;
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          });
+          while (walker.nextNode() && nodes.length < 80) {
+            nodes.push(walker.currentNode);
+            originals.push(walker.currentNode.nodeValue);
+          }
         }
         window.__rattleTranslation = { nodes, originals, translated: false };
         return originals;
