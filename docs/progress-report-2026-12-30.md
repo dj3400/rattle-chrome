@@ -93,9 +93,17 @@ modified, and unrelated untracked files in the workspace (timer files,
 - Reproducible benchmarks in `docs/benchmarks.md`: Rattle shell ~303 ms to
   target / ~461 ms ready, tab-create median 20 ms, idle RSS ~620 MB vs
   Chrome 159 ~589 MB (with stated caveats; the earlier 185× claim is retired).
-- A packaged candidate was built into the separate `chrome-clone/dist-verify/`
-  directory and probe-verified; the running `dist/` install was not touched.
-  Locale pruning removed ~48 MB.
+- A packaged candidate was rebuilt at current HEAD into the separate
+  `chrome-clone/dist-verify/` directory (338 MB after pruning 54 locale
+  packs, ~48 MB) via the `@electron/packager` Node API mirroring the
+  `package` script, with `browser_slice.exe`, `rattle-browser-core.exe`,
+  and the genuine `rattle-browser-core.rattle.exe` bundled as extra
+  resources. The running `dist/` install was not touched (its exe timestamp
+  is unchanged). The packaged build was probe-verified end-to-end: shell
+  loads from `app.asar`, tabs create against a local host,
+  `chrome://task-manager/` lists processes, and `chrome://lens/` resolves
+  through the rebuilt 17-host Rattle table (expired state with no stored
+  image).
 
 ## Verification
 
@@ -117,9 +125,10 @@ modified, and unrelated untracked files in the workspace (timer files,
 - **Discord live acceptance** (voice/camera/screen-share/window/tab/audio/
   stop-restart): the consent picker is implemented and tested headlessly,
   but live acceptance needs the user's real Discord session. Not faked.
-- **Production repackage + VMP signing**: the candidate in `dist-verify/` is
-  unsigned. Replacing the running `dist/` install and re-signing require a
-  user-directed app quit and the vendor signing result — not claimed as done.
+- **Production install + VMP signing**: the rebuilt candidate in
+  `dist-verify/` is probe-verified but unsigned. Replacing the running
+  `dist/` install and re-signing require a user-directed app quit and the
+  vendor signing result — not claimed as done.
 - **Proprietary Google services** (account sync backend, Cast discovery,
   Google AI Mode grounding, Safe Browsing API) are not reproduced and not
   faked; local equivalents or honest UI notes are used instead.
