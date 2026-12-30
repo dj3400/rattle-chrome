@@ -1245,9 +1245,18 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
     if (from < to) to -= 1;
     to = Math.max(0, Math.min(to, state.tabs.length - 1));
     const id = draggedTabId;
+    const dragged = state.tabs[from];
+    const targetTab = state.tabs[target];
+    // Chrome: dropping an unpinned tab onto the pinned region (or before
+    // the first tab) pins it; the follow-up move keeps the exact drop
+    // position among the pinned tabs (main clamps pinned moves there).
+    const intoPinned = Boolean(dragged && !dragged.isPinned && (targetTab.isPinned || to === 0));
     api.command({ type: 'tab:drag-cancel', id });
     draggedTabId = null;
-    if (to !== from) api.command({ type: 'tab:move', id, index: to });
+    if (intoPinned) {
+      api.command({ type: 'tab:pin', id, pinned: true });
+      if (to !== from) api.command({ type: 'tab:move', id, index: to });
+    } else if (to !== from) api.command({ type: 'tab:move', id, index: to });
   }
 
   // Chrome scrolls the tab strip horizontally on mouse-wheel over it once
