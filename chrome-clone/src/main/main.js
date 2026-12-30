@@ -7189,6 +7189,7 @@ class BrowserWindowController {
     if (!/^https?:\/\//i.test(url)) return;
     const title = tab.title && tab.title !== url ? tab.title : hostOf(url);
     store.addHistory(url, title);
+    this._trackInRattle(`history_record ${url} ${title}`.trimEnd());
   }
 
   downloadUrlWithPrompt(tab, url) {

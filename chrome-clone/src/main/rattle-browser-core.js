@@ -6,9 +6,10 @@
 // line-delimited stdin/stdout protocol. The Rattle binary tracks a parallel
 // in-session mirror of Tab/Browser state transitions (tab creation, active-tab
 // selection, navigation, loading state, back/forward stepping) and of
-// session-scoped bookmark state (add/remove/has/count/list). The Electron main
-// process sends these transitions via _trackInRattle; JS remains the runtime
-// authority for rendering and persistence until the migration completes.
+// session-scoped bookmark state (add/remove/has/count/list) and browsing-history
+// state (record/has/visits/count/list/clear). The Electron main process sends
+// these transitions via _trackInRattle; JS remains the runtime authority for
+// rendering and persistence until the migration completes.
 //
 // Protocol (one command per line, one response per line):
 //   create <id> <title>  -> ok
@@ -23,6 +24,12 @@
 //   bookmark_has <url>         -> true | false
 //   bookmark_count             -> <n>
 //   bookmark_list              -> <url>|<title>;<url>|<title>;...
+//   history_record <url> <title> -> ok | seen
+//   history_has <url>          -> true | false
+//   history_visits <url>       -> <n>
+//   history_count              -> <n>
+//   history_list               -> <url>|<title>|<visits>;<url>|<title>|<visits>;...
+//   history_clear              -> ok
 //   quit                     -> (exits)
 //
 // The binary is produced by the genuine Rattle compiler (v0.1.0-preview.4).
@@ -154,6 +161,47 @@ class RattleBrowserCore {
 
   async bookmarkList() {
     return this.send('bookmark_list');
+  }
+
+  async recordHistory(url, title) {
+    return this.send(`history_record ${url} ${title || ''}`.trimEnd());
+  }
+
+  async hasHistory(url) {
+    return this.send(`history_has ${url}`);
+  }
+
+  async historyVisits(url) {
+    return this.send(`history_visits ${url}`);
+  }
+
+  async historyCount() {
+    return this.send('history_count');
+  }
+
+  async historyList() {
+    return this.send('history_list');
+  }
+
+  async clearHistory() {
+    return this.send('history_clear');
+  }
+
+  parseHistoryList(line) {
+    // url|title|visits;url|title|visits;... — best-effort session mirror; the
+    // JS store is the persistence/sync authority.
+    if (!line || line.trim() === '') return [];
+    return line.split(';').map((entry) => {
+      const first = entry.indexOf('|');
+      if (first < 0) return { url: entry, title: '', visits: 0 };
+      const second = entry.indexOf('|', first + 1);
+      if (second < 0) return { url: entry.slice(0, first), title: entry.slice(first + 1), visits: 0 };
+      return {
+        url: entry.slice(0, first),
+        title: entry.slice(first + 1, second),
+        visits: Number(entry.slice(second + 1)) || 0,
+      };
+    });
   }
 
   parseBookmarkList(line) {

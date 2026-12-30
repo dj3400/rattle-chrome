@@ -92,3 +92,36 @@ test('RattleBrowserCore bookmarks round-trip through the binary', { skip: !HAVE_
     await core.quit();
   }
 });
+
+test('RattleBrowserCore history round-trip through the binary', { skip: !HAVE_SLICE && 'browser_slice.exe has not been built' }, async () => {
+  const core = new RattleBrowserCore(BROWSER_SLICE_EXE);
+  core.start();
+  try {
+    const first = await core.recordHistory('https://example.com/', 'Example');
+    assert.equal(first, 'ok');
+    // Re-visit is deduped and reported as "seen".
+    const second = await core.recordHistory('https://example.com/', 'Example Updated');
+    assert.equal(second, 'seen');
+    await core.recordHistory('https://example.com/b', 'B');
+    const has = await core.hasHistory('https://example.com/');
+    assert.equal(has, 'true');
+    const visits = await core.historyVisits('https://example.com/');
+    assert.equal(Number(visits), 2);
+    const count = await core.historyCount();
+    assert.equal(Number(count), 2);
+    const list = await core.historyList();
+    const parsed = core.parseHistoryList(list);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].url, 'https://example.com/');
+    assert.equal(parsed[0].title, 'Example Updated');
+    assert.equal(parsed[0].visits, 2);
+    assert.equal(parsed[1].url, 'https://example.com/b');
+    assert.equal(parsed[1].visits, 1);
+    const cleared = await core.clearHistory();
+    assert.equal(cleared, 'ok');
+    const countAfter = await core.historyCount();
+    assert.equal(Number(countAfter), 0);
+  } finally {
+    await core.quit();
+  }
+});

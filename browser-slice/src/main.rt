@@ -72,6 +72,73 @@ impl Drop for Bookmarks {
     }
 }
 
+impl Drop for HistoryEntry {
+    fn drop(&mut self) {
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+    }
+}
+
+struct HistoryEntry {
+    url: String,
+    title: String,
+    visits: u32,
+}
+
+struct History {
+    entries: Vec<HistoryEntry>,
+}
+
+impl History {
+    fn new() -> Self {
+        History { entries: Vec::new() }
+    }
+
+    fn record(&mut self, url: String, title: String) -> bool {
+        // Dedup by URL: a re-visit increments the counter and refreshes the
+        // title, and returns false. A first visit returns true.
+        for entry in self.entries.iter_mut() {
+            if entry.url == url {
+                entry.visits = entry.visits + 1;
+                if !title.is_empty() {
+                    entry.title = title;
+                }
+                return false;
+            }
+        }
+        self.entries.push(HistoryEntry { url: url, title: title, visits: 1 });
+        true
+    }
+
+    fn has(&self, url: &str) -> bool {
+        self.entries.iter().any(|e| e.url == url)
+    }
+
+    fn visits(&self, url: &str) -> u32 {
+        for entry in self.entries.iter() {
+            if entry.url == url {
+                return entry.visits;
+            }
+        }
+        0
+    }
+
+    fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn list(&self) -> String {
+        self.entries.iter().map(|e| format!("{}|{}|{}", e.url, e.title, e.visits)).collect::<Vec<_>>().join(";")
+    }
+
+    fn clear(&mut self) {
+        self.entries = Vec::new();
+    }
+}
+
 struct Bookmarks {
     items: Vec<Bookmark>,
 }
@@ -112,11 +179,12 @@ struct Browser {
     tabs: Vec<Tab>,
     active: Option<u32>,
     bookmarks: Bookmarks,
+    history: History,
 }
 
 impl Browser {
     fn new() -> Self {
-        Browser { tabs: Vec::new(), active: None, bookmarks: Bookmarks::new() }
+        Browser { tabs: Vec::new(), active: None, bookmarks: Bookmarks::new(), history: History::new() }
     }
 
     fn create_tab(&mut self, id: u32, title: String) {
@@ -322,6 +390,38 @@ fn run_ipc() {
             "bookmark_list" => {
                 let _ = writeln!(out, "{}", b.bookmarks.list());
             }
+            "history_record" => {
+                let mut cparts = arg.splitn(2, ' ');
+                let url = cparts.next().unwrap_or("");
+                let title = cparts.next().unwrap_or("");
+                let is_new = b.history.record(String::from(url), String::from(title));
+                if is_new {
+                    let _ = writeln!(out, "ok");
+                } else {
+                    let _ = writeln!(out, "seen");
+                }
+            }
+            "history_has" => {
+                let has = b.history.has(arg.trim());
+                if has {
+                    let _ = writeln!(out, "true");
+                } else {
+                    let _ = writeln!(out, "false");
+                }
+            }
+            "history_visits" => {
+                let _ = writeln!(out, "{}", b.history.visits(arg.trim()));
+            }
+            "history_count" => {
+                let _ = writeln!(out, "{}", b.history.count());
+            }
+            "history_list" => {
+                let _ = writeln!(out, "{}", b.history.list());
+            }
+            "history_clear" => {
+                b.history.clear();
+                let _ = writeln!(out, "ok");
+            }
             _ => {
                 let _ = writeln!(out, "error unknown command: {}", cmd);
             }
@@ -393,4 +493,27 @@ fn bookmark_list_joins_entries() {
     let list = b.bookmarks.list();
     assert!(list.contains("https://example.com/a|A"));
     assert!(list.contains("https://example.com/b|B"));
+}
+
+#[test]
+fn history_record_dedups_by_url() {
+    let mut b = Browser::new();
+    assert!(b.history.record(String::from("https://example.com/"), String::from("Example")));
+    assert!(!b.history.record(String::from("https://example.com/"), String::from("Example updated")));
+    assert!(b.history.has("https://example.com/"));
+    assert!(b.history.visits("https://example.com/") == 2);
+    assert!(b.history.count() == 1);
+}
+
+#[test]
+fn history_list_and_clear() {
+    let mut b = Browser::new();
+    b.history.record(String::from("https://example.com/a"), String::from("A"));
+    b.history.record(String::from("https://example.com/b"), String::from("B"));
+    let list = b.history.list();
+    assert!(list.contains("https://example.com/a|A|1"));
+    assert!(list.contains("https://example.com/b|B|1"));
+    b.history.clear();
+    assert!(b.history.count() == 0);
+    assert!(!b.history.has("https://example.com/a"));
 }

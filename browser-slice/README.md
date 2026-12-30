@@ -14,6 +14,11 @@ Implements (in Rattle, via the genuine Rattle compiler `cargo-rattle`):
   list. The Electron store remains the persistence/sync authority
   (tombstones, sync, indexes); the Rattle binary tracks the in-session
   transitions.
+- `History`: session-scoped in-memory browsing-history state — record
+  (deduped by URL with a visit counter and title refresh), existence
+  check, per-URL visit count, count, best-effort list, and clear.
+  The Electron store remains the persistence/sync authority; the Rattle
+  binary tracks the in-session transitions.
 
 Run with the Rattle toolchain:
 
@@ -27,7 +32,8 @@ tab index.
 
 Tests (`cargo-rattle test`, Linux/WSL toolchain): `two_tabs_are_created`,
 `go_back_step_and_forward`, `active_tab_is_tracked`, `bookmark_add_is_idempotent`,
-`bookmark_remove_reports_missing`, `bookmark_list_joins_entries`.
+`bookmark_remove_reports_missing`, `bookmark_list_joins_entries`,
+`history_record_dedups_by_url`, `history_list_and_clear`.
 Note: `cargo-rattle test` is not available from the Windows package (it only works
 inside a Bazel module), so on Windows the Rattle binary is exercised through the
 npm e2e test (`chrome-clone/test/rattle-browser-core.test.js`), which drives the
@@ -53,6 +59,12 @@ one response per line:
 | `bookmark_has <url>` | `true` or `false` |
 | `bookmark_count` | `<n>` |
 | `bookmark_list` | `<url>|<title>;<url>|<title>;...` (best-effort session mirror) |
+| `history_record <url> <title>` | `ok` or `seen` (URL already recorded — visit counter incremented) |
+| `history_has <url>` | `true` or `false` |
+| `history_visits <url>` | `<n>` |
+| `history_count` | `<n>` |
+| `history_list` | `<url>|<title>|<visits>;<url>|<title>|<visits>;...` (best-effort session mirror) |
+| `history_clear` | `ok` |
 | `quit` | (exits) |
 
 Run with: `browser_slice.exe ipc` (stdin/stdout protocol) or no arguments
@@ -62,8 +74,9 @@ Run with: `browser_slice.exe ipc` (stdin/stdout protocol) or no arguments
 
 The slice is wired into the Electron main process as a parallel in-session mirror of
 the Tab/Browser state transitions (tab creation, active-tab selection, navigation,
-loading-state finalization, back/forward stepping) and the session-scoped bookmark
-state (add/remove/has/count/list). The Electron app spawns the Rattle-compiled
+loading-state finalization, back/forward stepping), the session-scoped bookmark
+state (add/remove/has/count/list) and the session-scoped browsing-history state
+(record/has/visits/count/list/clear). The Electron app spawns the Rattle-compiled
 binary and sends commands via stdin; the binary tracks the state independently of
 the JS tab/navigation/bookmark logic. The JS fallback remains for operations the
 Rattle binary cannot cover (e.g. closing tabs, pinning, tab groups, and the
@@ -80,8 +93,12 @@ Evidence (this session):
 - IPC evidence (this session): `bookmark_add https://example.com/ Example Site` → `ok`;
   duplicate add → `exists`; `bookmark_has` → `true`; `bookmark_list` → `https://example.com/|Example Site`;
   `bookmark_remove` → `ok`; repeat remove → `missing`; `bookmark_count` → `0`.
-- Tests: `npm test` → 193/193; `npm run smoke` → 116/116.
+- IPC evidence (this session): `history_record https://example.com/ Example Site` → `ok`;
+  re-record → `seen`; `history_has` → `true`; `history_visits` → `2`; `history_count` → `2`;
+  `history_list` → `https://example.com/|Example Updated|2;https://example.com/b|B|1`;
+  `history_clear` → `ok`; `history_count` → `0`.
+- Tests: `npm test` → 194/194; `npm run smoke` → 116/116.
 
-The slice tracks navigation/tab and bookmark state transitions as a parallel
-in-session mirror; JS remains the runtime authority for rendering and persistence,
-and Chromium owns rendering and network.
+The slice tracks navigation/tab, bookmark and browsing-history state transitions as
+a parallel in-session mirror; JS remains the runtime authority for rendering and
+persistence, and Chromium owns rendering and network.
