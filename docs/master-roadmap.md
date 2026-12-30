@@ -13,13 +13,32 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 | Check | Result |
 |---|---|
 | `npm test` (chrome-clone) | 196/196 pass |
-| `npm run smoke` | 116/116 checks pass |
+| `npm run smoke` | 118/118 checks pass |
 | `cargo test` (rattle-core) | 8/8 pass |
 | `sync-rattle --check` | up to date |
-| `cargo-rattle test` (browser-slice) | not run on Windows (package limitation; WSL2 distro currently unavailable — see Blocked); Rattle binary exercised via npm e2e (4/4) |
+| `cargo-rattle test` (browser-slice) | not run on Windows (package limitation; WSL2 distro currently unavailable — see Blocked); Rattle binary exercised via npm e2e (7/7) |
 | `cargo-rattle build` (rattle-core .rt) | succeeds; CLI self-test `ok`, resolve prints 5-field record |
 | Production VMP signature (`dist/`) | valid: streaming, 1296 days left |
 | Discord live-socket repro | 0 gaps (from prior pass) |
+| Real-website load (fresh profile, automated) | example.com / Wikipedia / Stack Overflow / Mozilla / GitHub / YouTube / X load — readyState complete, titles/h1/body length verified |
+
+---
+
+## Web compatibility evidence (this session, fresh profile, automated probe)
+
+| Site | Result |
+|---|---|
+| example.com | loaded — title "Example Domain", readyState complete |
+| en.wikipedia.org/wiki/Example | loaded — title "Example - Wikipedia", readyState complete |
+| news.ycombinator.com | loaded — readyState complete |
+| github.com | loaded — title "GitHub · Change is constant…", readyState complete |
+| stackoverflow.com | loaded — h1 "Join Stack Overflow", bodyLen 9087 |
+| mozilla.org | loaded — h1 "Welcome to Mozilla", bodyLen 5387 |
+| youtube.com | loaded — video element present, readyState 4, autoplay blocked (intended Chrome-parity policy) |
+| x.com | loaded — h1 "Happening now." |
+| reddit.com | blocked by Reddit's JS bot-challenge (`?solution=...&js_challenge=1`) — expected anti-bot behavior, not a Rattle defect |
+
+The YouTube video element loads with readyState=4 (HAVE_ENOUGH_DATA) and `paused=true` after a programmatic play attempt — audible autoplay requires a user gesture under the Chrome-parity policy implemented in `tab-preload.js` (muted autoplay allowed, audible deferred until engagement). This is intended, not a defect.
 
 ---
 
