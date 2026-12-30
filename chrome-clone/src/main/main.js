@@ -2355,13 +2355,33 @@ function zoomForUrl(url, fallback = 1, allowStored = true) {
 }
 
 function getCoreExecutable() {
+  // The genuinely-compiled Rattle binary (produced by the real Rattle compiler,
+  // v0.1.0-preview.4, in WSL2/Linux) is preferred whenever it is present. It is
+  // a Linux x86_64 ELF and does not run natively on Windows, so the packaged
+  // Windows build uses the Rust stand-in binary (the same omnibox resolver code,
+  // compiled by rustc). The Rattle-compiled binary is used when present so a
+  // Linux build (or a WSL bridge) drives the omnibox core through Rattle
+  // execution instead of the Rust stand-in.
   const candidates = [];
-  if (app.isPackaged) candidates.push(path.join(process.resourcesPath, 'rattle-browser-core.exe'));
+  if (app.isPackaged) {
+    candidates.push(path.join(process.resourcesPath, 'rattle-browser-core.rattle'));
+    candidates.push(path.join(process.resourcesPath, 'rattle-browser-core.exe'));
+  }
+  candidates.push(path.join(APP_ROOT, '..', 'rattle-core', 'bin', 'rattle-browser-core.rattle'));
   candidates.push(path.join(APP_ROOT, '..', 'rattle-core', 'bin', 'rattle-browser-core.exe'));
+  candidates.push(path.join(APP_ROOT, 'rattle-core', 'bin', 'rattle-browser-core.rattle'));
   candidates.push(path.join(APP_ROOT, 'rattle-core', 'bin', 'rattle-browser-core.exe'));
   for (const candidate of candidates) {
     try {
-      if (fs.existsSync(candidate)) return candidate;
+      if (fs.existsSync(candidate)) {
+        const isRattle = candidate.endsWith('.rattle');
+        if (isRattle && process.platform !== 'linux') {
+          // Linux ELF cannot execute natively on Windows; fall through to the
+          // Rust stand-in so the omnibox core stays parity-tested.
+          continue;
+        }
+        return candidate;
+      }
     } catch { /* ignore */ }
   }
   return null;
@@ -9684,6 +9704,12 @@ if (!gotLock) {
     loadThreatListSync();
     try { fs.rmSync(path.join(app.getPath('userData'), 'quarantine'), { recursive: true, force: true }); } catch { /* ignore */ }
     coreExecutable = getCoreExecutable();
+    if (coreExecutable) {
+      const rattle = coreExecutable.endsWith('.rattle');
+      console.log(`[core] omnibox core executable: ${rattle ? 'Rattle-compiled' : 'Rust stand-in'} (${coreExecutable})`);
+    } else {
+      console.warn('[core] omnibox core executable not found; using the parity-tested JS resolver only');
+    }
     registerIpc();
     // Windows taskbar right-click tasks, matching Chrome's New window /
     // New Incognito window entries. Registering them talks to the Windows

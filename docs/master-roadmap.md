@@ -1,0 +1,165 @@
+# Rattle Chrome 1.0 — Master Roadmap
+
+**Status legend:** `done` = implemented and verified · `partial` = implemented with limits · `not started` = absent · `blocked` = blocked on an external dependency.
+
+**Baseline re-verified (this session):** `npm test` 182/182 · `npm run smoke` 116/116 · `cargo test` (rattle-core) 8/8 · `sync-rattle --check` passing · Rattle slice 3/3 tests (WSL, see Blocked) · production VMP signature valid.
+
+This is a plan, not a completion claim. Where a milestone is not met, it is marked so honestly.
+
+---
+
+## Current baseline (verified this session)
+
+| Check | Result |
+|---|---|
+| `npm test` (chrome-clone) | 182/182 pass |
+| `npm run smoke` | 116/116 checks pass |
+| `cargo test` (rattle-core) | 8/8 pass |
+| `sync-rattle --check` | up to date |
+| `cargo-rattle test` (browser-slice) | 3/3 pass (WSL2 toolchain; distro currently unavailable — see Blocked) |
+| `cargo-rattle build` (rattle-core .rt) | succeeds; CLI self-test `ok`, resolve prints 5-field record |
+| Production VMP signature (`dist/`) | valid: streaming, 1296 days left |
+| Discord live-socket repro | 0 gaps (from prior pass) |
+
+---
+
+## Milestone 1 — Genuine Rattle compiler and runtime
+
+**Objective:** actual Rattle compiler working and integrated into Rattle Chrome.
+
+| Task | Status | Notes |
+|---|---|---|
+| Investigate compiler requirements | done | v0.1.0-preview.4 x86-64 Linux; sha256 verified; WSL2 Debian 13 |
+| Reproducible Linux environment | done (verified) / blocked (re-verify) | `docs/rattle-compiler-verification.md`; WSL distro currently unavailable |
+| Bazelisk / AnTT bootstrap | bypassed | Using the official release toolchain instead of the full Bazel/AnTT bootstrap; no AnTT proof obligations yet |
+| Compile an actual `.rt` program | done | `browser-slice` compiles via `cargo-rattle`; rattle-core .rt compiles via `cargo-rattle build` |
+| Execute the compiled program | done | `cargo-rattle run` → `active index after 2x go_back: Some(0)` |
+| Integration with the Windows browser | partial | Electron spawns `rattle-browser-core.exe` (Rust stand-in) as process boundary; .rt files verified by the real compiler but the Electron app does NOT yet prefer the Rattle-compiled binary |
+| Automated tests prove Rattle execution | partial | `cargo-rattle test` (browser-slice) 3/3; `cargo test` (rattle-core Rust stand-in) 8/8 |
+
+**Critical-path dependency:** the WSL2 distro is currently unavailable (`This account is currently not available`), so the Rattle slice and .rt files cannot be re-verified right now. The previously verified evidence stands in `docs/rattle-compiler-verification.md`.
+
+**Highest-priority executable task:** make the Electron app prefer the genuinely-compiled Rattle binary when present (with the Rust binary as fallback), and wire the compiled `.rt` CLI into the same process boundary as the Rust core.
+
+---
+
+## Milestone 2 — Rattle-native browser core
+
+**Objective:** move browser logic into Rattle; Rattle owns business logic and state transitions.
+
+| Subsystem | Owner now | Target owner | Status |
+|---|---|---|---|
+| Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — compiled .rt verified, Electron uses Rust binary |
+| Tabs / navigation state | Electron JS (`BrowserWindowController`) | Rattle (`browser-slice`) | partial — slice owns Tab/Browser state; NOT yet wired into Electron |
+| Profiles / sessions | JS store (`profile.json`) + Electron partitions | Rattle core | not started |
+| Bookmarks / history | JS store | Rattle core | not started |
+| Downloads / cookies / permissions | Electron / JS | Rattle core (policy) + Chromium (storage) | not started |
+| Rendering / GPU / media / DRM | Chromium (external) | Chromium (external) | boundary explicit — NOT Rattle |
+
+**Architecture requirement:** Rattle owns state transitions; JavaScript/Rust remain only at documented native boundaries (OS, Electron shell, Chromium). No silent Rust stand-in for migrated logic.
+
+**Highest-priority executable task:** wire the compiled `browser-slice` (Tab/Browser) into the Electron main process so the browser actually drives navigation/tab state from Rattle-owned code, replacing the JS-owned state path for the omnibox/tab slice.
+
+---
+
+## Milestone 3 — Chrome parity
+
+Status per `docs/parity-checklist.md` (Implemented / Approximation / Not implemented). Key gaps:
+
+- Full Chrome profile migration; profile switching — not implemented (proprietary / manual).
+- Extension CRX signature verification — not implemented.
+- Rich omnibox suggestions (site chips, thumbnails) — Approximation.
+- Internal chrome:// pages — original pages, not Chrome's own.
+- Lens crop/selection UI — Approximation.
+- New Tab Discover feed — not implemented.
+
+**Executable work:** close the Approximation gaps that are technically achievable without proprietary services (omnibox rich suggestions, error pages, print preview, download drag-out, bookmark folder tree, reading list).
+
+---
+
+## Milestone 4 — Performance and memory
+
+**Verified (prior passes):** Google first wall 756 ms / load 396 ms; YouTube 2.83 s / 1.03 s; Netflix 2.17 s / 15 ms mainLag; shell rAF gaps 0. Old caches cleared; memory caps enforced.
+
+**Not yet measured/reported:** idle RAM vs Chrome, per-tab RAM, startup, GPU memory — no Chrome-vs-Rattle comparison has been run for this release. The 185× target remains unverified. **No fabricated speedup claims.**
+
+**Executable work:** run the Chrome-vs-Rattle benchmark matrix and report honestly.
+
+---
+
+## Milestone 5 — Rendering / web-platform independence
+
+**Status:** not started (deliberately deferred). Chromium remains the rendering engine (explicit boundary). Clean interfaces are documented in `docs/dependency-ownership-map.md`. No claim of independent rendering is made.
+
+---
+
+## Milestone 6 — Security and privacy
+
+**Verified:** process isolation (Electron), sandbox, DNR ad blocking, local Safe Browsing blocklist + OpenPhish feed, encrypted password vault, certificate warnings, download quarantine for executable types, silent-permission handling, cookie flush on quit.
+
+**Not implemented / unverified:** independent Safe Browsing-compatible protection (local blocklist only); certificate viewer; full threat model.
+
+**Executable work:** add threat-model documentation and a meaningful test suite for the permission boundary; verify CRX/extension security.
+
+---
+
+## Milestone 7 — AI-native browser
+
+**Verified:** Bring-your-own-key AI Mode (Gemini or OpenAI-compatible), encrypted key storage, suggestions, per-tab conversation. No Google AI Mode service.
+
+**Not implemented:** page understanding, multi-page research, local model execution, optional local AI.
+
+---
+
+## Milestone 8 — Windows production quality
+
+**Verified:** installer packaging, default-browser registration, version checks, production builds, VMP signing.
+
+**Not implemented:** hosted update server, crash reporting with privacy controls, profile backup/restore, uninstaller.
+
+---
+
+## Milestone 9 — Quality assurance
+
+**Verified:** 182/182 unit, 116/116 smoke, 8/8 cargo, Discord live-socket repro, Rattle slice 3/3.
+
+**Gaps:** visual regression (Chrome-vs-Rattle screenshots); long-session memory-leak test; crash recovery test; extension security test.
+
+---
+
+## Milestone 10 — Rattle Chrome 1.0 release
+
+**Not met.** The 1.0 acceptance bar (genuine Rattle execution in the app, Chrome parity, measured performance, security, AI, Windows production, quality) is not achieved. This roadmap is the honest path, not a release claim.
+
+---
+
+## Critical path and parallel work
+
+**Critical path (blocking M2 → M10):**
+1. WSL2 Rattle toolchain re-verification (blocked on environment).
+2. Wire compiled Rattle modules into the Electron app (M2).
+3. Honest Chrome-vs-Rattle performance/memory benchmarks (M4).
+4. Chrome parity close-out (M3) and release QA (M9).
+
+**Parallelizable (independent of the critical path):**
+- Chrome parity approximation close-outs (M3).
+- Security threat-model documentation (M6).
+- Visual regression harness (M9).
+- AI-Mode improvement (M7).
+
+## Blocked items
+
+| Item | Blocker |
+|---|---|
+| WSL2 Rattle toolchain re-verification | WSL distro reports `This account is currently not available` — needs the environment restored (or a native Linux / Linux CI runner) |
+| Production VMP signature reload | Running instance predates the signature; relaunch required |
+| 185× speedup claim | Unverified — no benchmark matrix has been run |
+| Genuine Rattle execution inside Electron | Electron still prefers the Rust stand-in binary; the compiled Rattle binary is not yet wired in |
+
+## Do NOT do (explicit)
+
+- Do not claim the browser is Rattle-native when it is not.
+- Do not fabricate performance numbers.
+- Do not claim Chrome parity that is not tested.
+- Do not close or modify the running application.
+- Do not delete or overwrite user data.

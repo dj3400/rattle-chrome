@@ -40,3 +40,26 @@ resolve "example.com"  →  url		https://example.com	example.com
 
 7. First vertical slice (`browser-slice/`): `cargo-rattle test` → `3 passed; 0 failed`
    (tests: `two_tabs_are_created`, `go_back_step_and_forward`, `active_tab_is_tracked`).
+
+## Integration with the Windows Electron app
+
+The Rattle compiler targets x86-64 Linux. The `.rt` sources compile to a Linux ELF,
+which cannot execute natively inside the Windows Electron app. The honest integration
+path is therefore:
+
+- **Windows packaged build:** the Electron main process spawns the Rust stand-in
+  binary (`rattle-core/bin/rattle-browser-core.exe`), which is the identical omnibox
+  resolver code compiled by `rustc` and parity-tested against the JS twin
+  (`chrome-clone/src/shared/url.js`).
+- **Linux / WSL bridge:** when `rattle-browser-core.rattle` (the genuinely-compiled
+  Rattle binary) is present and the platform is Linux, the Electron app prefers it.
+- **Always:** the JS twin (`src/shared/url.js`) answers synchronously; the spawned
+  binary verifies asynchronously and fills the cache. Any divergence is logged.
+
+The Electron main process selects the executable via `getCoreExecutable()` in
+`chrome-clone/src/main/main.js`, which prefers `.rattle` over the `.exe` stand-in on
+Linux and logs which binary is used at startup.
+
+> Note (this session): the WSL2 distro reports `This account is currently not available`,
+> so the Rattle toolchain could not be re-verified in this session. The evidence above
+> (items 1–7) stands from the previously verified WSL2 environment.

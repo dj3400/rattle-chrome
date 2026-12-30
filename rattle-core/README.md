@@ -147,6 +147,14 @@ Copy-Item target\release\rattle-browser-core.exe bin\rattle-browser-core.exe -Fo
 (`opt-level = "s"`, LTO, strip, `panic = "abort"`). The binary in `bin/` is a native Rust
 executable; this is the "stand-in" build until a real Rattle toolchain is available.
 
+> **Rattle-compiled binary (Milestone 1):** the real Rattle compiler (v0.1.0-preview.4,
+> x86-64 Linux) compiles the identical `.rt` sources (`rattle-core/rattle/src/lib.rt` +
+> `main.rt`) into a Linux ELF. The Electron app prefers this genuinely-compiled binary
+> (`rattle-browser-core.rattle`) when it is present and the platform is Linux; on Windows
+> it falls back to the Rust stand-in (same code, compiled by rustc) because the Rattle
+> ELF cannot execute natively there. The JS twin (`chrome-clone/src/shared/url.js`) remains
+> the synchronous parity oracle.
+
 ## Keeping the Rattle sources in sync
 
 `chrome-clone/scripts/sync-rattle.mjs` is a dependency-free Node script (run with Node 26 on
