@@ -361,9 +361,41 @@ if (/^https?:$/.test(window.location.protocol)) {
     const host = String(window.location.hostname || '');
     isAmazonHost = /(^|\.)amazon\.[a-z.]+$/i.test(host) || /(^|\.)primevideo\.com$/i.test(host);
   } catch { /* ignore */ }
+  // Per-origin permission states for the main-world shim below: Electron's
+  // boolean permission-check handler cannot report Chrome's undecided
+  // "prompt" state, so query() and Notification.permission would read
+  // "denied"/"denied" where real Chrome reads "prompt"/"default". The
+  // shim injects prompt-defaults at document start, then the persisted
+  // decisions are fetched async and patched in live (a sendSync round-trip
+  // here stalled page load and broke tab-view layout in testing).
+  let permissionStates = null;
+  try {
+    if (ipcRenderer && typeof ipcRenderer.invoke === 'function') {
+      ipcRenderer.invoke('permissions:query-states', window.location.href).then((rawStates) => {
+        try {
+          const states = typeof rawStates === 'string' ? JSON.parse(rawStates) : rawStates;
+          if (!states || typeof states !== 'object') return;
+          permissionStates = states;
+          contextBridge.executeInMainWorld({
+            func: (liveStates) => {
+              try {
+                Object.defineProperty(window, '__rattlePermStates', { value: liveStates, configurable: true, writable: true });
+                if (window.Notification && liveStates.notifications) {
+                  const np = liveStates.notifications === 'granted' ? 'granted'
+                    : liveStates.notifications === 'denied' ? 'denied' : 'default';
+                  try { Object.defineProperty(window.Notification, 'permission', { value: np, configurable: true }); } catch { /* ignore */ }
+                }
+              } catch { /* ignore */ }
+            },
+            args: [states],
+          });
+        } catch { /* keep prompt defaults */ }
+      }).catch(() => { /* keep prompt defaults */ });
+    }
+  } catch { /* main-process PAGE_SCRIPT fallback still applies */ }
   try {
     contextBridge.executeInMainWorld({
-      func: (uaFullVersion, uaMajorVersion, platformVersion, amazonHost, greaseBrand) => {
+      func: (uaFullVersion, uaMajorVersion, platformVersion, amazonHost, greaseBrand, permStates) => {
         try {
           // Keep in sync with CHROME_COMPAT_BRANDS in main.js and the GREASE
           // brand the bundled Chromium runtime emits natively ("Not:A-Brand";v="8").
@@ -494,37 +526,63 @@ if (/^https?:$/.test(window.location.protocol)) {
           // Key order matches real Chrome ([loadTimes, csi, app]).
           if (!chrome.loadTimes) {
             chrome.loadTimes = () => ({
-              commitLoadTime: Date.now() / 1000,
-              connectionInfo: 'h2',
-              finishDocumentLoadTime: 0,
-              finishLoadTime: 0,
-              firstPaintAfterLoadTime: 0,
-              firstPaintTime: 0,
-              navigationType: 'Other',
-              npnNegotiatedProtocol: 'h2',
               requestTime: Date.now() / 1000,
               startLoadTime: Date.now() / 1000,
-              wasAlternateProtocolAvailable: false,
+              commitLoadTime: Date.now() / 1000,
+              finishDocumentLoadTime: 0,
+              finishLoadTime: 0,
+              firstPaintTime: 0,
+              firstPaintAfterLoadTime: 0,
+              navigationType: 'Other',
               wasFetchedViaSpdy: true,
               wasNpnNegotiated: true,
+              npnNegotiatedProtocol: 'h2',
+              wasAlternateProtocolAvailable: false,
+              connectionInfo: 'h2',
             });
           }
-          if (!chrome.csi) chrome.csi = () => ({ onloadT: Date.now(), startE: Date.now(), pageT: 0, tran: 15 });
+          if (!chrome.csi) chrome.csi = () => ({ startE: Date.now(), onloadT: Date.now(), pageT: 0, tran: 15 });
           if (!chrome.app) {
             chrome.app = {
               isInstalled: false,
-              InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-              RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
               getDetails: () => null,
               getIsInstalled: () => false,
               installState: () => 'not_installed',
               runningState: () => 'cannot_run',
+              InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+              RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
             };
           }
           window.chrome = chrome;
+          try {
+            const PROMPT_PERMS = ['camera', 'microphone', 'notifications', 'geolocation', 'midi', 'clipboard-read', 'push'];
+            const permStateFor = (name) => {
+              try {
+                const live = window.__rattlePermStates;
+                if (live && live[name]) return live[name];
+              } catch { /* ignore */ }
+              return PROMPT_PERMS.includes(name) ? 'prompt' : null;
+            };
+            if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+              const nativeQuery = navigator.permissions.query.bind(navigator.permissions);
+              navigator.permissions.query = (descriptor) => {
+                try {
+                  const name = descriptor && descriptor.name;
+                  const state = name ? permStateFor(name) : null;
+                  if (name && state) return Promise.resolve({ name, state, onchange: null });
+                } catch { /* fall through to native */ }
+                return nativeQuery(descriptor);
+              };
+            }
+            if (window.Notification) {
+              const initialState = permStateFor('notifications') || 'default';
+              const np = initialState === 'granted' ? 'granted' : initialState === 'denied' ? 'denied' : 'default';
+              try { Object.defineProperty(window.Notification, 'permission', { value: np, configurable: true }); } catch { /* ignore */ }
+            }
+          } catch { /* ignore */ }
         } catch { /* page may have frozen navigator */ }
       },
-      args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion, isAmazonHost, chromeGreaseBrand],
+      args: [chromeFullVersion, chromeMajorVersion, chromePlatformVersion, isAmazonHost, chromeGreaseBrand, permissionStates],
     });
   } catch {
     // executeInMainWorld unavailable: let main.js fall back to injecting on

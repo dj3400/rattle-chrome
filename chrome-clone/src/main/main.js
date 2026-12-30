@@ -210,35 +210,62 @@ const CHROME_COMPAT_PAGE_SCRIPT = `(() => {
     // Key order matches real Chrome's window.chrome surface
     // (Object.keys -> [loadTimes, csi, app], measured against Chrome 159).
     if (!chrome.loadTimes) {
+      // Key order measured against Chrome 159: requestTime first, then
+      // load progression, navigationType, spdy/npn, connectionInfo last.
       chrome.loadTimes = () => ({
-        commitLoadTime: Date.now() / 1000,
-        connectionInfo: 'h2',
-        finishDocumentLoadTime: 0,
-        finishLoadTime: 0,
-        firstPaintAfterLoadTime: 0,
-        firstPaintTime: 0,
-        navigationType: 'Other',
-        npnNegotiatedProtocol: 'h2',
         requestTime: Date.now() / 1000,
         startLoadTime: Date.now() / 1000,
-        wasAlternateProtocolAvailable: false,
+        commitLoadTime: Date.now() / 1000,
+        finishDocumentLoadTime: 0,
+        finishLoadTime: 0,
+        firstPaintTime: 0,
+        firstPaintAfterLoadTime: 0,
+        navigationType: 'Other',
         wasFetchedViaSpdy: true,
         wasNpnNegotiated: true,
+        npnNegotiatedProtocol: 'h2',
+        wasAlternateProtocolAvailable: false,
+        connectionInfo: 'h2',
       });
     }
-    if (!chrome.csi) chrome.csi = () => ({ onloadT: Date.now(), startE: Date.now(), pageT: 0, tran: 15 });
+    if (!chrome.csi) chrome.csi = () => ({ startE: Date.now(), onloadT: Date.now(), pageT: 0, tran: 15 });
     if (!chrome.app) {
       chrome.app = {
         isInstalled: false,
-        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
         getDetails: () => null,
         getIsInstalled: () => false,
         installState: () => 'not_installed',
         runningState: () => 'cannot_run',
+        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
       };
     }
     window.chrome = chrome;
+    // Permissions.query / Notification.permission parity: Electron's boolean
+    // permission-check handler can only answer granted/denied, so undecided
+    // permissions reported "denied" where real Chrome reports "prompt"
+    // (Notification.permission "default"). Report the persisted per-origin
+    // decision injected by the main process, defaulting to "prompt".
+    try {
+      const PERM_STATES = __RATTLE_PERM_STATES__;
+      if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+        const nativeQuery = navigator.permissions.query.bind(navigator.permissions);
+        navigator.permissions.query = (descriptor) => {
+          try {
+            const name = descriptor && descriptor.name;
+            if (name && Object.prototype.hasOwnProperty.call(PERM_STATES, name)) {
+              return Promise.resolve({ name, state: PERM_STATES[name], onchange: null });
+            }
+          } catch { /* fall through to native */ }
+          return nativeQuery(descriptor);
+        };
+      }
+      if (window.Notification && PERM_STATES.notifications) {
+        const np = PERM_STATES.notifications === 'allow' ? 'granted'
+          : PERM_STATES.notifications === 'deny' ? 'denied' : 'default';
+        try { Object.defineProperty(window.Notification, 'permission', { value: np, configurable: true }); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
   } catch { /* page may have frozen navigator */ }
 })();`;
 
@@ -3120,13 +3147,46 @@ function userAgentForSession() {
   return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${reducedVersion} Safari/537.36`;
 }
 
+const CHROME_COMPAT_PROMPT_PERMISSIONS = ['camera', 'microphone', 'notifications', 'geolocation', 'midi', 'clipboard-read', 'push'];
+
+function permissionStatesForOrigin(wc, rawUrl) {
+  const states = {};
+  for (const name of CHROME_COMPAT_PROMPT_PERMISSIONS) states[name] = 'prompt';
+  let origin = '';
+  try { origin = new URL(String(rawUrl || '')).origin; } catch { return states; }
+  if (!origin || origin === 'null') return states;
+  let partition = '';
+  try { partition = sessionPartitionKeys.get(wc && wc.session) || ''; } catch { /* ignore */ }
+  for (const name of CHROME_COMPAT_PROMPT_PERMISSIONS) {
+    let decision = '';
+    if (partition) decision = permissionDecisions.get(`${partition}|${origin}|${name}`) || '';
+    if (!decision) {
+      const suffix = `|${origin}|${name}`;
+      for (const [key, value] of permissionDecisions) {
+        if (key.endsWith(suffix)) decision = value; // last recorded wins
+      }
+    }
+    if (decision === 'allow') states[name] = 'granted';
+    else if (decision === 'deny') states[name] = 'denied';
+  }
+  return states;
+}
+
+function chromeCompatPageScriptFor(wc, rawUrl) {
+  try {
+    return CHROME_COMPAT_PAGE_SCRIPT.replace('__RATTLE_PERM_STATES__', JSON.stringify(permissionStatesForOrigin(wc, rawUrl)));
+  } catch {
+    return CHROME_COMPAT_PAGE_SCRIPT.replace('__RATTLE_PERM_STATES__', '{}');
+  }
+}
+
 function injectChromeCompatIdentity(wc, options = {}) {
   if (!wc || wc.isDestroyed()) return;
   const current = wc.getURL();
   if (!/^https?:/i.test(current)) return;
   if (!options.skipMainFrame) {
     try {
-      wc.executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT).catch(() => {});
+      wc.executeJavaScript(chromeCompatPageScriptFor(wc, current)).catch(() => {});
     } catch { /* ignore */ }
   }
   try {
@@ -3134,7 +3194,7 @@ function injectChromeCompatIdentity(wc, options = {}) {
     for (const frame of frames) {
       if (!frame || frame === wc.mainFrame) continue;
       if (!/^https?:/i.test(frame.url || '')) continue;
-      try { frame.executeJavaScript(CHROME_COMPAT_PAGE_SCRIPT).catch(() => {}); } catch { /* ignore */ }
+      try { frame.executeJavaScript(chromeCompatPageScriptFor(wc, frame.url)).catch(() => {}); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
 }
@@ -11835,6 +11895,20 @@ function registerIpc() {
   ipcMain.on('tab:compat-inject-failed', (event) => {
     const entry = tabRegistry.get(event.sender.id);
     if (entry && entry.tab) entry.tab.needsCompatInject = true;
+  });
+
+  // Per-frame permission states for the preload main-world shim
+  // (permissions.query / Notification.permission Chrome parity). Async
+  // invoke only: a sendSync round-trip at document start from every
+  // frame's preload stalls page load and broke tab-view layout resizing
+  // in the smoke suite, so the preload injects prompt-defaults first and
+  // patches in the persisted decisions as soon as this resolves.
+  ipcMain.handle('permissions:query-states', (event, url) => {
+    try {
+      return JSON.stringify(permissionStatesForOrigin(event.sender, String(url || '')));
+    } catch {
+      return '{}';
+    }
   });
 
   ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {

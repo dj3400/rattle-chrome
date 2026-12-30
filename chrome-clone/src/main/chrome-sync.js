@@ -591,7 +591,19 @@ async function syncChromeExtensions({
         warnings.push(`Chrome extension ${ext.name} could not be updated: ${error.message}`);
       }
     }
+    // Safety guard: an empty Chrome extension list while the base snapshot
+    // still has extensions almost certainly means the Chrome profile was
+    // unreadable at this moment (locked, mid-write, wrong data dir), not
+    // that the user removed every extension from Chrome. Deleting then
+    // would tombstone every imported extension permanently, so skip the
+    // removal pass until Chrome reports a non-empty list again.
+    const chromeListUnreadable = chromeExtensions.length === 0
+      && Object.keys(baseExtensions || {}).length > 0;
+    if (chromeListUnreadable) {
+      warnings.push('Chrome extension list was empty; skipped extension removals so imported extensions were not deleted.');
+    }
     for (const [id, previous] of Object.entries(baseExtensions || {})) {
+      if (chromeListUnreadable) break;
       if (chromeMap.has(id)) continue;
       const existing = (store.data.extensions || []).find((item) => item.id === id);
       if (!existing || !existing.importedFromChrome) continue;

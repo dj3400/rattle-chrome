@@ -455,3 +455,61 @@ test('chrome sync: write-back is off by default and never modifies the Chrome pr
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('chrome import: explicit import clears a stale extension tombstone and copies extension settings', async () => {
+  const root = tempDir('rattle-chrome-import-');
+  try {
+    const id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const chromeRoot = path.join(root, 'Chrome User Data');
+    const settings = { [id]: extensionSetting(chromeRoot, id, '1.0.0_0', 'FixtureExt') };
+    const lesDir = path.join(chromeRoot, 'Default', 'Local Extension Settings', id);
+    fs.mkdirSync(lesDir, { recursive: true });
+    fs.writeFileSync(path.join(lesDir, 'CURRENT'), 'MANIFEST-000001', 'utf8');
+    fs.writeFileSync(path.join(lesDir, 'LOCK'), '', 'utf8');
+    const env = setup(root, { extensions: settings });
+    // A prior bad sync pass tombstoned the extension and deleted its folder.
+    env.store.data.syncTombstones.extensions[id] = 1790000000000;
+    env.store.save();
+
+    const result = await chromeImport.importFromChrome({
+      store: env.store,
+      userDataDir: env.userDataDir,
+      chromeDataDir: env.chromeRoot,
+      loadExtension: async () => ({ id: `runtime-${id}` }),
+      include: { bookmarks: false, history: false, readingList: false, preferences: false, extensions: true, passwords: false },
+    });
+    assert.equal(result.extensionsAdded, 1);
+    assert.equal(result.extensionsSettingsCopied, 1);
+    assert.equal(env.store.data.syncTombstones.extensions[id], undefined);
+    assert.ok(fs.existsSync(path.join(env.userDataDir, 'extensions', id, 'manifest.json')));
+    assert.ok(fs.existsSync(path.join(env.userDataDir, 'Local Extension Settings', id, 'CURRENT')));
+    assert.equal(fs.existsSync(path.join(env.userDataDir, 'Local Extension Settings', id, 'LOCK')), false);
+    assert.ok((env.store.data.extensions || []).some((ext) => ext.id === id && ext.enabled));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('chrome sync: empty Chrome extension list does not delete imported extensions', async () => {
+  const root = tempDir('rattle-chrome-sync-');
+  try {
+    const id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const chromeRoot = path.join(root, 'Chrome User Data');
+    const settings = { [id]: extensionSetting(chromeRoot, id, '1.0.0_0', 'FixtureExt') };
+    const env = setup(root, { extensions: settings });
+    const opts1 = syncOptions(env);
+    await chromeSync.syncChromeProfile(opts1);
+    assert.ok((env.store.data.extensions || []).some((ext) => ext.id === id), 'extension imported by first sync');
+
+    // Chrome profile momentarily unreadable: Secure Preferences reports no
+    // extensions. Sync must not treat that as "removed from Chrome".
+    writeJson(path.join(env.profileDir, 'Secure Preferences'), { extensions: { settings: {} } });
+    const opts2 = syncOptions(env);
+    await chromeSync.syncChromeProfile(opts2);
+    assert.ok((env.store.data.extensions || []).some((ext) => ext.id === id), 'extension survives an empty-list sync pass');
+    assert.equal(opts2.removed.some((entry) => entry.id === id), false);
+    assert.ok(fs.existsSync(path.join(env.userDataDir, 'extensions', id, 'manifest.json')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

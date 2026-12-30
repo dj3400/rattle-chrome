@@ -386,6 +386,28 @@ async function collectChromePasswords(profileDir, chromeDataDir = defaultChromeU
   }
 }
 
+// Best-effort copy of a Chrome extension's Local Extension Settings
+// LevelDB (chrome.storage.local/sync backing store) into Rattle's userData,
+// using the same folder layout Electron/Chromium uses, so an imported
+// extension keeps its settings state 1-1. The source is only read. Live
+// LevelDB copies exclude the LOCK file (a stale lock would block the open
+// in Rattle); a torn snapshot is detected by Chromium on open and still
+// yields the last consistent MANIFEST state.
+function copyExtensionSettingsDir(srcSettingsDir, destSettingsDir) {
+  if (!srcSettingsDir || !destSettingsDir) return false;
+  if (!fs.existsSync(srcSettingsDir)) return false;
+  fs.rmSync(destSettingsDir, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(destSettingsDir), { recursive: true });
+  fs.cpSync(srcSettingsDir, destSettingsDir, {
+    recursive: true,
+    filter: (source) => {
+      const base = path.basename(source);
+      return base !== 'LOCK' && base !== 'LOG.old';
+    },
+  });
+  return true;
+}
+
 function resolveExtensionSourceDir(profileDir, setting) {
   const raw = String((setting && setting.path) || '').trim();
   if (!raw) return null;
@@ -447,6 +469,7 @@ function readChromeExtensionsForProfile(profileDir, profileName = 'Default') {
       enabled: !disabled,
       source: location === 4 ? 'unpacked' : 'store',
       sourceDir,
+      settingsDir: path.join(profileDir, 'Local Extension Settings', id),
       profile: profileName,
     });
   }
@@ -499,6 +522,7 @@ async function importFromChrome({
     preferencesSkipped: [],
     extensionsAdded: 0,
     extensionsSkipped: 0,
+    extensionsSettingsCopied: 0,
     passwordsDelivered: 0,
     passwordsSkipped: 0,
     passwordsNote: '',
@@ -577,9 +601,24 @@ async function importFromChrome({
   if (!want.extensions) return summary;
   const extensionEntries = readChromeExtensions(profileList);
   const tombstones = (store.data.syncTombstones && store.data.syncTombstones.extensions) || {};
+  // This is the explicit, user-requested one-shot import (Settings ->
+  // Import from Chrome), so a Chrome-present extension the user asks to
+  // import again must win over a stale sync tombstone. Without this, one
+  // bad sync pass that tombstoned every extension (and deleted its folder)
+  // blocked re-import forever. Background sync (chrome-sync) still respects
+  // tombstones, so extensions deliberately removed in Rattle are not
+  // resurrected by sync.
+  let tombstonesCleared = 0;
+  for (const ext of extensionEntries) {
+    if (tombstones[ext.id]) { delete tombstones[ext.id]; tombstonesCleared += 1; }
+  }
+  if (tombstonesCleared && store && typeof store.save === 'function') {
+    try { store.save(); } catch { /* in-memory clear still applies */ }
+  }
   const extensionsRoot = path.join(userDataDir, 'extensions');
   let extensionsAdded = 0;
   let extensionsSkipped = 0;
+  let extensionsSettingsCopied = 0;
 
   for (const ext of extensionEntries) {
     const existing = (store.data.extensions || []).find((item) => item.id === ext.id);
@@ -593,6 +632,17 @@ async function importFromChrome({
     } catch (error) {
       warnings.push(`Chrome extension ${ext.name} could not be copied: ${error.message}`);
       continue;
+    }
+    // Copy the extension's storage state before loading it so it starts
+    // with its Chrome settings instead of a blank slate. Best-effort: a
+    // settings-copy failure (e.g. Chrome holds a transient lock) must not
+    // block the code import.
+    try {
+      if (copyExtensionSettingsDir(ext.settingsDir, path.join(userDataDir, 'Local Extension Settings', ext.id))) {
+        extensionsSettingsCopied += 1;
+      }
+    } catch (error) {
+      warnings.push(`Chrome extension ${ext.name} settings could not be copied: ${error.message}`);
     }
     let enabled = ext.enabled;
     let runtimeId = '';
@@ -627,6 +677,7 @@ async function importFromChrome({
   }
   summary.extensionsAdded = extensionsAdded;
   summary.extensionsSkipped = extensionsSkipped;
+  summary.extensionsSettingsCopied = extensionsSettingsCopied;
   return summary;
 }
 
