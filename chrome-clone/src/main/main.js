@@ -8204,9 +8204,18 @@ class BrowserWindowController {
         if (tab.wc && !tab.wc.isDestroyed()) tabByPid.set(tab.wc.getOSProcessId(), tab);
       } catch { /* renderer gone */ }
     }
+    // Electron's getAppMetrics() reports memory: 0 in this build, so fill the
+    // Memory column from the OS working set (tasklist) and merge by pid.
+    // This is read-only and bounded: only pids we already know about (on
+    // Windows, only OUR OWN processes — never another app's). The snapshot is
+    // refreshed asynchronously into a per-window cache (5s TTL), so the sync
+    // list call never blocks on PowerShell/tasklist. Non-Windows keeps 0.
+    const winMem = process.platform === 'win32' ? (this._taskManagerWinMemory || null) : null;
+    this.refreshTaskManagerWinMemory();
     return metrics.map((m) => {
       const tab = tabByPid.get(m.pid);
       const isTab = Boolean(tab);
+      const fromOs = winMem ? winMem.get(m.pid) : undefined;
       return {
         pid: m.pid,
         type: String(m.type || 'Unknown'),
@@ -8214,10 +8223,42 @@ class BrowserWindowController {
         tabId: isTab ? tab.id : null,
         tabTitle: isTab ? (tab.title || '') : '',
         cpuPercent: typeof m.cpu === 'number' && Number.isFinite(m.cpu) ? m.cpu : 0,
-        memoryKB: typeof m.memory === 'number' && Number.isFinite(m.memory) ? m.memory : 0,
+        memoryKB: typeof fromOs === 'number' && Number.isFinite(fromOs) && fromOs > 0
+          ? fromOs
+          : (typeof m.memory === 'number' && Number.isFinite(m.memory) ? m.memory : 0),
         endable: isTab,
       };
     });
+  }
+
+  // Async working-set snapshot via tasklist, restricted to this app's own
+  // executable name. Fire-and-forget with a 5s TTL cache; failures simply
+  // leave the previous (or empty) cache in place. Never throws.
+  refreshTaskManagerWinMemory() {
+    if (process.platform !== 'win32') return;
+    const now = Date.now();
+    if (this._taskManagerWinMemoryAt && now - this._taskManagerWinMemoryAt < 5000) return;
+    if (this._taskManagerWinMemoryPending) return;
+    this._taskManagerWinMemoryPending = true;
+    const exeName = path.basename(process.execPath || 'electron.exe');
+    const image = /[&|<>^%"']/.test(exeName) ? 'electron.exe' : exeName;
+    try {
+      execFile(
+        'tasklist.exe',
+        ['/FI', `IMAGENAME eq ${image}`, '/FO', 'CSV', '/NH'],
+        { encoding: 'utf8', timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024 },
+        (_err, stdout) => {
+          this._taskManagerWinMemoryPending = false;
+          const map = parseTasklistCsv(stdout);
+          if (map.size) {
+            this._taskManagerWinMemory = map;
+            this._taskManagerWinMemoryAt = Date.now();
+          }
+        },
+      );
+    } catch {
+      this._taskManagerWinMemoryPending = false;
+    }
   }
 
   endTaskManagerProcess(pid) {
@@ -10551,6 +10592,21 @@ function internalPageHost(tab) {
   }
 }
 
+// --- Task Manager OS-memory helpers ---------------------------------------
+// Parse `tasklist /FO CSV /NH` output: "image","pid","session","session#","135,508 K"
+// Returns Map<pid, workingSetKB>. Malformed lines are skipped, never thrown.
+function parseTasklistCsv(stdout) {
+  const map = new Map();
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const m = /^"[^"]*","(\d+)","[^"]*","\d+","([\d,]+)\s*K"/.exec(line.trim());
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const kb = Number(String(m[2]).replace(/,/g, ''));
+    if (Number.isInteger(pid) && pid > 0 && Number.isFinite(kb) && kb >= 0) map.set(pid, kb);
+  }
+  return map;
+}
+
 // --- Print preview helpers -------------------------------------------------
 function parsePrintRanges(text) {
   const out = [];
@@ -11517,4 +11573,5 @@ module.exports = {
   // Exported for documentation tooling and tests that import this module indirectly.
   resolveInput,
   urlTools,
+  parseTasklistCsv,
 };
