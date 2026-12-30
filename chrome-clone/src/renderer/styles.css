@@ -586,6 +586,54 @@ html[data-theme="dark"] .restore-prompt-btn:active {
   padding-left: 0;
 }
 
+/* Chrome's overflow chevrons: shown only once tabs compress to their
+   floor and the strip scrolls; the strip edges fade under them. */
+.tab-scroll-btn {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  align-self: flex-end;
+  margin: 0 1px 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--tab-search-icon, var(--text));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.tab-scroll-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.tab-scroll-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.tab-scroll-btn[hidden] {
+  display: none;
+}
+
+.tabstrip.fade-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px);
+  mask-image: linear-gradient(to right, transparent 0, #000 28px);
+}
+
+.tabstrip.fade-right {
+  -webkit-mask-image: linear-gradient(to left, transparent 0, #000 28px);
+  mask-image: linear-gradient(to left, transparent 0, #000 28px);
+}
+
+.tabstrip.fade-left.fade-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+}
+
 .tabstrip::-webkit-scrollbar {
   display: none;
 }

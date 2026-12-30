@@ -15,6 +15,8 @@
   const tabstrip = $('tabstrip');
   const newTabBtn = $('newTabBtn');
   const tabSearchBtn = $('tabSearchBtn');
+  const tabScrollLeftBtn = $('tabScrollLeftBtn');
+  const tabScrollRightBtn = $('tabScrollRightBtn');
   const tabSearchUse = tabSearchBtn.querySelector('use');
   const restorePrompt = $('restorePrompt');
   const restoreTabsBtn = $('restoreTabsBtn');
@@ -819,6 +821,23 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
   const PINNED_SLOT = 48 + TAB_MARGIN;
   const TITLEBAR_RESERVED = 200;
 
+  // Chrome shows edge scroll chevrons (with fading strip edges) only once
+  // tabs have compressed to their minimum and the strip actually
+  // overflows; a chevron is disabled at its scroll end.
+  function updateTabStripOverflow() {
+    if (!tabstrip) return;
+    const overflow = tabstrip.scrollWidth > tabstrip.clientWidth + 1;
+    if (tabScrollLeftBtn) tabScrollLeftBtn.hidden = !overflow;
+    if (tabScrollRightBtn) tabScrollRightBtn.hidden = !overflow;
+    const maxScroll = Math.max(0, tabstrip.scrollWidth - tabstrip.clientWidth);
+    const canLeft = tabstrip.scrollLeft > 1;
+    const canRight = tabstrip.scrollLeft < maxScroll - 1;
+    if (tabScrollLeftBtn) tabScrollLeftBtn.disabled = !canLeft;
+    if (tabScrollRightBtn) tabScrollRightBtn.disabled = !canRight;
+    tabstrip.classList.toggle('fade-left', overflow && canLeft);
+    tabstrip.classList.toggle('fade-right', overflow && canRight);
+  }
+
   function updateTabWidths() {
     if (!state) return;
     const tabs = state.tabs || [];
@@ -847,6 +866,7 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
         tabstrip.scrollLeft = nodeRight - tabstrip.clientWidth;
       }
     }
+    updateTabStripOverflow();
   }
 
   function tabFaviconKey(tab) {
@@ -1184,6 +1204,14 @@ const securityUse = securityIcon ? securityIcon.querySelector('use') : null;
 
   // Chrome scrolls the tab strip horizontally on mouse-wheel over it once
   // tabs have compressed to their minimum width and the strip overflows.
+  tabstrip.addEventListener('scroll', () => updateTabStripOverflow(), { passive: true });
+  if (tabScrollLeftBtn) tabScrollLeftBtn.addEventListener('click', () => {
+    tabstrip.scrollBy({ left: -Math.round(tabstrip.clientWidth * 0.8), behavior: 'smooth' });
+  });
+  if (tabScrollRightBtn) tabScrollRightBtn.addEventListener('click', () => {
+    tabstrip.scrollBy({ left: Math.round(tabstrip.clientWidth * 0.8), behavior: 'smooth' });
+  });
+
   tabstrip.addEventListener('wheel', (event) => {
     if (tabstrip.scrollWidth <= tabstrip.clientWidth) return;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
