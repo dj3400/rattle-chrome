@@ -35,11 +35,11 @@
       <table class="tm-table" aria-label="Browser processes">
         <thead>
           <tr>
-            <th class="tm-col-name">Task</th>
-            <th>Type</th>
-            <th class="tm-num">Process ID</th>
-            <th class="tm-num">CPU</th>
-            <th class="tm-num">Memory</th>
+            <th class="tm-col-name tm-sortable" data-sort-key="name" tabindex="0">Task<span class="tm-sort-arrow"></span></th>
+            <th class="tm-sortable" data-sort-key="type" tabindex="0">Type<span class="tm-sort-arrow"></span></th>
+            <th class="tm-num tm-sortable" data-sort-key="pid" tabindex="0">Process ID<span class="tm-sort-arrow"></span></th>
+            <th class="tm-num tm-sortable" data-sort-key="cpuPercent" tabindex="0">CPU<span class="tm-sort-arrow"></span></th>
+            <th class="tm-num tm-sortable" data-sort-key="memoryKB" tabindex="0">Memory<span class="tm-sort-arrow"></span></th>
           </tr>
         </thead>
         <tbody id="tmBody"></tbody>

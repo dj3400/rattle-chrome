@@ -19,6 +19,50 @@
   let processes = [];
   let selectedPid = null;
   let pendingEnd = null;
+  // Column sorting like Chrome's Task Manager: click a header to sort;
+  // clicking the active column toggles direction. Text columns start
+  // ascending, numeric columns start descending (largest first).
+  let sortKey = null;
+  let sortDir = 1;
+  const NUMERIC_KEYS = new Set(['pid', 'cpuPercent', 'memoryKB']);
+
+  function sortValue(proc, key) {
+    if (key === 'name') return String(proc.tabTitle || proc.name || '');
+    if (key === 'type') return String(proc.type || '');
+    return Number(proc[key]) || 0;
+  }
+
+  function sortedProcesses() {
+    if (!sortKey) return processes;
+    const numeric = NUMERIC_KEYS.has(sortKey);
+    return [...processes].sort((a, b) => {
+      const av = sortValue(a, sortKey);
+      const bv = sortValue(b, sortKey);
+      const cmp = numeric ? av - bv : String(av).localeCompare(String(bv));
+      return cmp * sortDir;
+    });
+  }
+
+  function syncSortHeaders() {
+    document.querySelectorAll('th[data-sort-key]').forEach((th) => {
+      const active = th.dataset.sortKey === sortKey;
+      if (active) th.setAttribute('aria-sort', sortDir > 0 ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
+      const arrow = th.querySelector('.tm-sort-arrow');
+      if (arrow) arrow.textContent = active ? (sortDir > 0 ? '▲' : '▼') : '';
+    });
+  }
+
+  function toggleSort(key) {
+    if (sortKey === key) {
+      sortDir = -sortDir;
+    } else {
+      sortKey = key;
+      sortDir = NUMERIC_KEYS.has(key) ? -1 : 1;
+    }
+    syncSortHeaders();
+    render();
+  }
 
   function fmtMemory(kb) {
     const n = Number(kb) || 0;
@@ -50,7 +94,7 @@
   }
 
   function render() {
-    const rows = processes.map((proc) => {
+    const rows = sortedProcesses().map((proc) => {
       const tr = P.el('tr');
       if (proc.pid === selectedPid) tr.className = 'tm-selected';
       tr.dataset.pid = String(proc.pid);
@@ -127,6 +171,16 @@
     pendingEnd = null;
     modal.hidden = true;
   }
+
+  document.querySelectorAll('th[data-sort-key]').forEach((th) => {
+    th.addEventListener('click', () => toggleSort(th.dataset.sortKey));
+    th.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        toggleSort(th.dataset.sortKey);
+      }
+    });
+  });
 
   refreshBtn.addEventListener('click', () => refresh(true));
   endBtn.addEventListener('click', openEndConfirm);
