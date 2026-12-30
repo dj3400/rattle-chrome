@@ -332,10 +332,18 @@ if (/^https?:$/.test(window.location.protocol)) {
   // User-Agent and Client Hints headers) so page-visible and HTTP identities
   // never contradict each other.
   const uaVersionMatch = /Chrome\/([\d.]+)/.exec(navigator.userAgent || '');
-  // navigator.userAgent is the spoofed source of truth (main may override the
-  // version); keep every page-visible hint consistent with it.
-  const chromeFullVersion = (uaVersionMatch && uaVersionMatch[1])
+  // The HTTP layer sends the FULL build (e.g. sec-ch-ua-full-version:
+  // "156.0.8078.109") while the UA string itself is reduced to major.0.0.0;
+  // parsing the full version out of the UA therefore produced a reduced
+  // "156.0.0.0" that contradicted the wire Client Hints on every page
+  // (fingerprinting/bot checks such as reCAPTCHA and Netflix sign-in can
+  // see the mismatch). Main passes its authoritative compat version (env
+  // override or the runtime's real Chromium build) via additionalArguments;
+  // fall back to process.versions.chrome, then the UA.
+  const passedVersionArg = (process.argv || []).find((arg) => /^--rattle-chrome-version=/.test(String(arg)));
+  const chromeFullVersion = (passedVersionArg && String(passedVersionArg).split('=')[1].trim())
     || (process.versions && process.versions.chrome)
+    || (uaVersionMatch && uaVersionMatch[1])
     || '156.0.8078.109';
   const chromeMajorVersion = String(chromeFullVersion).split('.')[0] || '156';
   // GREASE brand rotates per Chromium major; keep in sync with main.js.

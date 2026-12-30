@@ -2984,7 +2984,10 @@ function popupWindowOptions(controller, features) {
       spellcheck: !(store && store.settings && store.settings.spellCheckerEnabled === false),
       partition,
       autoplayPolicy: 'no-user-gesture-required',
-      additionalArguments: [`--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`],
+      additionalArguments: [
+        `--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`,
+        `--rattle-chrome-version=${CHROME_COMPAT_FULL}`,
+      ],
     },
   };
   if (controller.win && !controller.win.isDestroyed()) options.parent = controller.win;
@@ -5985,7 +5988,10 @@ class BrowserWindowController {
         webSecurity: true,
         spellcheck: !(store && store.settings && store.settings.spellCheckerEnabled === false),
         partition,
-        additionalArguments: [`--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`],
+        additionalArguments: [
+          `--rattle-platform-version=${CHROME_COMPAT_PLATFORM_VERSION}`,
+          `--rattle-chrome-version=${CHROME_COMPAT_FULL}`,
+        ],
         // Chromium's native policy is relaxed here and the tab preload applies
         // Chrome's audible-autoplay rules (muted autoplay, user gesture, and
         // media-engaged sites allowed) in page context.
