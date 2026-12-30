@@ -49,8 +49,8 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 
 | Subsystem | Owner now | Target owner | Status |
 |---|---|---|---|
-| Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — compiled .rt verified, Electron uses Rust binary |
-| Tabs / navigation state | Electron JS (`BrowserWindowController`) | Rattle (`browser-slice`) | partial — slice owns Tab/Browser state; NOT yet wired into Electron |
+| Omnibox resolution | `rattle-core` Rust stand-in (mirrors .rt) | Rattle (`.rt`) | partial — Electron prefers the Rattle-compiled binary (`rattle-browser-core.rattle.exe` on Windows, `.rattle` on Linux); Rust stand-in remains as parity-tested fallback |
+| Tabs / navigation state | Electron JS (`BrowserWindowController`) + Rattle (`browser-slice`) | Rattle (`browser-slice`) | partial — Rattle owns Tab/Browser state transitions (create/activate/navigate/finish_load/go_back/go_forward); JS fallback for operations the slice cannot cover |
 | Profiles / sessions | JS store (`profile.json`) + Electron partitions | Rattle core | not started |
 | Bookmarks / history | JS store | Rattle core | not started |
 | Downloads / cookies / permissions | Electron / JS | Rattle core (policy) + Chromium (storage) | not started |
@@ -58,7 +58,7 @@ This is a plan, not a completion claim. Where a milestone is not met, it is mark
 
 **Architecture requirement:** Rattle owns state transitions; JavaScript/Rust remain only at documented native boundaries (OS, Electron shell, Chromium). No silent Rust stand-in for migrated logic.
 
-**Highest-priority executable task:** wire the compiled `browser-slice` (Tab/Browser) into the Electron main process so the browser actually drives navigation/tab state from Rattle-owned code, replacing the JS-owned state path for the omnibox/tab slice.
+**Highest-priority executable task (this session):** the compiled `browser-slice` is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`). The Rattle binary owns Tab/Browser state transitions; the JS fallback remains for operations the slice cannot cover (closing tabs, pinning, tab groups). The slice is built with the genuine Rattle compiler (v0.1.0-preview.4, x86_64-windows) and committed at `browser-slice/bin/browser_slice.exe`.
 
 ---
 

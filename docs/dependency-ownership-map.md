@@ -14,7 +14,7 @@ Legend:
 | Subsystem | Owner now | Target owner | Boundary / notes |
 |---|---|---|---|
 | Application init / window lifecycle | Electron main (JS, `src/main/main.js`) | Rattle core | Rattle owns browser state; Electron provides window handles. |
-| Browser state / tabs / tab groups | Electron main (JS, `BrowserWindowController`) | Rattle core | State lives in JS `tabs` map; should move to Rattle-owned store. |
+| Browser state / tabs / tab groups | Electron main (JS, `BrowserWindowController`) + Rattle (`browser-slice`) | Rattle core | Rattle owns Tab/Browser state transitions (create/activate/navigate/finish_load/go_back/go_forward) via IPC (`rattle-browser-core.js`); JS fallback for operations the slice cannot cover (closing tabs, pinning, tab groups). State lives in JS `tabs` map; should fully move to Rattle-owned store. |
 | Omnibox resolution | `rattle-core` Rust crate (mirrors `src/shared/url.js`) | Rattle (`.rt` in `rattle-core/rattle/src/lib.rt`) | Process boundary: Electron spawns the `rattle-browser-core` binary (resolve/batch/self-test). The Electron app prefers the genuinely-compiled Rattle binary: `rattle-browser-core.rattle.exe` (Windows x86_64, v0.1.0-preview.4) on Windows, or `rattle-browser-core.rattle` (Linux x86_64 ELF) on Linux. The Rust stand-in binary (`rattle-browser-core.exe`, same code, compiled by rustc) is the parity-tested fallback. Either way the JS twin (`src/shared/url.js`) is the synchronous parity oracle. |
 | Navigation requests / history | Electron `WebContents` + JS (`navigateTabResolved`, etc.) | Rattle core | Rattle should own URL classification + history entries; Chromium owns network fetch. |
 | Profiles | JS store (`src/main/store.js`) + Electron partitions | Rattle core | Profile isolation via Electron session partitions; Rattle owns selection/settings. |
@@ -36,9 +36,9 @@ Legend:
 
 ## Genuine Rattle execution status
 
-- Rattle source files: `rattle-core/rattle/src/lib.rt`, `rattle-core/rattle/src/main.rt` (generated from `rattle-core/src/core.rs` via `chrome-clone/scripts/sync-rattle.mjs`).
-- The Rattle v0.1.0-preview.4 Linux x86_64 release is installed in a WSL2 (Debian 13) environment (archive sha256 verified). Evidence and commands: `docs/rattle-compiler-verification.md`.
+- Rattle source files: `rattle-core/rattle/src/lib.rt`, `rattle-core/rattle/src/main.rt` (generated from `rattle-core/src/core.rs` via `chrome-clone/scripts/sync-rattle.mjs`); `browser-slice/src/main.rt` (hand-written, IPC protocol).
+- The Rattle v0.1.0-preview.4 Windows x86_64 release is installed at `C:/Users/dj340/rattle-toolchain/` (archive sha256 verified) and runs natively in the Electron app. Evidence and commands: `docs/rattle-compiler-verification.md`.
 - `npm run sync-rattle --check` passes after refresh.
-- The first Rattle-native vertical slice (`browser-slice/`) compiles and runs with `cargo-rattle run` (output: `active index after 2x go_back: Some(0)`).
+- The first Rattle-native vertical slice (`browser-slice/`) compiles and runs with `cargo-rattle build` (Windows x86_64, v0.1.0-preview.4) and is wired into the Electron main process via IPC (`chrome-clone/src/main/rattle-browser-core.js`): the Rattle binary owns Tab/Browser state transitions; JS fallback for operations the slice cannot cover.
 - The omnibox resolution core (`rattle-core/rattle/src/lib.rt` + `main.rt`) also compiles and runs with the real Rattle compiler: `cargo-rattle build` succeeds and the CLI prints `ok` for self-test and the 5-field protocol record for `resolve "example.com"` (see `docs/rattle-compiler-verification.md`).
 - The identical core code is still compiled and unit-tested as ordinary Rust by `cargo test` in `rattle-core` (8/8 pass).
