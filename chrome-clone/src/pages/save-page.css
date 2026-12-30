@@ -1,0 +1,15 @@
+.save-page { margin: 0; min-height: 100vh; display: flex; align-items: flex-start; justify-content: center; padding: 48px 16px; background: var(--surface-2, #f0f0f0); }
+.save-card {
+  width: min(480px, 100%); background: var(--surface, #fff); border: 1px solid var(--border, #dadce0);
+  border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 8px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.12);
+}
+.save-card h1 { font-size: 17px; margin: 0 0 4px; font-weight: 500; }
+.save-source { font-size: 12px; color: var(--text-secondary, #5f6368); word-break: break-all; margin-bottom: 8px; }
+.save-label { font-size: 12px; font-weight: 500; color: var(--text-secondary, #5f6368); margin-top: 6px; }
+.save-select, .save-input {
+  padding: 7px 9px; border: 1px solid var(--border, #dadce0); border-radius: 6px;
+  background: var(--surface, #fff); color: inherit; font-size: 13px; width: 100%; box-sizing: border-box;
+}
+.save-status { font-size: 12px; color: var(--text-secondary, #5f6368); min-height: 16px; margin-top: 6px; }
+.save-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }

@@ -280,6 +280,7 @@ const INTERNAL_PAGE_FILES = {
   'ai-mode': 'ai-mode.html',
   'reading-list': 'reading-list.html',
   print: 'print.html',
+  'save-page': 'save-page.html',
 };
 
 const PAGES = Object.values(INTERNAL_PAGE_FILES);
@@ -8030,25 +8031,50 @@ class BrowserWindowController {
       this.sendToShell({ type: 'ui:toast', text: 'This page can’t be saved' });
       return;
     }
+    if (/^rattle:\/\/save-page\//i.test(pageUrl)) return;
+    tab._saveSourceUrl = pageUrl;
+    try { tab._saveSourceTitle = tab.wc.getTitle() || tab.title || ''; } catch { tab._saveSourceTitle = tab.title || ''; }
     try {
-      const tools = getSavePageTools();
-      const title = tab.title || tab.wc.getTitle() || 'page';
-      const downloadDirectory = (store && store.settings.downloadDirectory) || app.getPath('downloads');
-      const result = await tools.saveRenderedPage(tab.wc, {
-        dialog,
-        window: this.win,
-        defaultPath: path.join(downloadDirectory, tools.saveFileName(title, pageUrl)),
-        // Automation/test override. Normal browser use leaves this unset and
-        // always presents Chrome's Save page as dialog.
-        filePath: process.env.RATTLE_SAVE_PAGE_PATH || undefined,
-      });
-      if (!result.saved && !result.canceled) {
-        this.sendToShell({ type: 'ui:toast', text: 'Could not save page' });
+      // Automation/test override: write the rendered DOM snapshot directly.
+      // Normal browser use opens the Chrome-style in-tab save dialog below
+      // (format chooser + native webContents.savePage).
+      if (process.env.RATTLE_SAVE_PAGE_PATH) {
+        const tools = getSavePageTools();
+        const result = await tools.saveRenderedPage(tab.wc, {
+          dialog,
+          window: this.win,
+          filePath: process.env.RATTLE_SAVE_PAGE_PATH,
+        });
+        if (!result.saved && !result.canceled) {
+          this.sendToShell({ type: 'ui:toast', text: 'Could not save page' });
+        }
+        return;
       }
     } catch (error) {
       console.warn('[save-page] could not save page:', error && error.message ? error.message : error);
       this.sendToShell({ type: 'ui:toast', text: 'Could not save page' });
+      return;
     }
+    this.navigateTab(tab, 'rattle://save-page/');
+  }
+
+  async _saveSourceContents(tab) {
+    const url = tab && tab._saveSourceUrl;
+    if (!url) throw new Error('This save dialog has expired. Go back and press Ctrl+S again.');
+    if (!this._saveWindow || this._saveWindow.isDestroyed()) {
+      this._saveWindow = new BrowserWindow({
+        show: false, width: 1000, height: 800,
+        webPreferences: { sandbox: true, contextIsolation: true },
+      });
+      this._saveWindowUrl = '';
+    }
+    const win = this._saveWindow;
+    if (this._saveWindowUrl !== url) {
+      await win.loadURL(url);
+      this._saveWindowUrl = url;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    return win.webContents;
   }
 
   openClearDataDialog() {
@@ -9390,6 +9416,52 @@ class BrowserWindowController {
         break;
       }
       case 'print.close': {
+        const tab = senderTab;
+        if (tab && tab.wc && !tab.wc.isDestroyed()) {
+          let wentBack = false;
+          try {
+            if (tab.wc.navigationHistory.canGoBack()) {
+              rattleExpectBackForward(tab);
+              tab.wc.navigationHistory.goBack();
+              wentBack = true;
+            }
+          } catch { /* fall through to close */ }
+          if (!wentBack) this.closeTab(tab.id);
+        } else if (tab) {
+          this.closeTab(tab.id);
+        }
+        break;
+      }
+      case 'savepage.info': {
+        actionResult = senderTab && senderTab._saveSourceUrl
+          ? {
+              url: senderTab._saveSourceUrl,
+              title: senderTab._saveSourceTitle || '',
+              defaultName: sanitizePrintFilename(senderTab._saveSourceTitle || 'page'),
+            }
+          : { expired: true };
+        break;
+      }
+      case 'savepage.run': {
+        try {
+          const format = (payload && payload.format) || 'complete';
+          const saveType = format === 'single' ? 'MHTML' : format === 'htmlonly' ? 'HTMLOnly' : 'HTMLComplete';
+          const ext = format === 'single' ? '.mhtml' : '.html';
+          let stem = String((payload && payload.filename) || '')
+            .replace(/[\\/:*?"<>|]+/g, ' ')
+            .replace(/\.(html?|mhtml|mht)$/i, '')
+            .replace(/\s+/g, ' ').trim().slice(0, 120).trim();
+          if (!stem) stem = sanitizePrintFilename(senderTab && senderTab._saveSourceTitle);
+          const dir = (store.settings && store.settings.downloadDirectory) || app.getPath('downloads');
+          fs.mkdirSync(dir, { recursive: true });
+          const fullPath = path.join(dir, `${stem}${ext}`);
+          const wc = await this._saveSourceContents(senderTab);
+          await wc.savePage(fullPath, saveType);
+          actionResult = { saved: true, path: fullPath, format };
+        } catch (error) { actionError = error.message; }
+        break;
+      }
+      case 'savepage.close': {
         const tab = senderTab;
         if (tab && tab.wc && !tab.wc.isDestroyed()) {
           let wentBack = false;

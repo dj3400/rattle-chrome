@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data: https: http:; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Save page as</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="save-page.css">
+</head>
+<body class="save-page">
+  <main class="save-card">
+    <h1>Save page as</h1>
+    <div id="saveSourceInfo" class="save-source"></div>
+    <label class="save-label" for="saveFormat">Save as type</label>
+    <select id="saveFormat" class="save-select">
+      <option value="complete">Webpage, Complete</option>
+      <option value="single">Webpage, Single File</option>
+      <option value="htmlonly">HTML Only</option>
+    </select>
+    <label class="save-label" for="saveFilename">File name</label>
+    <input id="saveFilename" type="text" class="save-input">
+    <div id="saveStatus" class="save-status" role="status"></div>
+    <div class="save-actions">
+      <button id="saveCancelBtn" class="btn" type="button">Cancel</button>
+      <button id="saveRunBtn" class="btn primary" type="button">Save</button>
+    </div>
+  </main>
+  <script src="pages-common.js"></script>
+  <script src="save-page.js"></script>
+</body>
+</html>
