@@ -7,7 +7,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const distDir = path.join(__dirname, '..', 'dist', 'Rattle Chrome-win32-x64');
+// Optional arg: distribution root to prune (default: dist). Candidate
+// builds in separate directories pass their root so the live dist/ install
+// is never touched.
+const distRoot = process.argv[2] || 'dist';
+const distDir = path.join(__dirname, '..', distRoot, 'Rattle Chrome-win32-x64');
 if (!fs.existsSync(distDir)) {
   console.error('[prune-dist] dist directory not found:', distDir);
   process.exit(1);
