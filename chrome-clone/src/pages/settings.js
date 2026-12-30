@@ -26,10 +26,13 @@
   const signInBtn = $('signInBtn');
   const defaultAvatarMarkup = profileAvatar ? profileAvatar.innerHTML : '';
   const syncToggle = $('syncToggle');
+  const syncWriteToggle = $('syncWriteToggle');
   const syncStatus = $('syncStatus');
   const syncFolderPath = $('syncFolderPath');
   const syncNowBtn = $('syncNowBtn');
   const syncNotice = $('syncNotice');
+  const chromeImportBtn = $('chromeImportBtn');
+  const chromeImportResult = $('chromeImportResult');
   const searchEngineSelect = $('searchEngineSelect');
   const safeBrowsingSelect = $('safeBrowsingSelect');
   const languageSelect = $('languageSelect');
@@ -246,6 +249,14 @@
     const syncing = Boolean(syncState.syncing);
     syncToggle.setAttribute('aria-checked', syncOn ? 'true' : 'false');
     syncToggle.disabled = incognito;
+    if (syncWriteToggle) {
+      const writeOn = Boolean(data.settings && data.settings.chromeSyncWriteEnabled);
+      syncWriteToggle.setAttribute('aria-checked', writeOn ? 'true' : 'false');
+      syncWriteToggle.disabled = incognito;
+      syncWriteToggle.title = incognito
+        ? 'Chrome bookmark write-back is unavailable in Incognito'
+        : (writeOn ? 'Turn Chrome bookmark write-back off' : 'Turn Chrome bookmark write-back on');
+    }
     syncToggle.title = incognito
       ? 'Chrome profile sync is unavailable in Incognito'
       : (syncOn ? 'Turn Chrome profile sync off' : 'Turn Chrome profile sync on');
@@ -255,7 +266,7 @@
     else if (syncing) statusText = 'Checking your Chrome profile…';
     else if (syncState.error) statusText = syncState.error;
     else {
-      statusText = syncState.lastResult || 'Syncing bookmarks and extensions directly with your installed Google Chrome profile.';
+      statusText = syncState.lastResult || ('Importing bookmarks and extensions from your installed Chrome profile (read-only).' + (data.settings && data.settings.chromeSyncWriteEnabled ? ' Bookmark changes also write back to Chrome.' : ''));
       if (syncState.chromeLastSyncAt) {
         statusText += ` Last checked ${new Date(syncState.chromeLastSyncAt).toLocaleString()}.`;
       }
@@ -407,6 +418,58 @@
     const next = syncToggle.getAttribute('aria-checked') !== 'true';
     act('settings.update', { patch: { chromeSyncEnabled: next } });
   });
+
+  if (syncWriteToggle) {
+    syncWriteToggle.addEventListener('click', () => {
+      if (syncWriteToggle.disabled) return;
+      const next = syncWriteToggle.getAttribute('aria-checked') !== 'true';
+      act('settings.update', { patch: { chromeSyncWriteEnabled: next } });
+    });
+  }
+
+  if (chromeImportBtn) {
+    chromeImportBtn.addEventListener('click', async () => {
+      if (chromeImportBtn.disabled) return;
+      chromeImportBtn.disabled = true;
+      if (chromeImportResult) {
+        chromeImportResult.hidden = false;
+        chromeImportResult.dataset.kind = '';
+        chromeImportResult.textContent = 'Importing from your Chrome profile…';
+      }
+      const checked = (id) => { const el = $(id); return Boolean(el && el.checked); };
+      const passwords = checked('impPasswords');
+      const updated = await act('chrome.import', {
+        include: {
+          bookmarks: checked('impBookmarks'),
+          history: checked('impHistory'),
+          readingList: checked('impReadingList'),
+          preferences: checked('impPreferences'),
+          extensions: checked('impExtensions'),
+          passwords,
+        },
+        consentPasswords: passwords,
+      });
+      chromeImportBtn.disabled = false;
+      if (!chromeImportResult) return;
+      if (!updated) {
+        chromeImportResult.textContent = 'Import failed: could not reach the browser process.';
+        chromeImportResult.dataset.kind = 'error';
+        return;
+      }
+      if (updated.actionError) {
+        chromeImportResult.textContent = `Import failed: ${updated.actionError}`;
+        chromeImportResult.dataset.kind = 'error';
+        return;
+      }
+      const result = updated.actionResult || {};
+      const lines = [result.summary || 'Import complete.'];
+      if (result.passwordsNote) lines.push(result.passwordsNote);
+      if (result.passwordsSkipped) lines.push(`${result.passwordsSkipped} password(s) could not be migrated (Chrome app-bound encryption).`);
+      if (Array.isArray(result.warnings)) for (const w of result.warnings) lines.push(w);
+      chromeImportResult.innerHTML = lines.map((l) => `<div>${l.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</div>`).join('');
+      chromeImportResult.dataset.kind = '';
+    });
+  }
 
   syncNowBtn.addEventListener('click', async () => {
     if (syncNowBtn.disabled) return;

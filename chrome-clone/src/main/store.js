@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 
 const SEARCH_ENGINES = new Set(['google', 'bing', 'duckduckgo', 'yahoo', 'ecosia', 'brave']);
 const LANGUAGES = new Set(['en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh-CN', 'ko', 'ar', 'hi']);
-const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs'];
+const BOOLEAN_DEFAULT_FALSE = ['confirmToQuit', 'showHomeButton', 'askWhereToSave', 'energySaver', 'doNotTrack', 'restoreTabs', 'chromeSyncWriteEnabled'];
 // Entry-count limits alone do not bound memory: a query key can be megabytes.
 const SEARCH_QUERY_CACHE_MAX_LENGTH = 512;
 
@@ -31,6 +31,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   askWhereToSave: false,
   updateFeed: '',
   chromeSyncEnabled: true,
+  // Two-way bookmark write-back into the installed Chrome profile. OFF by
+  // default: Chrome profile files are treated as read-only during import.
+  chromeSyncWriteEnabled: false,
   memorySaver: true,
   energySaver: false,
   safeBrowsing: true,
@@ -485,6 +488,54 @@ class Store {
     this.historyVersion += 1;
     this.save();
     return entry;
+  }
+
+  // Bulk-merge imported history (e.g. from an installed Chrome profile).
+  // Dedupes by URL: keeps the highest visit count, the latest visit time,
+  // and a real title over a URL placeholder. Enforces the 5000-entry cap
+  // newest-first. Returns counts plus the touched entries (for core sync).
+  importHistory(entries) {
+    const result = { added: 0, updated: 0, entries: [] };
+    if (!Array.isArray(entries) || !entries.length) return result;
+    const index = this._historyIndex();
+    for (const raw of entries) {
+      if (!raw) continue;
+      const url = sanitizeUrl(raw.url);
+      if (!url) continue;
+      const title = String(raw.title || url).slice(0, 500);
+      const lastVisit = Number(raw.lastVisitTime) > 0 ? Math.floor(Number(raw.lastVisitTime)) : 0;
+      const visits = Math.max(1, Math.floor(Number(raw.visitCount) || 1));
+      const existing = index.get(url);
+      if (existing) {
+        if (!existing.title || existing.title === url) existing.title = title;
+        existing.visitCount = Math.max(existing.visitCount || 1, visits);
+        existing.lastVisitTime = Math.max(existing.lastVisitTime || 0, lastVisit);
+        result.updated += 1;
+        result.entries.push(existing);
+      } else {
+        const entry = {
+          id: makeId('h'),
+          url,
+          title,
+          lastVisitTime: lastVisit || stampTime(),
+          visitCount: visits,
+        };
+        this.data.history.push(entry);
+        index.set(url, entry);
+        result.added += 1;
+        result.entries.push(entry);
+      }
+    }
+    if (!result.entries.length) return result;
+    this.data.history.sort((a, b) => (b.lastVisitTime || 0) - (a.lastVisitTime || 0));
+    if (this.data.history.length > 5000) this.data.history.length = 5000;
+    this._historyNewest = this.data.history.reduce((m, e) => Math.max(m, e.lastVisitTime || 0), this._historyNewest || 0);
+    this._invalidateHistory();
+    this._mediaEngagementCounts = null;
+    this.historyVersion += 1;
+    this.bumpCollections();
+    this.save();
+    return result;
   }
 
   updateHistoryTitle(url, title) {

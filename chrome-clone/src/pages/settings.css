@@ -334,6 +334,23 @@ html[data-theme="dark"] .toggle[aria-checked="true"]::after {
   opacity: 0.45;
 }
 
+.import-options {
+  display: grid;
+  gap: 8px;
+  padding: 4px 20px 12px;
+  font-size: 13px;
+  color: var(--text);
+}
+.import-options label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  line-height: 18px;
+}
+.import-options input {
+  margin-top: 2px;
+}
 .sync-notice {
   margin: 0 20px 16px;
   padding: 10px 12px;

@@ -23,7 +23,7 @@ Status legend (same as `docs/chrome-ui-reverse-engineering.md`):
 | AI Mode | Implemented (bring-your-own-key AI) | Chip inside the focused New Tab omnibox; More tools -> AI Mode opens the AI Mode page. No separate Ask Gemini title-bar pill. |
 | Media controls | Implemented | Toolbar media button appears only while a tab is playing; bubble lists playing tabs with mute/pause/switch. Autoplay follows Chrome media-engagement policy. |
 | Autoplay / new tabs | Implemented | Background media tabs stay paused until activated (engaged origins resume); unfamiliar origins and Incognito stay blocked until a gesture. |
-| Profile pill / sign-in | Implemented (sign-in + direct Chrome profile sync) | Real Google sign-in flow; account detection; Settings -> You and Google has Chrome bookmark/extension sync ("Sync now"). Profile switching, full Chrome profile migration, OneDrive sync and Google's proprietary cross-device sync service are not implemented. |
+| Profile pill / sign-in | Implemented (sign-in + direct Chrome profile sync + user-authorized import) | Real Google sign-in flow; account detection; Settings -> You and Google has Chrome bookmark/extension sync ("Sync now") and a one-time Import from Google Chrome panel (bookmarks, history, reading list when stored locally, homepage/search/startup settings, extensions; passwords only with a separate explicit opt-in, decrypted locally via DPAPI into the vault; app-bound v20 passwords are reported, not forced). Reads use snapshot copies — the Chrome profile is never modified (bookmark write-back is a separate default-off toggle). Profile switching, OneDrive sync and Google's proprietary cross-device sync service are not implemented. |
 | Toolbar controls | Implemented | Back, forward, reload/stop, bookmark star, zoom chip reset, downloads badge; correct enable/disable states. |
 | Main menu | Approximation | Three-dot menu with profile row, New tab/window/Incognito, History/Downloads/Bookmarks and lists/Extensions submenus, zoom row, Print, Cast-save-share, More tools, Edit, Help, Settings, Exit. |
 | Page context menu | Approximation | Open link in new tab/window, copy link, edit roles, copy / search Google for selection, back/forward/reload, Save as, Print, View page source, Inspect; on images: open image in new tab, copy image address, "Search image with Google Lens". No media or cast entries. |
@@ -57,7 +57,7 @@ These require Google proprietary services or Chromium components that are not av
 
 - Cast device discovery/streaming (Chrome Cast protocol).
 - Chrome's in-window print preview (print uses the OS print dialog).
-- Full Chrome profile migration; profile switching.
+- Full Chrome profile migration (settings/passwords beyond the documented subset); profile switching.
 - Cross-device sync: "Tabs from other devices", "Send to your devices", "Reading list" menu entries, OneDrive sync.
 - Tab-strip editing (edge dragging/reordering gestures).
 - Manual export; reading list UI.

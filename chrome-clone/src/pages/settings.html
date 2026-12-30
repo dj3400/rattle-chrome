@@ -106,9 +106,16 @@
             <div class="sync-row">
               <div class="sync-row-text">
                 <div class="sync-title">Sync with Google Chrome</div>
-                <div class="sync-sub" id="syncStatus">Syncing bookmarks and extensions directly with your installed Google Chrome profile.</div>
+                <div class="sync-sub" id="syncStatus">Importing bookmarks and extensions from your installed Google Chrome profile (read-only — Chrome is never modified).</div>
               </div>
               <button id="syncToggle" class="toggle" type="button" role="switch" aria-checked="true" aria-label="Sync with Google Chrome" title="Turn Chrome profile sync on or off"></button>
+            </div>
+            <div class="sync-row">
+              <div class="sync-row-text">
+                <div class="sync-title">Write bookmark changes back to Chrome</div>
+                <div class="sync-sub">Off by default. When on, Rattle bookmark additions/edits also update Chrome's bookmark file (only while Chrome is closed). Leave off unless you want two-way mirroring.</div>
+              </div>
+              <button id="syncWriteToggle" class="toggle" type="button" role="switch" aria-checked="false" aria-label="Write bookmark changes back to Chrome" title="Turn Chrome bookmark write-back on or off"></button>
             </div>
             <div class="sync-folder-row">
               <div class="sync-row-text">
@@ -119,6 +126,26 @@
                 <button id="syncNowBtn" class="btn primary" type="button">Sync now</button>
               </div>
             </div>
+          </div>
+          <div class="sync-panel">
+            <div class="sync-row">
+              <div class="sync-row-text">
+                <div class="sync-title">Import from Google Chrome</div>
+                <div class="sync-sub">One-time migration from your installed Chrome profile. Rattle Chrome reads snapshot copies only — your Chrome profile, passwords and cookies are never modified or copied directly.</div>
+              </div>
+            </div>
+            <div class="import-options">
+              <label><input type="checkbox" id="impBookmarks" checked> Bookmarks (including folders)</label>
+              <label><input type="checkbox" id="impHistory" checked> History</label>
+              <label><input type="checkbox" id="impReadingList" checked> Reading list (when Chrome stores it locally)</label>
+              <label><input type="checkbox" id="impPreferences" checked> Settings (homepage, search engine, startup, home button)</label>
+              <label><input type="checkbox" id="impExtensions" checked> Extensions</label>
+              <label><input type="checkbox" id="impPasswords"> Passwords — decrypts locally with your Windows account and saves them to the Rattle password vault. Leave off unless you specifically want this.</label>
+            </div>
+            <div class="sync-folder-row">
+              <button id="chromeImportBtn" class="btn primary" type="button">Import from Chrome</button>
+            </div>
+            <div class="sync-notice" id="chromeImportResult" role="status" hidden></div>
           </div>
           <div class="sync-notice" id="syncNotice" role="status" hidden></div>
         </div>

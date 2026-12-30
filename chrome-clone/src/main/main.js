@@ -4027,6 +4027,7 @@ async function syncChromeProfileNow(options = {}) {
         loadExtension: syncExtensionRuntime.loadExtension,
         removeExtension: syncExtensionRuntime.removeExtension,
         isChromeRunning: isChromeWindowOpen,
+        writeToChrome: store.settings.chromeSyncWriteEnabled === true,
       });
       const pendingChanged = Boolean(result.pendingChromeWrite) !== Boolean(chromeSyncState.pendingChromeWrite);
       const bookmarksTotal = Array.isArray(store.data.bookmarks) ? store.data.bookmarks.length : 0;
@@ -8744,6 +8745,60 @@ class BrowserWindowController {
         const result = await syncChromeProfileNow({ showProgress: true });
         if (!result) actionError = (chromeSyncState && chromeSyncState.error) || 'Could not read your Chrome profile.';
         else actionResult = { summary: chromeSyncState.lastResult || 'Chrome profile checked', warnings: result.warnings || [] };
+        break;
+      }
+      case 'chrome.import': {
+        // One-shot, user-requested migration from the installed Chrome.
+        // Reads snapshot copies only; Chrome's profile is never modified.
+        // Passwords require the separate consent flag from the dialog and
+        // go straight into the vault (never through the renderer/logs).
+        try {
+          if (this.incognito) throw new Error('Import from Chrome is not available in an Incognito window.');
+          const include = (payload && payload.include) || {};
+          const result = await getChromeImportTools().importFromChrome({
+            store,
+            userDataDir: app.getPath('userData'),
+            loadExtension: syncExtensionRuntime.loadExtension,
+            include,
+            passwordConsent: Boolean(payload && payload.consentPasswords),
+            applySettings: (patch) => this.updateSettings(patch),
+            deliverPasswords: (entries) => {
+              for (const entry of entries) {
+                try { passwordVault.add({ origin: entry.origin, username: entry.username, password: entry.password }); }
+                catch { /* invalid vault entries are skipped */ }
+              }
+            },
+          });
+          if (rattleRunning()) {
+            const pending = [];
+            for (const b of result.bookmarkEntries || []) pending.push(browserCore.addBookmark(b.url, b.title));
+            for (const h of result.historyEntries || []) pending.push(browserCore.seedHistory(h.url, h.title, h.visitCount));
+            if (pending.length) await Promise.allSettled(pending);
+          }
+          const parts = [];
+          if (include.bookmarks !== false) parts.push(`${result.bookmarksAdded} bookmark${result.bookmarksAdded === 1 ? '' : 's'} added`);
+          if (include.history !== false) parts.push(`${result.historyAdded} history entr${result.historyAdded === 1 ? 'y' : 'ies'} added`);
+          if (include.readingList !== false && result.readingListAdded) parts.push(`${result.readingListAdded} reading-list item${result.readingListAdded === 1 ? '' : 's'}`);
+          if (result.preferencesApplied.length) parts.push(`settings: ${result.preferencesApplied.join(', ')}`);
+          if (include.extensions !== false) parts.push(`${result.extensionsAdded} extension${result.extensionsAdded === 1 ? '' : 's'} added`);
+          if (result.passwordsDelivered) parts.push(`${result.passwordsDelivered} password${result.passwordsDelivered === 1 ? '' : 's'} saved to your vault`);
+          actionResult = {
+            summary: parts.length ? `Import complete: ${parts.join('; ')}.` : 'Import complete: nothing new was found.',
+            bookmarksAdded: result.bookmarksAdded,
+            historyAdded: result.historyAdded,
+            historyUpdated: result.historyUpdated,
+            readingListAdded: result.readingListAdded,
+            preferencesApplied: result.preferencesApplied,
+            preferencesSkipped: result.preferencesSkipped,
+            extensionsAdded: result.extensionsAdded,
+            passwordsDelivered: result.passwordsDelivered,
+            passwordsSkipped: result.passwordsSkipped,
+            passwordsNote: result.passwordsNote || '',
+            warnings: result.warnings || [],
+          };
+        } catch (error) {
+          actionError = error && error.message ? error.message : 'Import from Chrome failed.';
+        }
         break;
       }
       case 'extensions.options': {

@@ -617,6 +617,10 @@ async function syncChromeProfile({
   loadExtension = async () => null,
   removeExtension = async () => {},
   isChromeRunning = async () => false,
+  // Writing Rattle bookmarks back into the installed Chrome profile is
+  // OFF unless explicitly enabled by the user (settings.chromeSyncWriteEnabled).
+  // Chrome profile files are read-only during sync by default.
+  writeToChrome = false,
   now = Date.now(),
 } = {}) {
   if (!store) throw new Error('Chrome sync requires the profile store.');
@@ -629,6 +633,7 @@ async function syncChromeProfile({
     bookmarksChanged: 0,
     extensionsChanged: false,
     chromeBookmarksWritten: false,
+    chromeWriteDisabled: false,
     pendingChromeWrite: false,
     pendingChromeChanges: 0,
     faviconsChanged: false,
@@ -740,7 +745,13 @@ async function syncChromeProfile({
   }
 
   const chromeNeedsWrite = !bookmarkMapsEqual(desiredChrome, chromeMap);
-  if (chromeNeedsWrite) {
+  if (chromeNeedsWrite && !writeToChrome) {
+    // Read-only mode: never modify the Chrome profile and do not mark the
+    // diff pending (that would retry forever). The base below stays at
+    // Chrome's state so the diff is recomputed honestly next sync.
+    result.chromeWriteDisabled = true;
+    result.pendingChromeChanges = bookmarkMapDiffCount(desiredChrome, chromeMap);
+  } else if (chromeNeedsWrite) {
     const pendingCount = bookmarkMapDiffCount(desiredChrome, chromeMap);
     let running = false;
     try { running = Boolean(await isChromeRunning()); } catch { running = false; }
@@ -765,9 +776,9 @@ async function syncChromeProfile({
   if (initial) {
     if (result.chromeBookmarksWritten) {
       for (const [url, value] of desiredRattle) nextBase[url] = value;
-    } else if (result.pendingChromeWrite) {
+    } else if (result.pendingChromeWrite || result.chromeWriteDisabled) {
       // Base stays at Chrome's current state; Rattle-only additions/edits stay
-      // pending until Chrome's window closes.
+      // pending (or, when write-back is disabled, simply unmirrored).
       for (const [url, value] of chromeMap) nextBase[url] = value;
     } else {
       for (const [url, value] of desiredRattle) nextBase[url] = value;

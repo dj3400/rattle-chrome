@@ -110,6 +110,9 @@ function syncOptions(env, extra = {}) {
     loadExtension: async (dir, id) => { loaded.push({ dir, id }); return { id }; },
     removeExtension: async (id, runtimeId) => { removed.push({ id, runtimeId }); },
     isChromeRunning: async () => false,
+    // These fixtures exercise the opt-in two-way write path explicitly;
+    // production defaults writeToChrome to false (see read-only test below).
+    writeToChrome: true,
     now: 1790000000000,
     loaded,
     removed,
@@ -427,6 +430,28 @@ test('chrome favicons: SQLite import streams relevant rows and preserves icon se
     assert.equal(result['oversize.test'], undefined, 'oversized blobs are skipped before encoding');
   } finally {
     DatabaseSync.prototype.prepare = originalPrepare;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('chrome sync: write-back is off by default and never modifies the Chrome profile', async () => {
+  const root = tempDir('rattle-chrome-sync-');
+  try {
+    const bookmarks = makeChromeBookmarkData({ bar: ['https://example.com/chrome-bar'] });
+    const env = setup(root, { bookmarks });
+    env.store.addBookmark({ url: 'https://example.com/rattle-only', title: 'Rattle Only' });
+    const chromeFile = path.join(env.chromeRoot, 'Default', 'AccountBookmarks');
+    const before = fs.readFileSync(chromeFile, 'utf8');
+    const opts = syncOptions(env, { writeToChrome: false });
+    const result = await chromeSync.syncChromeProfile(opts);
+    assert.equal(result.chromeWriteDisabled, true);
+    assert.equal(result.chromeBookmarksWritten, false);
+    assert.equal(result.pendingChromeWrite, false);
+    // Import direction still works: Rattle gained Chrome's bookmark.
+    assert.ok(env.store.data.bookmarks.some((b) => b.url === 'https://example.com/chrome-bar'));
+    // Chrome's file is byte-identical.
+    assert.equal(fs.readFileSync(chromeFile, 'utf8'), before);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

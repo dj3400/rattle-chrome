@@ -15,8 +15,11 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
 const extensionFiles = require('./extension-files');
 const { createLruCache } = require('./lru-cache');
+const chromeSnapshot = require('./chrome-snapshot');
 
 const ROOT_LABELS = {
   bookmark_bar: 'Bookmarks bar',
@@ -158,15 +161,229 @@ function readBookmarksFile(file) {
   return readBookmarksData(parseJsonFile(file));
 }
 
+// Read a profile JSON file through a snapshot copy so the live Chrome file
+// is never opened (and a half-rewritten file cannot tear the read).
+function readProfileJsonSnapshot(profileDir, fileName) {
+  const snapshot = chromeSnapshot.snapshotProfileFile(profileDir, fileName);
+  if (!snapshot) return null;
+  try {
+    return parseJsonFile(snapshot.file);
+  } finally {
+    chromeSnapshot.removeSnapshot(snapshot);
+  }
+}
+
 function collectChromeBookmarks(profileDir) {
   const byUrl = new Map();
-  const local = readBookmarksFile(path.join(profileDir, 'Bookmarks'));
+  const local = readBookmarksData(readProfileJsonSnapshot(profileDir, 'Bookmarks'));
   for (const entry of local) if (entry.url && !byUrl.has(entry.url)) byUrl.set(entry.url, entry);
   // Chrome's signed-in account bookmarks are stored separately; prefer them
   // for duplicate URLs because that is the synced bookmark set.
-  const account = readBookmarksFile(path.join(profileDir, 'AccountBookmarks'));
+  const account = readBookmarksData(readProfileJsonSnapshot(profileDir, 'AccountBookmarks'));
   for (const entry of account) if (entry.url) byUrl.set(entry.url, entry);
   return [...byUrl.values()];
+}
+
+// ---------- History / reading list / preferences / passwords ----------
+// All collectors below read snapshot copies only; the installed Chrome
+// profile is never opened writable or modified.
+
+const CHROME_EPOCH_OFFSET_MS = 11644473600000n;
+
+function chromeTimeToMs(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  try {
+    const ms = BigInt(raw) / 1000n - CHROME_EPOCH_OFFSET_MS;
+    return ms > 0n ? Number(ms) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function collectChromeHistory(profileDir, { limit = 20000 } = {}) {
+  const snapshot = chromeSnapshot.snapshotProfileFile(profileDir, 'History');
+  if (!snapshot) return [];
+  try {
+    return chromeSnapshot.withReadonlySqlite(snapshot.file, (db) => {
+      // CAST to TEXT: WebKit microsecond timestamps exceed Number.MAX_SAFE_INTEGER
+      // and node:sqlite refuses to materialize them as JS numbers.
+      const rows = db.prepare(
+        'SELECT url, title, visit_count, CAST(last_visit_time AS TEXT) AS lvt FROM urls WHERE last_visit_time > 0 ORDER BY last_visit_time DESC LIMIT ?'
+      ).all(limit);
+      const out = [];
+      for (const row of rows) {
+        const url = String((row && row.url) || '');
+        if (!url || url.length > 4096) continue;
+        out.push({
+          url,
+          title: String(row.title || url).slice(0, 500),
+          visitCount: Math.max(1, Number(row.visit_count) || 1),
+          lastVisitTime: chromeTimeToMs(row.lvt),
+        });
+      }
+      return out;
+    });
+  } finally {
+    chromeSnapshot.removeSnapshot(snapshot);
+  }
+}
+
+// Chrome's desktop reading list has no stable local file format across
+// versions (entries may live only in the account-synced data). We import
+// what a local Bookmarks file exposes under a reading_list root and report
+// zero honestly when the profile stores none locally.
+function collectChromeReadingList(profileDir) {
+  const out = [];
+  for (const fileName of ['Bookmarks', 'AccountBookmarks']) {
+    const parsed = readProfileJsonSnapshot(profileDir, fileName);
+    const node = parsed && parsed.roots && parsed.roots.reading_list;
+    if (node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (child && child.type === 'url' && child.url) {
+          out.push({ url: String(child.url), title: String(child.name || child.url) });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const SEARCH_ENGINE_HOSTS = [
+  ['google', /google\./i],
+  ['bing', /bing\.com/i],
+  ['duckduckgo', /duckduckgo\.com/i],
+  ['yahoo', /search\.yahoo\./i],
+  ['ecosia', /ecosia\.org/i],
+  ['brave', /search\.brave\.com/i],
+];
+
+// Map a subset of Chrome Preferences onto Rattle settings. Unknown or
+// unmappable values are reported as skipped, never guessed.
+function mapChromePreferences(prefs) {
+  const patch = {};
+  const applied = [];
+  const skipped = [];
+  if (!prefs || typeof prefs !== 'object') return { patch, applied, skipped };
+  if (typeof prefs.homepage === 'string' && prefs.homepage.trim() && prefs.homepage_is_newtabpage !== true) {
+    patch.homepage = prefs.homepage.trim();
+    applied.push('homepage');
+  }
+  const template = String((prefs.default_search_provider_data || {}).template_url || '');
+  if (template) {
+    const hit = SEARCH_ENGINE_HOSTS.find(([, re]) => re.test(template));
+    if (hit) { patch.searchEngine = hit[0]; applied.push('search engine'); }
+    else skipped.push('search engine (custom provider not supported here)');
+  }
+  const restore = prefs.session && prefs.session.restore_on_startup;
+  if (restore === 4) { patch.startup = 'continue'; applied.push('startup (restore previous session)'); }
+  else if (restore === 5) {
+    const urls = (Array.isArray(prefs.session.startup_urls) ? prefs.session.startup_urls : [])
+      .map((u) => String(u || '').trim()).filter(Boolean).slice(0, 20);
+    if (urls.length) { patch.startup = 'pages'; patch.startupPages = urls; applied.push('startup (specific pages)'); }
+    else skipped.push('startup pages (none listed)');
+  } else if (restore === 1) {
+    skipped.push('startup (Chrome opens a new tab; matches Rattle default)');
+  }
+  if (prefs.browser && typeof prefs.browser.show_home_button === 'boolean') {
+    patch.showHomeButton = prefs.browser.show_home_button;
+    applied.push('home button visibility');
+  }
+  return { patch, applied, skipped };
+}
+
+function collectChromePreferences(profileDir) {
+  return mapChromePreferences(readProfileJsonSnapshot(profileDir, 'Preferences'));
+}
+
+// ----- Passwords (explicit-consent only; Windows DPAPI + AES-256-GCM) -----
+// Chrome v10/v11 password values are AES-GCM encrypted under a per-install
+// key that Local State stores DPAPI-encrypted for the current Windows user.
+// Decryption runs locally in the user's own context via PowerShell's
+// ProtectedData; the key and plaintext exist only in this process's memory
+// and are handed straight to the vault — never logged, never returned in
+// import results. Chrome's newer app-bound (v20) values cannot be decrypted
+// outside Chrome's privileged path and are counted as skipped.
+
+function dpapiUnprotect(encryptedB64) {
+  return new Promise((resolve, reject) => {
+    if (process.platform !== 'win32') {
+      reject(new Error('Password import is only supported on Windows (DPAPI).'));
+      return;
+    }
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      'Add-Type -AssemblyName System.Security',
+      "$b64=[Console]::In.ReadToEnd().Trim()",
+      '$bytes=[Convert]::FromBase64String($b64)',
+      "[Console]::Out.Write([Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,'CurrentUser')))",
+    ].join('; ');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      { timeout: 20000, windowsHide: true, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        if (error) { reject(new Error(`DPAPI decryption failed: ${String(error.message || error).slice(0, 200)}`)); return; }
+        try { resolve(Buffer.from(String(stdout).trim(), 'base64')); }
+        catch { reject(new Error('DPAPI decryption returned malformed data.')); }
+      }
+    ).stdin.end(encryptedB64);
+  });
+}
+
+function decryptChromePasswordValue(value, key) {
+  if (!value || !value.length) return null;
+  const prefix = value.subarray(0, 3).toString('utf8');
+  if (prefix === 'v20') return null; // app-bound: needs Chrome itself
+  if (prefix === 'v10' || prefix === 'v11') {
+    if (!key || key.length !== 32 || value.length <= 3 + 12 + 16) return null;
+    try {
+      const nonce = value.subarray(3, 15);
+      const tag = value.subarray(value.length - 16);
+      const data = value.subarray(15, value.length - 16);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+  // Very old plaintext values.
+  const text = value.toString('utf8');
+  return /^[^\x00-\x08\x0e-\x1f]+$/.test(text) ? text : null;
+}
+
+async function collectChromePasswords(profileDir, chromeDataDir = defaultChromeUserDataDir(), { unprotect = dpapiUnprotect } = {}) {
+  const result = { entries: [], appBoundSkipped: 0, totalRows: 0 };
+  const localState = readProfileJsonSnapshot(chromeDataDir, 'Local State');
+  const encryptedKey = localState && localState.os_crypt && localState.os_crypt.encrypted_key;
+  if (!encryptedKey) throw new Error('Chrome Local State has no os_crypt key; password import unavailable.');
+  const decoded = Buffer.from(String(encryptedKey), 'base64');
+  const payload = decoded.subarray(0, 5).toString('utf8') === 'DPAPI' ? decoded.subarray(5) : decoded;
+  const key = await unprotect(payload.toString('base64'));
+  try {
+    const snapshot = chromeSnapshot.snapshotProfileFile(profileDir, 'Login Data');
+    if (!snapshot) return result;
+    try {
+      const rows = chromeSnapshot.withReadonlySqlite(snapshot.file, (db) =>
+        db.prepare('SELECT origin_url, username_value, password_value FROM logins').all());
+      for (const row of rows) {
+        result.totalRows += 1;
+        const passwordValue = row.password_value;
+        const buf = Buffer.isBuffer(passwordValue) ? passwordValue : Buffer.from(passwordValue || []);
+        if (buf.subarray(0, 3).toString('utf8') === 'v20') { result.appBoundSkipped += 1; continue; }
+        const password = decryptChromePasswordValue(buf, key);
+        const username = String(row.username_value || '');
+        if (!password) continue;
+        result.entries.push({ origin: String(row.origin_url || ''), username, password });
+      }
+      return result;
+    } finally {
+      chromeSnapshot.removeSnapshot(snapshot);
+    }
+  } finally {
+    if (key && key.fill) try { key.fill(0); } catch { /* best effort */ }
+  }
 }
 
 function resolveExtensionSourceDir(profileDir, setting) {
@@ -254,21 +471,110 @@ async function importFromChrome({
   profiles = null,
   loadExtension = async () => null,
   now = Date.now(),
+  // Category switches. Defaults preserve the historical behaviour
+  // (bookmarks + extensions); passwords stay OFF unless both requested
+  // and explicitly consented to.
+  include = {},
+  passwordConsent = false,
+  deliverPasswords = null,
+  applySettings = null,
 } = {}) {
   if (!store) throw new Error('Chrome import requires the profile store.');
   if (!userDataDir) throw new Error('Chrome import requires the app userData directory.');
+  const want = Object.assign(
+    { bookmarks: true, history: true, readingList: true, preferences: true, extensions: true, passwords: false },
+    include || {}
+  );
   const warnings = [];
   const profileList = Array.isArray(profiles) ? profiles : listChromeProfiles(chromeDataDir);
-  if (profileList.length === 0) {
-    return { profiles: [], bookmarksAdded: 0, extensionsAdded: 0, extensionsSkipped: 0, warnings };
+  const summary = {
+    profiles: profileList.map((profile) => profile.name),
+    bookmarksAdded: 0,
+    bookmarkEntries: [],
+    historyAdded: 0,
+    historyUpdated: 0,
+    historyEntries: [],
+    readingListAdded: 0,
+    preferencesApplied: [],
+    preferencesSkipped: [],
+    extensionsAdded: 0,
+    extensionsSkipped: 0,
+    passwordsDelivered: 0,
+    passwordsSkipped: 0,
+    passwordsNote: '',
+    warnings,
+  };
+  if (profileList.length === 0) return summary;
+
+  if (want.bookmarks) {
+    const bookmarks = [];
+    for (const profile of profileList) {
+      for (const entry of collectChromeBookmarks(profile.dir)) bookmarks.push(entry);
+    }
+    summary.bookmarkEntries = bookmarks;
+    summary.bookmarksAdded = store.importBookmarks(bookmarks);
   }
 
-  const bookmarks = [];
-  for (const profile of profileList) {
-    for (const entry of collectChromeBookmarks(profile.dir)) bookmarks.push(entry);
+  if (want.history && typeof store.importHistory === 'function') {
+    const entries = [];
+    for (const profile of profileList) {
+      try { entries.push(...collectChromeHistory(profile.dir)); }
+      catch (error) { warnings.push(`Chrome history could not be read: ${error.message}`); }
+    }
+    const merged = store.importHistory(entries);
+    summary.historyAdded = merged.added;
+    summary.historyUpdated = merged.updated;
+    summary.historyEntries = merged.entries;
   }
-  const bookmarksAdded = store.importBookmarks(bookmarks);
 
+  if (want.readingList) {
+    for (const profile of profileList) {
+      let entries = [];
+      try { entries = collectChromeReadingList(profile.dir); }
+      catch (error) { warnings.push(`Chrome reading list could not be read: ${error.message}`); continue; }
+      for (const entry of entries) {
+        try { store.addReadingListItem(entry); summary.readingListAdded += 1; }
+        catch { /* invalid/duplicate entries are skipped quietly */ }
+      }
+    }
+  }
+
+  if (want.preferences) {
+    for (const profile of profileList) {
+      try {
+        const mapped = collectChromePreferences(profile.dir);
+        summary.preferencesApplied.push(...mapped.applied);
+        summary.preferencesSkipped.push(...mapped.skipped);
+        if (applySettings && Object.keys(mapped.patch).length) applySettings(mapped.patch);
+      } catch (error) {
+        warnings.push(`Chrome preferences could not be read: ${error.message}`);
+      }
+    }
+  }
+
+  if (want.passwords) {
+    if (passwordConsent !== true || typeof deliverPasswords !== 'function') {
+      summary.passwordsNote = 'Passwords were not imported: explicit consent in the import dialog is required.';
+    } else {
+      for (const profile of profileList) {
+        try {
+          const collected = await collectChromePasswords(profile.dir, chromeDataDir);
+          summary.passwordsSkipped += collected.appBoundSkipped;
+          if (collected.entries.length) {
+            deliverPasswords(collected.entries);
+            summary.passwordsDelivered += collected.entries.length;
+          }
+          if (collected.appBoundSkipped) {
+            warnings.push(`${collected.appBoundSkipped} password(s) use Chrome app-bound encryption and cannot be migrated outside Chrome; export them from Chrome Password Manager instead.`);
+          }
+        } catch (error) {
+          warnings.push(`Chrome passwords could not be imported: ${error.message}`);
+        }
+      }
+    }
+  }
+
+  if (!want.extensions) return summary;
   const extensionEntries = readChromeExtensions(profileList);
   const tombstones = (store.data.syncTombstones && store.data.syncTombstones.extensions) || {};
   const extensionsRoot = path.join(userDataDir, 'extensions');
@@ -319,14 +625,9 @@ async function importFromChrome({
     });
     extensionsAdded += 1;
   }
-
-  return {
-    profiles: profileList.map((profile) => profile.name),
-    bookmarksAdded,
-    extensionsAdded,
-    extensionsSkipped,
-    warnings,
-  };
+  summary.extensionsAdded = extensionsAdded;
+  summary.extensionsSkipped = extensionsSkipped;
+  return summary;
 }
 
 module.exports = {
@@ -337,6 +638,13 @@ module.exports = {
   readBookmarksFile,
   readBookmarksData,
   collectChromeBookmarks,
+  collectChromeHistory,
+  collectChromeReadingList,
+  mapChromePreferences,
+  collectChromePreferences,
+  collectChromePasswords,
+  decryptChromePasswordValue,
+  dpapiUnprotect,
   readChromeExtensionsForProfile,
   readChromeExtensions,
   importFromChrome,
