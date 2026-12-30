@@ -99,7 +99,10 @@ class RattleBrowserCore {
     if (this.process) return;
     const scriptExecutable = /\.(?:js|mjs|cjs)$/i.test(String(this.executable || ''));
     this.process = scriptExecutable
-      ? spawn(process.execPath, [this.executable, 'ipc'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      // Script cores run under the host executable: when that is Electron
+      // (the packaged app) the child must be forced into Node mode or it
+      // would try to open the script as an Electron app instead.
+      ? spawn(process.execPath, [this.executable, 'ipc'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } })
       : spawn(this.executable, ['ipc'], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,

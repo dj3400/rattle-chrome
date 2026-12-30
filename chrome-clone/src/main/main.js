@@ -41,7 +41,7 @@ const { calculateTabDropTarget } = require('../shared/tab-drop');
 const { googleSuggest: requestGoogleSuggest } = require('./google-suggest');
 const { readBoundedResponseBuffer, captureImageDataUrl } = require('./image-utils');
 const { readManifestForShell, extensionIconDataUrl } = require('./extension-shell-metadata');
-const { RattleBrowserCore } = require('./rattle-browser-core');
+const { RattleBrowserCore, TabIdPool } = require('./rattle-browser-core');
 
 // Feature modules that are not needed to open the first window are loaded on
 // first use so startup does not parse/compile ~80 KB of optional code.
@@ -2179,17 +2179,9 @@ const activeDownloadItems = new Map(); // download record id -> Electron Downloa
 const reservedDownloadPaths = new Set(); // save paths handed out this session (guards simultaneous same-name downloads)
 const permissionDecisions = new Map(); // `${partition}|${origin}|${permission}` -> 'allow' | 'deny'
 
-// In-session bookmark/history transitions tracked so the mirror check can
-// verify the Rattle binary's own record of them. The binary tracks an
-// in-session mirror only; the JS store remains the persistence authority.
-const rattleSessionBookmarks = new Map(); // url -> true | false (existence state)
-const rattleSessionHistory = new Map(); // url -> true (recorded in this session)
-
-function _recordInSessionTransition(kind, url, added) {
-  if (!url) return;
-  const set = kind === 'bookmark' ? rattleSessionBookmarks : rattleSessionHistory;
-  set.set(url, Boolean(added));
-}
+// Bookmark/history ownership lives in the Rattle browser-slice core: the
+// JS store is its persisted projection (see the tripwire below and the
+// Rattle-first mutation paths). No parallel mirror state is kept here.
 // Hosts the user explicitly continued past a certificate warning this session
 // (Chrome's "Proceed to site (unsafe)" behavior). Kept in memory only.
 const certificateBypassHosts = new Set();
@@ -2246,107 +2238,56 @@ function findControllerAndTabForFrame(frame) {
   return { controller: null, tab: null };
 }
 
-// ----- Rattle mirror read-back -----
-
-// Debounced read-back: after a state transition the main process asks the
-// Rattle-compiled browser-slice binary for its tracked state and compares it
-// against the JS state. The Rattle binary is the in-session mirror; JS remains
-// the runtime authority. A mismatch is logged loudly but never blocks the UI.
-function scheduleRattleMirrorCheck(controller) {
-  if (!browserCore || !browserCore.isRunning() || !controller) return;
-  if (controller._rattleMirrorCheckTimer) clearTimeout(controller._rattleMirrorCheckTimer);
-  controller._rattleMirrorCheckTimer = setTimeout(() => {
-    controller._rattleMirrorCheckTimer = null;
-    verifyRattleMirror(controller).catch(() => { /* never blocks the UI */ });
+// ----- Rattle tripwire -----
+// The core owns tab/bookmark/history state and JS applies its replies, so
+// there is no mirror left to read back. What remains is a cheap tripwire:
+// after state changes, compare COUNTS (tabs / bookmarks / history entries)
+// between the core and the persisted projection. Any divergence means a
+// mutation path bypassed the core — warn loudly (deduped per signature).
+// This never fixes anything up; it only trips when ownership is violated.
+let tripwireTimer = null;
+let lastTripwireSignature = '';
+function scheduleRattleTripwire() {
+  if (!browserCore || !browserCore.isRunning()) return;
+  if (tripwireTimer) clearTimeout(tripwireTimer);
+  tripwireTimer = setTimeout(() => {
+    tripwireTimer = null;
+    rattleTripwire().catch(() => {});
   }, 250);
 }
 
-async function verifyRattleMirror(controller) {
-  if (!browserCore || !browserCore.isRunning() || !controller) return;
-  const raw = await browserCore.state();
-  const parsed = browserCore.parseState(raw);
-  const active = typeof controller.activeTab === 'function' ? controller.activeTab() : null;
-  // The Rattle binary is a single shared in-session mirror across all windows,
-  // so the expected tab count is the sum across controllers. The active-tab
-  // comparison is only meaningful in the single-window case: with multiple
-  // windows the binary tracks whichever window activated last.
-  const jsTabs = [...controllers].reduce((sum, c) => sum + (c.tabs ? c.tabs.size : 0), 0);
+async function rattleTripwire() {
+  if (!browserCore || !browserCore.isRunning()) return;
   const mismatches = [];
-  if (parsed.tabs !== jsTabs) mismatches.push(`tabs rattle=${parsed.tabs} js=${jsTabs}`);
-  if (controllers.size === 1) {
-    const jsActiveId = active && active.id ? Number(String(active.id).replace(/^t/, '')) : null;
-    if (jsActiveId != null && parsed.active != null && parsed.active !== jsActiveId) {
-      mismatches.push(`active rattle=${parsed.active} js=${active ? active.id : 'none'}`);
+  try {
+    const parsed = browserCore.parseState(await browserCore.state());
+    let jsTabs = 0;
+    for (const controller of controllers) jsTabs += controller.tabs ? controller.tabs.size : 0;
+    if (parsed && parsed.tabs !== jsTabs) mismatches.push(`tabs rattle=${parsed.tabs} js=${jsTabs}`);
+  } catch { /* transient: next mutation re-checks */ }
+  try {
+    const coreBookmarks = Number(await browserCore.bookmarkCount());
+    const jsBookmarks = store && store.data && Array.isArray(store.data.bookmarks) ? store.data.bookmarks.length : null;
+    if (jsBookmarks != null && coreBookmarks !== jsBookmarks) mismatches.push(`bookmarks rattle=${coreBookmarks} js=${jsBookmarks}`);
+  } catch { /* transient */ }
+  try {
+    const jsHistory = store && store.data && Array.isArray(store.data.history) ? store.data.history : null;
+    // The persisted projection caps at 5000 entries (oldest evicted); the
+    // core set is uncapped, so counts legitimately diverge at the cap.
+    if (jsHistory && jsHistory.length < 5000) {
+      const coreHistory = Number(await browserCore.historyCount());
+      if (coreHistory !== jsHistory.length) mismatches.push(`history rattle=${coreHistory} js=${jsHistory.length}`);
     }
-    // Per-tab navigation state is compared against the binary's own record of
-    // every tab in the window — the binary is the in-session mirror for
-    // navigation, so a divergence here is a real drift between the two
-    // authorities. The active tab is verified first; background tabs follow.
-    if (!mismatches.length && controller && controller.tabs) {
-      const tabList = [...controller.tabs.values()];
-      const activeFirst = [...tabList].sort((a, b) => (a === active ? -1 : b === active ? 1 : 0));
-      for (const tab of activeFirst) {
-        if (!tab) continue;
-        const tabId = Number(String(tab.id).replace(/^t/, ''));
-        if (!Number.isFinite(tabId)) continue;
-        try {
-          const navRaw = await browserCore.tabState(tabId);
-          const nav = browserCore.parseTabState(navRaw);
-          if (!nav) {
-            mismatches.push(`tab_state missing for tab ${tab.id}`);
-            continue;
-          }
-          if (process.env.RATTLE_DEBUG_MIRROR) console.log('[mirror-debug] tab=', tab.id, 'nav=', JSON.stringify(nav), 'jsLoading=', tab.isLoading, 'jsCanBack=', tab.canGoBack, 'jsCanForward=', tab.canGoForward);
-          if (nav.canBack !== Boolean(tab.canGoBack)) {
-            mismatches.push(`canBack rattle=${nav.canBack} js=${Boolean(tab.canGoBack)} (tab ${tab.id})`);
-          }
-          if (nav.canForward !== Boolean(tab.canGoForward)) {
-            mismatches.push(`canForward rattle=${nav.canForward} js=${Boolean(tab.canGoForward)} (tab ${tab.id})`);
-          }
-          if (nav.loading !== Boolean(tab.isLoading)) {
-            mismatches.push(`loading rattle=${nav.loading} js=${Boolean(tab.isLoading)} (tab ${tab.id})`);
-          }
-        } catch (error) {
-          console.warn('[core] tab_state check failed:', error.message);
-        }
-      }
-    }
-  }
-  // In-session bookmark/history transitions recorded by the JS are verified
-  // against the binary's own record of them. The binary is the in-session
-  // mirror; the store persists across sessions, so only in-session URLs are
-  // checked here.
-  if (process.env.RATTLE_DEBUG_MIRROR) {
-    console.log('[mirror-debug] bookmarks tracked=', rattleSessionBookmarks.size, 'history tracked=', rattleSessionHistory.size);
-  }
-  if (rattleSessionBookmarks.size) {
-    for (const [url, exists] of rattleSessionBookmarks) {
-      try {
-        const raw = await browserCore.hasBookmark(url);
-        const binaryHas = String(raw).trim().toLowerCase() === 'true';
-        if (binaryHas !== exists) {
-          mismatches.push(`bookmark rattle=${binaryHas} js=${exists} (${url})`);
-        }
-      } catch (error) {
-        console.warn('[core] bookmark check failed:', error.message);
-      }
-    }
-  }
-  if (rattleSessionHistory.size) {
-    for (const url of rattleSessionHistory.keys()) {
-      try {
-        const raw = await browserCore.hasHistory(url);
-        if (String(raw).trim().toLowerCase() !== 'true') {
-          mismatches.push(`history rattle=false js=true (${url})`);
-        }
-      } catch (error) {
-        console.warn('[core] history check failed:', error.message);
-      }
-    }
-  }
+  } catch { /* transient */ }
+  const signature = mismatches.join('; ');
   if (mismatches.length) {
-    console.warn('[core] Rattle mirror mismatch —', mismatches.join('; '));
+    if (signature !== lastTripwireSignature) {
+      console.warn('[core] Rattle tripwire — core/projection divergence:', signature);
+    }
+  } else if (process.env.RATTLE_DEBUG_MIRROR) {
+    console.log('[mirror-debug] tripwire ok');
   }
+  lastTripwireSignature = signature;
 }
 
 function settlePermissionRequest(req, allow) {
@@ -2642,11 +2583,13 @@ function getCoreExecutable() {
 }
 
 function getBrowserCoreExecutable() {
-  // The Rattle-compiled browser-slice binary tracks a parallel in-session
-  // mirror of Tab/Browser and bookmark state transitions. It is preferred
-  // over the JS tab/navigation logic; JS remains the runtime authority for
-  // rendering and persistence until the migration is complete.
+  // The Rattle-compiled browser-slice binary is the authority for tab
+  // identity/existence, per-window activation, navigation stacks, titles,
+  // and the bookmark/history sets. JS consumes its replies and renders.
+  // RATTLE_BROWSER_CORE_PATH overrides the search (tests use it to inject a
+  // scripted fake core, proving the app depends on core replies).
   const candidates = [];
+  if (process.env.RATTLE_BROWSER_CORE_PATH) candidates.push(process.env.RATTLE_BROWSER_CORE_PATH);
   if (app.isPackaged) {
     candidates.push(path.join(process.resourcesPath, 'browser_slice.exe'));
   }
@@ -2664,11 +2607,48 @@ function getBrowserCoreExecutable() {
 
 let coreExecutable = null;
 let browserCore = null;
-// Tab ids are unique across all windows in the session: the Rattle browser-slice
-// binary tracks a single shared in-session mirror, so per-window ids (t1, t2, ...)
-// would collide and make the mirror ambiguous. Ids are never persisted — session
-// restore recreates tabs with fresh ids — so a global counter is safe.
-let nextTabId = 0;
+// Tab identity is owned by the Rattle browser-slice core: ids are allocated
+// by the binary (alloc_ids) into a pre-reserved pool so synchronous callers
+// can mint an id without awaiting IPC. The pool is attached and refilled at
+// startup (awaited) and topped up in the background. If the core is absent
+// the pool stays empty and ids fall back to a JS counter offset far above
+// any core-allocated range — loudly, so a degraded session is visible.
+// Ids are never persisted; session restore recreates tabs with fresh ids.
+const tabIdPool = new TabIdPool(null);
+let fallbackTabId = 1000000000;
+let fallbackTabIdWarned = false;
+function allocTabId() {
+  const pooled = tabIdPool.alloc();
+  if (pooled != null && Number.isFinite(pooled)) {
+    if (tabIdPool.available() < 64) tabIdPool.refill(256).catch(() => {});
+    return `t${pooled}`;
+  }
+  if (!fallbackTabIdWarned) {
+    fallbackTabIdWarned = true;
+    console.warn('[core] RATTLE UNAVAILABLE: tab id pool empty — JS fallback ids in use (offset 1e9). Tab identity is NOT core-allocated in this session.');
+  }
+  fallbackTabId += 1;
+  return `t${fallbackTabId}`;
+}
+function rattleNumericTabId(tabOrId) {
+  const raw = typeof tabOrId === 'string' ? tabOrId : (tabOrId && tabOrId.id);
+  const n = Number(String(raw || '').replace(/^t/, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+function rattleRunning() {
+  return Boolean(browserCore && browserCore.isRunning());
+}
+function rattleSetTitle(tab, title) {
+  const nid = rattleNumericTabId(tab);
+  if (rattleRunning() && nid != null) browserCore.setTitle(nid, title).catch(() => {});
+}
+// Back/forward traversals must move the core index, not push. The flag is
+// consumed by the did-start-navigation relay; the timeout clears it if the
+// traversal never materializes (Chromium refused the navigation).
+function rattleExpectBackForward(tab) {
+  tab._rattleExpectBackForward = true;
+  setTimeout(() => { if (tab && tab._rattleExpectBackForward) tab._rattleExpectBackForward = false; }, 1000);
+}
 const coreMismatchInputs = new Set();
 const coreResolveCache = new Map(); // bounded cache of resolved inputs (including failures)
 const coreVerifyInFlight = new Set();
@@ -5041,6 +5021,9 @@ class BrowserWindowController {
     });
 
     controllers.add(this);
+    // The core owns window membership: register this window before any tab
+    // is created in it so create_tab lands in the right window.
+    if (rattleRunning()) browserCore.windowNew(this.id).catch(() => {});
     controllerByShell.set(this.win.webContents.id, this);
     controllerByWindow.set(this.win.id, this);
 
@@ -5089,6 +5072,8 @@ class BrowserWindowController {
       cancelPermissionRequests((req) => req.controller === this);
       cancelDangerousDownloads((req) => req.controller === this);
       controllers.delete(this);
+      // The core cascades: closing the window drops its tabs from core state.
+      if (rattleRunning()) browserCore.windowClose(this.id).catch(() => {});
       controllerByShell.delete(this.shellWebContentsId);
       controllerByWindow.delete(this.win.id);
       for (const timer of [this._sessionTimer, this._notifyTimer, this._omniboxReclaimTimer]) {
@@ -5554,20 +5539,50 @@ class BrowserWindowController {
     return this.activeTabId ? this.tabs.get(this.activeTabId) || null : null;
   }
 
-  // Send a tab/navigation/bookmark state transition to the Rattle-compiled
-  // browser-slice binary. The Rattle binary tracks a parallel in-session
-  // mirror of the state; the JS tab/navigation/bookmark logic remains as the
-  // runtime authority. Fire-and-forget: failures are
-  // logged but never block the UI. Newlines are stripped so a title containing
-  // a line break can never split the line-delimited IPC protocol.
-  _trackInRattle(command) {
-    if (!browserCore || !browserCore.isRunning()) return;
-    const safe = String(command).replace(/[\r\n]+/g, ' ').trim();
-    if (!safe) return;
-    try {
-      browserCore.send(safe).catch(() => { /* logged by the class */ });
-    } catch { /* ignore */ }
-    scheduleRattleMirrorCheck(this);
+  // ----- Rattle core consumption -----
+  // The Rattle browser-slice binary owns tab/navigation/bookmark/history
+  // state. JS issues commands and applies the state-line replies; JS keeps
+  // only adapter state (views, geometry, zoom, find, mute, ...). Replies
+  // resolve FIFO against the writes that produced them.
+
+  _applyRattleTabState(tab, st) {
+    if (!st || !tab || !this.tabs.has(tab.id)) return;
+    let changed = false;
+    if (tab.canGoBack !== st.canBack) { tab.canGoBack = st.canBack; changed = true; }
+    if (tab.canGoForward !== st.canForward) { tab.canGoForward = st.canForward; changed = true; }
+    if (tab.isLoading !== st.loading) { tab.isLoading = st.loading; changed = true; }
+    if (changed) {
+      this.notifyState();
+      this._refreshRattleHistory(tab);
+    }
+  }
+
+  _refreshRattleHistory(tab) {
+    const nid = rattleNumericTabId(tab);
+    if (!rattleRunning() || nid == null) return;
+    browserCore.tabHistory(nid).then((h) => {
+      if (!h || !this.tabs.has(tab.id)) return;
+      tab._rattleHistory = h;
+      tab._rattleCurrentUrl = h.urls[h.index] != null ? h.urls[h.index] : null;
+    }).catch(() => {});
+  }
+
+  // Single navigation relay: every main-frame navigation Chromium reports
+  // is pushed into the core stack exactly once. A same-URL repeat (reload)
+  // replaces instead of pushing a duplicate entry.
+  _rattleRelayNavigate(tab, url) {
+    const nid = rattleNumericTabId(tab);
+    if (!rattleRunning() || nid == null || !url) return;
+    const request = tab._rattleCurrentUrl === url
+      ? browserCore.replaceUrl(nid, url)
+      : browserCore.navigate(nid, url);
+    request.then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+  }
+
+  _rattleRelayReplace(tab, url) {
+    const nid = rattleNumericTabId(tab);
+    if (!rattleRunning() || nid == null || !url) return;
+    browserCore.replaceUrl(nid, url).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
   }
 
   tabAt(index) {
@@ -5597,7 +5612,7 @@ class BrowserWindowController {
       blockAudibleAutoplay = false,
     } = options;
 
-    const id = `t${++nextTabId}`;
+    const id = allocTabId();
     const target = normalizeForLoad(url);
     if (!fromSession && !this.incognito && /^https?:\/\//i.test(target)) preconnectForUrl(target);
     // Restored tabs are lazy/discarded, so the page never fires
@@ -5639,7 +5654,20 @@ class BrowserWindowController {
     };
 
     this.tabs.set(id, tab);
-    this._trackInRattle(`create ${id.replace(/^t/, '')} ${tab.title || 'Tab'}`);
+    // The core owns tab existence: registering with it mints the record the
+    // rest of the session operates on. Restored stacks (session restore,
+    // detach/transfer, reopen-closed) are seeded whole so the core owns
+    // back/forward for the tab from the start.
+    const rattleId = rattleNumericTabId(tab);
+    if (rattleRunning() && rattleId != null) {
+      const created = browserCore.createTab(rattleId, this.id, tab.title || 'Tab');
+      if (tab.discardedHistory && tab.discardedHistory.entries && tab.discardedHistory.entries.length) {
+        browserCore.seedTabHistory(rattleId, tab.discardedHistory.entries.map((e) => e.url), tab.discardedHistory.index)
+          .then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+      } else {
+        created.then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+      }
+    }
 
     let insertAt = index;
     if (insertAt == null || insertAt < 0 || insertAt > this.tabOrder.length) {
@@ -5647,6 +5675,11 @@ class BrowserWindowController {
     }
     if (pinned) insertAt = Math.max(0, Math.min(insertAt, this.pinnedCount()));
     this.tabOrder.splice(insertAt, 0, id);
+    if (rattleRunning() && rattleId != null && insertAt < this.tabOrder.length - 1) {
+      // The core appends on create; tell it the real position when the tab
+      // landed anywhere but the end of its window (pinned front, index).
+      browserCore.moveTab(rattleId, insertAt).catch(() => {});
+    }
 
     if (!fromSession) {
       this.ensureTabView(tab, { initialLoad: true });
@@ -5770,9 +5803,9 @@ class BrowserWindowController {
     try { wc.setZoomFactor(savedZoom); } catch { /* ignore */ }
     const startLoad = () => {
       if (!this.tabs.has(tab.id) || tab.wc !== wc || wc.isDestroyed() || tab.navToken !== token) return;
-      // The Rattle mirror must see the initial load too, or its loading state
-      // stays false while the JS tab reports isLoading.
-      this._trackInRattle(`navigate ${String(tab.id).replace(/^t/, '')} ${target}`);
+      // No direct core send here: restored stacks were seeded into the core
+      // at createTab time, and fresh loads are relayed by
+      // did-start-navigation exactly once.
       // Restore back/forward history when a discarded tab is woken up. Only the
       // lightweight URL/title entries are kept; pageState blobs are dropped so a
       // sleeping tab holds almost no memory.
@@ -6046,7 +6079,10 @@ class BrowserWindowController {
   activateTab(id, options = {}) {
     const tab = this.tabs.get(id);
     if (!tab) return;
-    this._trackInRattle(`activate ${id.replace(/^t/, '')}`);
+    const rattleId = rattleNumericTabId(tab);
+    if (rattleRunning() && rattleId != null) {
+      browserCore.activateTab(rattleId).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+    }
     // Leaving the tab that is currently in HTML fullscreen (for example via a
     // keyboard shortcut) exits fullscreen first so the new tab gets the normal
     // Chrome layout back.
@@ -6130,7 +6166,14 @@ class BrowserWindowController {
     const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
-    this._trackInRattle(`close ${String(id).replace(/^t/, '')}`);
+    // The core owns successor selection: its close reply names the tab to
+    // activate (null for a background close). JS applies that decision
+    // below; the JS-computed successor is only a degraded/desync fallback.
+    let rattleClosePromise = null;
+    const rattleCloseId = rattleNumericTabId(id);
+    if (rattleRunning() && rattleCloseId != null) {
+      rattleClosePromise = browserCore.closeTab(rattleCloseId).catch(() => null);
+    }
     this.pruneEmptyGroups();
     removeExtensionTabMapping(tab);
     extensionInsertedCss.delete(extTabId);
@@ -6161,8 +6204,22 @@ class BrowserWindowController {
       return;
     }
     if (wasActive) {
-      const nextId = this.tabOrder[Math.min(index, this.tabOrder.length - 1)];
-      this.activateTab(nextId, { focusOmnibox: false });
+      const jsSuccessorId = this.tabOrder[Math.min(index, this.tabOrder.length - 1)];
+      if (rattleClosePromise) {
+        rattleClosePromise.then((res) => {
+          if (!controllers.has(this) || this.activeTabId) return;
+          if (res && res.removed && res.successor != null) {
+            const succ = this.tabs.get(`t${res.successor}`);
+            this.activateTab((succ || this.tabs.get(jsSuccessorId) || {}).id || jsSuccessorId, { focusOmnibox: false });
+          } else if (this.tabs.has(jsSuccessorId)) {
+            console.warn('[core] Rattle close successor missing for tab', id, '— using JS successor');
+            this.activateTab(jsSuccessorId, { focusOmnibox: false });
+          }
+        }).catch(() => {});
+        this.notifyState();
+      } else {
+        this.activateTab(jsSuccessorId, { focusOmnibox: false });
+      }
     } else {
       this.notifyState();
     }
@@ -6183,6 +6240,8 @@ class BrowserWindowController {
     this.scheduleSessionSave();
     this.notifyState();
     if (from !== target) {
+      const nid = rattleNumericTabId(id);
+      if (rattleRunning() && nid != null) browserCore.moveTab(nid, target).catch(() => {});
       try {
         broadcastExtensionEvent('tabs.onMoved', {
           tabId: getExtensionTabId(this, tab),
@@ -6306,6 +6365,17 @@ class BrowserWindowController {
     const insertAt = rest.findIndex((id) => this.tabOrder.indexOf(id) >= first);
     rest.splice(insertAt < 0 ? rest.length : insertAt, 0, ...members);
     this.tabOrder = rest;
+    // Sync the gather into the core: members whose position changed get a
+    // move_tab to their final index (ascending, so sequential single-tab
+    // moves converge on the JS order).
+    if (rattleRunning()) {
+      for (let pos = 0; pos < rest.length; pos += 1) {
+        const memberId = rest[pos];
+        if (!members.includes(memberId)) continue;
+        const nid = rattleNumericTabId(memberId);
+        if (nid != null) browserCore.moveTab(nid, pos).catch(() => {});
+      }
+    }
   }
 
   pruneEmptyGroups() {
@@ -6413,7 +6483,12 @@ class BrowserWindowController {
     const extTabId = getExtensionTabId(this, tab);
     this.tabOrder = this.tabOrder.filter((tabId) => tabId !== id);
     this.tabs.delete(id);
-    this._trackInRattle(`close ${String(id).replace(/^t/, '')}`);
+    // Silent closes are teardown paths whose callers pick the next active
+    // tab explicitly; the core still owns the removal itself.
+    const rattleCloseId = rattleNumericTabId(id);
+    if (rattleRunning() && rattleCloseId != null) {
+      browserCore.closeTab(rattleCloseId).catch(() => {});
+    }
     this.pruneEmptyGroups();
     removeExtensionTabMapping(tab);
     extensionInsertedCss.delete(extTabId);
@@ -6500,9 +6575,7 @@ class BrowserWindowController {
     const wc = tab.wc;
     const loadTarget = () => {
       if (!this.tabs.has(tab.id) || tab.wc !== wc || tab.navToken !== token || wc.isDestroyed()) return;
-      // Track the actual load — the Rattle mirror must see it, or its loading
-      // state stays false while the JS tab reports isLoading.
-      this._trackInRattle(`navigate ${String(tab.id).replace(/^t/, '')} ${target}`);
+      // The load itself is relayed into the core by did-start-navigation.
       try {
         const pending = wc.loadURL(target);
         if (pending && typeof pending.catch === 'function') pending.catch(() => { /* did-fail-load handles it */ });
@@ -6533,10 +6606,11 @@ class BrowserWindowController {
     tab.actualUrl = warningUrl;
     tab.url = unsafeUrl;
     tab.title = 'Security warning';
+    rattleSetTitle(tab, tab.title);
     tab.isLoading = true;
     this.notifyState();
     if (tab.wc) {
-      this._trackInRattle(`navigate ${String(tab.id).replace(/^t/, '')} ${warningUrl}`);
+      // The warning-page navigation is relayed by did-start-navigation.
       try {
         tab.wc.loadURL(warningUrl).catch(() => {
           if (this.tabs.has(tab.id)) {
@@ -6568,8 +6642,12 @@ class BrowserWindowController {
     const tab = this.activeTab();
     if (tab && tab.wc && tab.canGoBack) {
       bumpTabNavToken(tab);
+      rattleExpectBackForward(tab);
       tab.wc.navigationHistory.goBack();
-      this._trackInRattle(`go_back ${String(tab.id).replace(/^t/, '')}`);
+      const nid = rattleNumericTabId(tab);
+      if (rattleRunning() && nid != null) {
+        browserCore.goBack(nid).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+      }
     }
   }
 
@@ -6577,8 +6655,12 @@ class BrowserWindowController {
     const tab = this.activeTab();
     if (tab && tab.wc && tab.canGoForward) {
       bumpTabNavToken(tab);
+      rattleExpectBackForward(tab);
       tab.wc.navigationHistory.goForward();
-      this._trackInRattle(`go_forward ${String(tab.id).replace(/^t/, '')}`);
+      const nid = rattleNumericTabId(tab);
+      if (rattleRunning() && nid != null) {
+        browserCore.goForward(nid).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+      }
     }
   }
 
@@ -6611,11 +6693,21 @@ class BrowserWindowController {
   }
 
   syncNav(tab) {
-    if (!tab || !tab.wc) {
-      if (tab) {
-        tab.canGoBack = false;
-        tab.canGoForward = false;
+    if (!tab) return;
+    if (rattleRunning()) {
+      // The core's stack is authoritative for back/forward availability;
+      // Chromium is read only when the core is unavailable (degraded mode).
+      const nid = rattleNumericTabId(tab);
+      if (nid != null) {
+        browserCore.tabStateParsed(nid)
+          .then((st) => this._applyRattleTabState(tab, st))
+          .catch(() => {});
+        return;
       }
+    }
+    if (!tab.wc) {
+      tab.canGoBack = false;
+      tab.canGoForward = false;
       return;
     }
     try {
@@ -6637,25 +6729,45 @@ class BrowserWindowController {
     if (!tab) return;
     const url = tab.error ? tab.error.url : tab.actualUrl;
     if (!/^(https?:|file:)/i.test(url)) return;
-    const existing = store.findBookmark(url);
-    if (existing) {
-      store.removeBookmark(existing.id);
-      this._trackInRattle(`bookmark_remove ${url}`);
-      _recordInSessionTransition('bookmark', url, false);
-    } else {
+    const finishToggle = () => { this.notifyState(); broadcastInternalData(); };
+    const bookmarkTitle = () => {
       let title = tab.title && tab.title !== url ? tab.title : hostOf(url);
       try {
         const pasted = title;
         title = (pasted || '').trim() || hostOf(url);
       } catch { /* ignore */ }
-      store.addBookmark({ url, title });
-      this._trackInRattle(`bookmark_add ${url} ${title}`.trimEnd());
-      _recordInSessionTransition('bookmark', url, true);
-      if (!this.incognito) ensureSiteFavicon(url);
-      this.sendToShell({ type: 'ui:toast', text: 'Bookmark added' });
+      return title;
+    };
+    const legacyToggle = () => {
+      const existing = store.findBookmark(url);
+      if (existing) {
+        store.removeBookmark(existing.id);
+      } else {
+        store.addBookmark({ url, title: bookmarkTitle() });
+        if (!this.incognito) ensureSiteFavicon(url);
+        this.sendToShell({ type: 'ui:toast', text: 'Bookmark added' });
+      }
+      finishToggle();
+    };
+    if (rattleRunning()) {
+      // The core decides membership; the store is updated from its answer.
+      browserCore.removeBookmark(url).then(async (res) => {
+        if (res === 'ok') {
+          const existing = store.findBookmark(url);
+          if (existing) store.removeBookmark(existing.id);
+          finishToggle();
+        } else {
+          const title = bookmarkTitle();
+          try { await browserCore.addBookmark(url, title); } catch { /* projection still updated below */ }
+          store.addBookmark({ url, title });
+          if (!this.incognito) ensureSiteFavicon(url);
+          this.sendToShell({ type: 'ui:toast', text: 'Bookmark added' });
+          finishToggle();
+        }
+      }).catch(() => legacyToggle());
+      return;
     }
-    this.notifyState();
-    broadcastInternalData();
+    legacyToggle();
   }
 
   addActiveTabToReadingList() {
@@ -6672,22 +6784,38 @@ class BrowserWindowController {
   }
 
   bookmarkAllTabs() {
+    const pending = [];
     let count = 0;
+    const finish = () => {
+      this.notifyState();
+      broadcastInternalData();
+      this.sendToShell({ type: 'ui:toast', text: count ? `${count} tab${count === 1 ? '' : 's'} bookmarked` : 'All tabs already bookmarked' });
+    };
     for (const id of this.tabOrder) {
       const tab = this.tabs.get(id);
       if (!tab) continue;
       const url = tab.error ? tab.error.url : tab.actualUrl;
-      if (/^https?:\/\//i.test(url) && !store.findBookmark(url)) {
-        store.addBookmark({ url, title: tab.title || hostOf(url) });
-        this._trackInRattle(`bookmark_add ${url} ${tab.title || hostOf(url)}`.trimEnd());
-        _recordInSessionTransition('bookmark', url, true);
+      if (!/^https?:\/\//i.test(url)) continue;
+      const title = tab.title || hostOf(url);
+      if (rattleRunning()) {
+        // Core-first: only core-confirmed adds enter the projection/count.
+        pending.push(browserCore.addBookmark(url, title).then((res) => {
+          if (res === 'ok') {
+            store.addBookmark({ url, title });
+            if (!this.incognito) ensureSiteFavicon(url);
+            count += 1;
+          } else if (!store.findBookmark(url)) {
+            store.addBookmark({ url, title }); // core already has it; converge the projection
+          }
+        }).catch(() => {}));
+      } else if (!store.findBookmark(url)) {
+        store.addBookmark({ url, title });
         if (!this.incognito) ensureSiteFavicon(url);
         count += 1;
       }
     }
-    this.notifyState();
-    broadcastInternalData();
-    this.sendToShell({ type: 'ui:toast', text: count ? `${count} tab${count === 1 ? '' : 's'} bookmarked` : 'All tabs already bookmarked' });
+    if (pending.length) Promise.all(pending).then(finish).catch(finish);
+    else finish();
   }
 
   // ----- zoom -----
@@ -6950,7 +7078,11 @@ class BrowserWindowController {
     wc.on('page-title-updated', (_event, title) => {
       if (!title) return;
       tab.title = title;
-      if (!tab.showingError && !this.incognito) store.updateHistoryTitle(this.currentUrlFor(tab), title);
+      rattleSetTitle(tab, title);
+      if (!tab.showingError && !this.incognito) {
+        store.updateHistoryTitle(this.currentUrlFor(tab), title);
+        if (rattleRunning()) browserCore.renameHistory(this.currentUrlFor(tab), title).catch(() => {});
+      }
       this.notifyState();
       emitExtensionTabUpdated(this, tab, { title });
     });
@@ -6993,7 +7125,10 @@ class BrowserWindowController {
       const tStop = HITCH_DEBUG ? performance.now() : 0;
       if (HITCH_DEBUG) hitchLog('did-stop-start', { url: String(wc.getURL() || '').slice(0, 70) });
       tab.isLoading = false;
-      this._trackInRattle(`finish_load ${String(tab.id).replace(/^t/, '')}`);
+      const rattleStopId = rattleNumericTabId(tab);
+      if (rattleRunning() && rattleStopId != null) {
+        browserCore.finishLoad(rattleStopId).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+      }
       this.syncNav(tab);
       this.notifyState();
       const tEmit0 = HITCH_DEBUG ? performance.now() : 0;
@@ -7049,11 +7184,25 @@ class BrowserWindowController {
         // pending idle timers from the page that is going away.
         clearTabRegisteredScriptState(getExtensionTabId(this, tab));
         cancelHeavyExtensionsIdleLoad();
+        // The core owns the navigation stack: relay this navigation into it
+        // exactly once. Back/forward traversals (flagged by goBack/goForward)
+        // move the core index instead of pushing a new entry.
+        if (tab._rattleExpectBackForward) {
+          tab._rattleExpectBackForward = false;
+        } else {
+          this._rattleRelayNavigate(tab, url);
+        }
         tab.isLoading = true;
         this.syncNav(tab);
         this.notifyState();
         emitExtensionTabUpdated(this, tab, { status: 'loading', url: String(url || '') });
       }
+    });
+
+    wc.on('did-redirect-navigation', (_event, url, isInPlace, isMainFrame) => {
+      // A server redirect rewrites the pending entry; it must not push a
+      // second one. (Subframe redirects are not tab navigations.)
+      if (isMainFrame && !isInPlace) this._rattleRelayReplace(tab, url);
     });
 
     wc.on('did-navigate', (_event, url) => {
@@ -7098,6 +7247,7 @@ class BrowserWindowController {
       tab.url = urlTools.toDisplayUrl(url);
       if (urlTools.isInternalUrl(url)) {
         tab.title = urlTools.internalTitle(url) || 'Untitled';
+        rattleSetTitle(tab, tab.title);
         tab.favicon = '';
       }
       // Apply the remembered per-site zoom, falling back to the default zoom.
@@ -7129,8 +7279,16 @@ class BrowserWindowController {
       tab.targetUrl = url;
       tab.actualUrl = url;
       tab.url = urlTools.toDisplayUrl(url);
+      // Same-document navigations (pushState, anchor) are new core entries.
+      // Known divergence: history.replaceState also lands here and pushes
+      // where Chromium replaced — entry count can exceed Chromium's, but
+      // the current URL/index (what restore and back/forward use) stay right.
+      this._rattleRelayNavigate(tab, url);
       this.syncNav(tab);
-      if (!this.incognito && /^https?:\/\//i.test(url)) store.updateHistoryTitle(url, tab.title);
+      if (!this.incognito && /^https?:\/\//i.test(url)) {
+        store.updateHistoryTitle(url, tab.title);
+        if (rattleRunning()) browserCore.renameHistory(url, tab.title).catch(() => {});
+      }
       this.scheduleSessionSave();
       this.notifyState();
       emitExtensionTabUpdated(this, tab, { url });
@@ -7202,6 +7360,7 @@ class BrowserWindowController {
       tab.actualUrl = errorUrl;
       tab.targetUrl = errorUrl;
       tab.title = hostOf(failedUrl) || 'Problem loading page';
+      rattleSetTitle(tab, tab.title);
       this.syncNav(tab);
       this.notifyState();
       setImmediate(() => {
@@ -7217,6 +7376,7 @@ class BrowserWindowController {
       tab.isLoading = false;
       tab.actualUrl = formatErrorUrl(tab.error);
       tab.title = hostOf(failedUrl) || 'Problem loading page';
+      rattleSetTitle(tab, tab.title);
       this.notifyState();
       wc.loadURL(tab.actualUrl).catch(() => {});
     });
@@ -7347,9 +7507,11 @@ class BrowserWindowController {
     const url = tab.actualUrl;
     if (!/^https?:\/\//i.test(url)) return;
     const title = tab.title && tab.title !== url ? tab.title : hostOf(url);
+    // The core records first (its pipe write is synchronous, so the command
+    // is queued before the projection update runs); the store persists the
+    // projection of the core's record.
+    if (rattleRunning()) browserCore.recordHistory(url, title).catch(() => {});
     store.addHistory(url, title);
-    this._trackInRattle(`history_record ${url} ${title}`.trimEnd());
-    _recordInSessionTransition('history', url, true);
   }
 
   downloadUrlWithPrompt(tab, url) {
@@ -7728,17 +7890,23 @@ class BrowserWindowController {
     const RANGE_MS = { hour: 3600e3, day: 86400e3, week: 7 * 86400e3, 'four-weeks': 28 * 86400e3 };
     const windowMs = RANGE_MS[opts.range];
     if (opts.history) {
-      store.clearHistory(windowMs ? Date.now() - windowMs : 0);
-      // A full clear also empties the Rattle mirror and its in-session record.
-      // A time-windowed clear only affects the persisted store; the binary has
-      // no partial-clear command, and in-session records are newer than the
-      // window, so they survive in both authorities.
       if (!windowMs) {
-        if (browserCore && browserCore.isRunning()) {
-          browserCore.send('history_clear').catch(() => { /* logged by the class */ });
+        // Full clear: the core set is emptied first; the store follows.
+        if (rattleRunning()) {
+          try { await browserCore.clearHistory(); } catch { /* degraded: store still cleared below */ }
         }
-        rattleSessionHistory.clear();
-        scheduleRattleMirrorCheck(this);
+        store.clearHistory(0);
+      } else {
+        store.clearHistory(Date.now() - windowMs);
+        // Windowed clear: the binary has no partial clear, so resync the
+        // core set from the surviving projection (clear + reseed).
+        if (rattleRunning()) {
+          try {
+            await browserCore.clearHistory();
+            const remaining = (store.data.history || []).filter((e) => e && e.url);
+            await Promise.all(remaining.map((e) => browserCore.seedHistory(e.url, e.title || '', e.visitCount || 1).catch(() => {})));
+          } catch { /* the tripwire flags any divergence */ }
+        }
       }
     }
     try {
@@ -8010,8 +8178,27 @@ class BrowserWindowController {
         favicon: tab.favicon && tab.favicon.length <= 32000 ? tab.favicon : '',
         group: this.groupSessionKey(tab),
       });
-      const history = tab.wc ? snapshotNavigationHistory(tab.wc)
-        : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
+      // History stacks come from the core (the owner); entry titles are
+      // merged from the Chromium snapshot because the core stores URLs
+      // only. Falls back to the snapshot/discarded record when no core
+      // cache exists yet (degraded mode, or a tab that has not navigated
+      // this session).
+      let history = null;
+      if (tab._rattleHistory && Array.isArray(tab._rattleHistory.urls) && tab._rattleHistory.urls.length) {
+        const rh = tab._rattleHistory;
+        const snap = tab.wc ? snapshotNavigationHistory(tab.wc) : null;
+        const snapEntries = snap && Array.isArray(snap.entries) ? snap.entries : [];
+        history = {
+          entries: rh.urls.map((entryUrl, i) => ({
+            url: entryUrl,
+            title: i === rh.index ? tab.title : ((snapEntries[i] && snapEntries[i].title) || ''),
+          })),
+          index: Math.min(Math.max(Number(rh.index) || 0, 0), rh.urls.length - 1),
+        };
+      } else {
+        history = tab.wc ? snapshotNavigationHistory(tab.wc)
+          : (tab.discarded && tab.discardedHistory ? sanitizeSessionHistory(tab.discardedHistory, url) : null);
+      }
       if (history) tabs[tabs.length - 1].history = history;
     }
     // While the startup New Tab page is untouched and the Restore prompt is
@@ -8133,6 +8320,7 @@ class BrowserWindowController {
 
   notifyState() {
     this.scheduleNotify();
+    scheduleRattleTripwire();
   }
 
   flushNotifyState() {
@@ -8427,26 +8615,31 @@ class BrowserWindowController {
     let actionError = null;
     let actionResult = null;
     switch (action) {
-      case 'history.remove':
-        if (!this.incognito) store.removeHistory(payload.ids || []);
+      case 'history.remove': {
+        if (!this.incognito) {
+          const ids = payload.ids || [];
+          if (rattleRunning() && ids.length) {
+            const byId = new Map((store.data.history || []).map((e) => [e.id, e.url]));
+            await Promise.all(ids.map((id) => (byId.has(id) ? browserCore.removeHistory(byId.get(id)).catch(() => {}) : null)));
+          }
+          store.removeHistory(ids);
+        }
         break;
+      }
       case 'history.clear':
         if (!this.incognito) {
-          store.clearHistory();
-          if (browserCore && browserCore.isRunning()) {
-            browserCore.send('history_clear').catch(() => { /* logged by the class */ });
+          if (rattleRunning()) {
+            try { await browserCore.clearHistory(); } catch { /* degraded: store still cleared below */ }
           }
-          rattleSessionHistory.clear();
-          scheduleRattleMirrorCheck(this);
+          store.clearHistory();
         }
         break;
       case 'bookmarks.remove': {
         const existing = (store.data.bookmarks || []).find((item) => item.id === payload.id);
-        store.removeBookmark(payload.id);
-        if (existing) {
-          this._trackInRattle(`bookmark_remove ${existing.url}`);
-          _recordInSessionTransition('bookmark', existing.url, false);
+        if (existing && rattleRunning()) {
+          try { await browserCore.removeBookmark(existing.url); } catch { /* degraded */ }
         }
+        store.removeBookmark(payload.id);
         break;
       }
       case 'reading-list.add':
@@ -8462,11 +8655,10 @@ class BrowserWindowController {
         store.removeReadingListItem(payload.id);
         break;
       case 'bookmarks.add': {
-        const added = store.addBookmark(payload);
-        if (added && added.url) {
-          this._trackInRattle(`bookmark_add ${added.url} ${added.title || ''}`.trimEnd());
-          _recordInSessionTransition('bookmark', added.url, true);
+        if (rattleRunning() && payload && payload.url) {
+          try { await browserCore.addBookmark(payload.url, payload.title || ''); } catch { /* degraded */ }
         }
+        store.addBookmark(payload);
         if (!this.incognito) ensureSiteFavicon(payload && payload.url);
         break;
       }
@@ -8695,12 +8887,17 @@ class BrowserWindowController {
         let wentBack = false;
         try {
           if (tab.wc && tab.wc.navigationHistory.canGoBack()) {
+            rattleExpectBackForward(tab);
             tab.wc.navigationHistory.goBack();
             wentBack = true;
           }
         } catch { /* ignore */ }
-        if (wentBack) this._trackInRattle(`go_back ${String(tab.id).replace(/^t/, '')}`);
-        else this.navigateTab(tab, 'rattle://newtab/');
+        if (wentBack) {
+          const nid = rattleNumericTabId(tab);
+          if (rattleRunning() && nid != null) {
+            browserCore.goBack(nid).then((st) => this._applyRattleTabState(tab, st)).catch(() => {});
+          }
+        } else this.navigateTab(tab, 'rattle://newtab/');
         break;
       }
       case 'favicons.ensure': {
@@ -9379,13 +9576,12 @@ class BrowserWindowController {
         this.bookmarkAllTabs();
         break;
       case 'bookmark:remove': {
-        // Collect the URL before removal so the Rattle mirror is synced too.
+        // The core owns the bookmark set: remove there first, then project.
         const existing = (store.data.bookmarks || []).find((item) => item.id === (payload.id || payload.url) || item.url === (payload.id || payload.url));
-        store.removeBookmark(payload.id || payload.url);
-        if (existing) {
-          this._trackInRattle(`bookmark_remove ${existing.url}`);
-          _recordInSessionTransition('bookmark', existing.url, false);
+        if (existing && rattleRunning()) {
+          try { await browserCore.removeBookmark(existing.url); } catch { /* degraded */ }
         }
+        store.removeBookmark(payload.id || payload.url);
         this.notifyState();
         broadcastInternalData();
         break;
@@ -10160,6 +10356,32 @@ if (!gotLock) {
       }
     } else {
       console.warn('[core] browser-slice executable not found; using the JS tab/navigation state only');
+    }
+    if (browserCore) {
+      // Genuine ownership starts here: seed the core's bookmark/history sets
+      // from the persisted projection and reserve the tab-id pool the whole
+      // session mints from. Awaited so no tab can be created before the core
+      // is ready to own it. Failures degrade loudly, never silently.
+      try {
+        tabIdPool.attach(browserCore);
+        const t0 = Date.now();
+        const seedBookmarks = ((store.data && store.data.bookmarks) || []).filter((b) => b && b.url);
+        const seedHistory = ((store.data && store.data.history) || []).filter((h) => h && h.url);
+        const jobs = [];
+        for (const b of seedBookmarks) jobs.push(browserCore.addBookmark(b.url, b.title || '').catch(() => {}));
+        for (const h of seedHistory) jobs.push(browserCore.seedHistory(h.url, h.title || '', h.visitCount || 1).catch(() => {}));
+        await Promise.all(jobs);
+        const reserved = await tabIdPool.refill(512);
+        if (reserved > 0) {
+          console.log(`[core] Rattle authoritative: seeded ${seedBookmarks.length} bookmarks + ${seedHistory.length} history entries, reserved ${reserved} tab ids (${Date.now() - t0}ms)`);
+        } else {
+          console.warn('[core] RATTLE UNAVAILABLE: tab id reservation failed — JS fallback ids in use');
+        }
+      } catch (error) {
+        console.warn('[core] Rattle startup seeding failed:', error && error.message);
+      }
+    } else {
+      console.warn('[core] RATTLE UNAVAILABLE: no browser-slice binary — JS fallback ids and Chromium nav state in use');
     }
     registerIpc();
     // Windows taskbar right-click tasks, matching Chrome's New window /
