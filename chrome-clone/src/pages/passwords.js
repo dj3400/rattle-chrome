@@ -671,47 +671,63 @@
   // Asks main to assess every saved password via the Have I Been Pwned
   // range API (k-anonymity: only a 5-char hash prefix leaves the device).
   // Results flag rows with a "Compromised" chip until the page reloads.
-  if (checkBtn) {
-    checkBtn.addEventListener('click', async () => {
-      clearBanner();
+  // Like Chrome's automatic password checkup, this also runs once on its
+  // own when the manager opens with saved passwords (main caches verdicts
+  // per session, so repeat opens are instant); the button re-runs it on
+  // demand with full feedback. Auto runs stay quiet unless something is
+  // actually compromised.
+  let checkInFlight = false;
+  async function runCompromisedCheck(auto = false) {
+    if (checkInFlight) return;
+    checkInFlight = true;
+    clearBanner();
+    let label = null;
+    let previous = '';
+    if (checkBtn) {
       checkBtn.disabled = true;
-      const label = checkBtn.querySelector('.pw-check-label');
-      const previous = label ? label.textContent : '';
+      label = checkBtn.querySelector('.pw-check-label');
+      previous = label ? label.textContent : '';
       if (label) label.textContent = 'Checking…';
-      try {
-        const updated = await bridge.action('passwords.breach-check', {});
-        if (!updated || typeof updated !== 'object') {
-          showBanner('Couldn’t check your passwords. Please try again.');
-          return;
-        }
-        setData(updated);
-        if (updated.actionError) {
-          showBanner(str(updated.actionError));
-          return;
-        }
-        const r = updated.actionResult || {};
-        const list = Array.isArray(r.compromised) ? r.compromised : [];
-        compromisedIds.clear();
-        for (const item of list) {
-          if (item && item.id) compromisedIds.set(str(item.id), Number(item.count) || 0);
-        }
-        render();
-        const unknownNote = r.unknown ? ` ${r.unknown} couldn’t be checked (network problem).` : '';
-        if (list.length) {
-          const names = list.map((item) => str(item.site) || str(item.username) || 'a site').join(', ');
-          showBanner(`⚠ ${list.length} compromised ${list.length === 1 ? 'password' : 'passwords'} found (${names}). Change ${list.length === 1 ? 'it' : 'them'} on the site${list.length === 1 ? '' : 's'} and update ${list.length === 1 ? 'it' : 'them'} here.${unknownNote}`);
-        } else if (entries().length === 0) {
+    }
+    try {
+      const updated = await bridge.action('passwords.breach-check', {});
+      if (!updated || typeof updated !== 'object') {
+        if (!auto) showBanner('Couldn’t check your passwords. Please try again.');
+        return;
+      }
+      setData(updated);
+      if (updated.actionError) {
+        if (!auto) showBanner(str(updated.actionError));
+        return;
+      }
+      const r = updated.actionResult || {};
+      const list = Array.isArray(r.compromised) ? r.compromised : [];
+      compromisedIds.clear();
+      for (const item of list) {
+        if (item && item.id) compromisedIds.set(str(item.id), Number(item.count) || 0);
+      }
+      render();
+      const unknownNote = r.unknown ? ` ${r.unknown} couldn’t be checked (network problem).` : '';
+      if (list.length) {
+        const names = list.map((item) => str(item.site) || str(item.username) || 'a site').join(', ');
+        showBanner(`⚠ ${list.length} compromised ${list.length === 1 ? 'password' : 'passwords'} found (${names}). Change ${list.length === 1 ? 'it' : 'them'} on the site${list.length === 1 ? '' : 's'} and update ${list.length === 1 ? 'it' : 'them'} here.${unknownNote}`);
+      } else if (!auto) {
+        if (entries().length === 0) {
           toast('No saved passwords to check yet');
         } else {
           toast(`No compromised passwords found (checked ${r.checked ?? entries().length}).${unknownNote}`);
         }
-      } catch {
-        showBanner('Couldn’t check your passwords. Check your connection and try again.');
-      } finally {
-        checkBtn.disabled = false;
-        if (label) label.textContent = previous;
       }
-    });
+    } catch {
+      if (!auto) showBanner('Couldn’t check your passwords. Check your connection and try again.');
+    } finally {
+      checkInFlight = false;
+      if (checkBtn) checkBtn.disabled = false;
+      if (label) label.textContent = previous;
+    }
+  }
+  if (checkBtn) {
+    checkBtn.addEventListener('click', () => { void runCompromisedCheck(false); });
   }
 
   // ----- search + bridge wiring -----
@@ -738,5 +754,9 @@
       if (boot && boot.data) setData(boot.data);
     } catch { /* fall through and render the empty state */ }
     render();
+    // Automatic checkup on open (Chrome parity): quiet unless compromised
+    // passwords are found. Session-cached in main, so this is cheap on
+    // repeat opens and sends only the 5-char hash prefixes.
+    if (entries().length > 0) void runCompromisedCheck(true);
   })();
 })();

@@ -42,7 +42,10 @@ async function checkPasswordBreach(password, { fetchImpl, timeoutMs } = {}) {
   const prefix = hash.slice(0, 5);
   const suffix = hash.slice(5);
   const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
-  const response = await doFetch(`${RANGE_ENDPOINT}${prefix}`, {
+  // RATTLE_HIBP_ENDPOINT overrides the range base URL (tests/probes point
+  // it at a local mock; production unset -> the real HIBP endpoint).
+  const endpoint = process.env.RATTLE_HIBP_ENDPOINT || RANGE_ENDPOINT;
+  const response = await doFetch(`${endpoint}${prefix}`, {
     headers: { 'Add-Padding': 'true', 'User-Agent': 'RattleChrome password check' },
     signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
       ? AbortSignal.timeout(timeout)
