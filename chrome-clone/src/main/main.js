@@ -8272,7 +8272,7 @@ class BrowserWindowController {
     } catch { /* ignore: unencodable URL */ }
   }
 
-  printPage() {
+  async printPage() {
     const tab = this.activeTab();
     if (!tab || !tab.wc || tab.wc.isDestroyed()) return;
     let url = '';
@@ -8280,7 +8280,10 @@ class BrowserWindowController {
     if (/^rattle:\/\/print\//i.test(url)) return; // already in preview
     if (!/^(https?:|file:|rattle:\/\/(?!print\b))/i.test(url)) return;
     // Chrome-style preview: same tab navigates to the print UI; Back/Cancel
-    // returns. The page itself is rendered in a hidden window for toPDF.
+    // returns. The page itself is rendered in a hidden window for toPDF,
+    // with the user's live form edits carried over (see captureLiveFormState).
+    tab._printLiveState = await captureLiveFormState(tab.wc);
+    tab._printLiveStateKey = liveFormStateKey(tab._printLiveState);
     tab._printSourceUrl = url;
     try { tab._printSourceTitle = tab.wc.getTitle() || tab.title || ''; } catch { tab._printSourceTitle = tab.title || ''; }
     this.navigateTab(tab, 'rattle://print/');
@@ -8297,11 +8300,14 @@ class BrowserWindowController {
       this._printWindowUrl = '';
     }
     const win = this._printWindow;
-    if (this._printWindowUrl !== url) {
+    const liveKey = tab._printLiveStateKey || '';
+    if (this._printWindowUrl !== url || this._printWindowLiveKey !== liveKey) {
       await win.loadURL(url);
       this._printWindowUrl = url;
+      this._printWindowLiveKey = liveKey;
       // Let fonts/layout settle before rasterizing to PDF.
       await new Promise((r) => setTimeout(r, 350));
+      await applyLiveFormState(win.webContents, tab._printLiveState);
     }
     return win.webContents;
   }
@@ -8309,7 +8315,7 @@ class BrowserWindowController {
   async _renderPrintPdf(tab, options) {
     const mapped = mapPrintOptions(options);
     const wc = await this._printSourceContents(tab);
-    const cacheKey = `${tab._printSourceUrl}|${JSON.stringify(mapped.pdf)}`;
+    const cacheKey = `${tab._printSourceUrl}|${tab._printLiveStateKey || ''}|${JSON.stringify(mapped.pdf)}`;
     if (!this._printPdfCache) this._printPdfCache = new Map();
     const hit = this._printPdfCache.get(cacheKey);
     if (hit) return { buffer: hit, pages: countPdfPages(hit), cached: true };
@@ -8331,6 +8337,8 @@ class BrowserWindowController {
       return;
     }
     if (/^rattle:\/\/save-page\//i.test(pageUrl)) return;
+    tab._saveLiveState = await captureLiveFormState(tab.wc);
+    tab._saveLiveStateKey = liveFormStateKey(tab._saveLiveState);
     tab._saveSourceUrl = pageUrl;
     try { tab._saveSourceTitle = tab.wc.getTitle() || tab.title || ''; } catch { tab._saveSourceTitle = tab.title || ''; }
     try {
@@ -8387,10 +8395,13 @@ class BrowserWindowController {
       this._saveWindowUrl = '';
     }
     const win = this._saveWindow;
-    if (this._saveWindowUrl !== url) {
+    const liveKey = tab._saveLiveStateKey || '';
+    if (this._saveWindowUrl !== url || this._saveWindowLiveKey !== liveKey) {
       await win.loadURL(url);
       this._saveWindowUrl = url;
+      this._saveWindowLiveKey = liveKey;
       await new Promise((r) => setTimeout(r, 350));
+      await applyLiveFormState(win.webContents, tab._saveLiveState);
     }
     return win.webContents;
   }
@@ -11028,6 +11039,79 @@ function parsePrintRanges(text) {
     out.push({ from: from - 1, to: to - 1 });
   }
   return out.length ? out : null;
+}
+
+// Live form-state carry-over for the print/save hidden render windows:
+// Chrome prints/saves the page as the user left it (typed values,
+// selections, checked boxes), but our hidden window reloads the URL
+// fresh. Capture the source page's field values before navigating to
+// the preview and re-apply them after the hidden load, matched by
+// id, then name+value (checkboxes/radios), then DOM order.
+function captureLiveFormState(wc) {
+  if (!wc || wc.isDestroyed()) return Promise.resolve(null);
+  return wc.executeJavaScript(`(() => {
+    const controls = Array.from(document.querySelectorAll('input,textarea,select'));
+    const fields = controls.map((el, i) => {
+      const type = el.tagName === 'SELECT' ? 'select' : (el.getAttribute('type') || 'text').toLowerCase();
+      const base = { i, id: el.id || '', name: el.name || '', type };
+      if (type === 'checkbox' || type === 'radio') return { ...base, value: String(el.value || ''), checked: !!el.checked };
+      if (type === 'file' || type === 'button' || type === 'submit' || type === 'reset' || type === 'image') return { ...base, skip: true };
+      return { ...base, value: el.value != null ? String(el.value) : '' };
+    });
+    return { fields };
+  })()`, true).catch(() => null);
+}
+
+function liveFormStateKey(state) {
+  if (!state) return '';
+  const text = JSON.stringify(state);
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
+  return hash.toString(36);
+}
+
+async function applyLiveFormState(wc, state) {
+  if (!wc || wc.isDestroyed() || !state || !Array.isArray(state.fields)) return;
+  const payload = JSON.stringify(state).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  try {
+    await wc.executeJavaScript(`(() => {
+      const state = ${payload};
+      const controls = Array.from(document.querySelectorAll('input,textarea,select'));
+      const byId = new Map();
+      controls.forEach((el) => { if (el.id && !byId.has(el.id)) byId.set(el.id, el); });
+      const setValue = (el, value) => {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype
+          : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      for (const f of state.fields) {
+        if (f.skip) continue;
+        let el = null;
+        if (f.id && byId.has(f.id)) el = byId.get(f.id);
+        if (!el && f.name) {
+          const sameName = controls.filter((c) => c.name === f.name);
+          el = sameName.find((c) => {
+            const t = c.tagName === 'SELECT' ? 'select' : (c.getAttribute('type') || 'text').toLowerCase();
+            if (f.type === 'checkbox' || f.type === 'radio') return t === f.type && String(c.value || '') === String(f.value || '');
+            return t === f.type;
+          }) || sameName[0] || null;
+        }
+        if (!el) el = controls[f.i] || null;
+        if (!el) continue;
+        const t = el.tagName === 'SELECT' ? 'select' : (el.getAttribute('type') || 'text').toLowerCase();
+        if (t === 'checkbox' || t === 'radio') {
+          el.checked = !!f.checked;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        } else {
+          setValue(el, f.value);
+        }
+      }
+      return true;
+    })()`, true);
+  } catch { /* ignore: preview still renders the fresh page */ }
 }
 
 function mapPrintOptions(options) {
