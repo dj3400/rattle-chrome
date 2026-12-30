@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' rattle:; style-src 'self'; img-src 'self' rattle: data: https: http:; script-src 'self'; object-src 'self' data: blob:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Print</title>
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="print.css">
+</head>
+<body class="print-page">
+  <header class="print-header">
+    <button id="printCancelBtn" class="link-btn" type="button">← Back</button>
+    <h1 id="printTitle">Print</h1>
+    <span id="printMeta" class="print-meta"></span>
+    <span id="printStatus" class="print-status" role="status"></span>
+  </header>
+  <div class="print-layout">
+    <main class="print-preview">
+      <div id="printPreviewEmpty" class="print-empty">Preparing preview…</div>
+      <embed id="printPreviewEmbed" class="print-embed" type="application/pdf" hidden>
+    </main>
+    <aside class="print-controls">
+      <section>
+        <label class="print-label" for="printDestination">Destination</label>
+        <select id="printDestination" class="settings-dropdown print-select"></select>
+      </section>
+      <section>
+        <div class="print-label">Pages</div>
+        <label class="print-radio"><input type="radio" name="pagesMode" value="all" checked> All</label>
+        <label class="print-radio"><input type="radio" name="pagesMode" value="range"> Range <input id="printRange" type="text" class="print-range" placeholder="e.g. 1-3, 5" disabled></label>
+      </section>
+      <section>
+        <label class="print-label" for="printCopies">Copies</label>
+        <input id="printCopies" type="number" min="1" max="999" value="1" class="print-number">
+      </section>
+      <section>
+        <label class="print-label" for="printOrientation">Orientation</label>
+        <select id="printOrientation" class="settings-dropdown print-select">
+          <option value="portrait">Portrait</option>
+          <option value="landscape">Landscape</option>
+        </select>
+      </section>
+      <section>
+        <label class="print-label" for="printPaper">Paper size</label>
+        <select id="printPaper" class="settings-dropdown print-select">
+          <option value="Letter">Letter</option>
+          <option value="A4">A4</option>
+        </select>
+      </section>
+      <section>
+        <label class="print-label" for="printColor">Color</label>
+        <select id="printColor" class="settings-dropdown print-select">
+          <option value="color">Color</option>
+          <option value="bw">Black and white</option>
+        </select>
+      </section>
+      <section>
+        <label class="print-label" for="printMargins">Margins</label>
+        <select id="printMargins" class="settings-dropdown print-select">
+          <option value="default">Default</option>
+          <option value="minimum">Minimum</option>
+          <option value="none">None</option>
+        </select>
+      </section>
+      <label class="print-check"><input id="printBackground" type="checkbox" checked> Background graphics</label>
+      <div id="printSourceInfo" class="print-source"></div>
+      <button id="printRunBtn" class="btn primary print-run" type="button">Print</button>
+      <button id="printCancelBtn2" class="btn print-cancel" type="button">Cancel</button>
+    </aside>
+  </div>
+  <script src="pages-common.js"></script>
+  <script src="print.js"></script>
+</body>
+</html>

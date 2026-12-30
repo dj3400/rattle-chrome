@@ -279,6 +279,7 @@ const INTERNAL_PAGE_FILES = {
   'safe-browsing': 'safe-browsing.html',
   'ai-mode': 'ai-mode.html',
   'reading-list': 'reading-list.html',
+  print: 'print.html',
 };
 
 const PAGES = Object.values(INTERNAL_PAGE_FILES);
@@ -7848,8 +7849,51 @@ class BrowserWindowController {
 
   printPage() {
     const tab = this.activeTab();
-    if (!tab || !tab.wc) return;
-    tab.wc.print({ silent: false, printBackground: true }, () => {});
+    if (!tab || !tab.wc || tab.wc.isDestroyed()) return;
+    let url = '';
+    try { url = tab.wc.getURL() || tab.actualUrl || ''; } catch { url = tab.actualUrl || ''; }
+    if (/^rattle:\/\/print\//i.test(url)) return; // already in preview
+    if (!/^(https?:|file:|rattle:\/\/(?!print\b))/i.test(url)) return;
+    // Chrome-style preview: same tab navigates to the print UI; Back/Cancel
+    // returns. The page itself is rendered in a hidden window for toPDF.
+    tab._printSourceUrl = url;
+    try { tab._printSourceTitle = tab.wc.getTitle() || tab.title || ''; } catch { tab._printSourceTitle = tab.title || ''; }
+    this.navigateTab(tab, 'rattle://print/');
+  }
+
+  async _printSourceContents(tab) {
+    const url = tab && tab._printSourceUrl;
+    if (!url) throw new Error('This print preview has expired. Go back and press Ctrl+P again.');
+    if (!this._printWindow || this._printWindow.isDestroyed()) {
+      this._printWindow = new BrowserWindow({
+        show: false, width: 900, height: 1200,
+        webPreferences: { sandbox: true, contextIsolation: true },
+      });
+      this._printWindowUrl = '';
+    }
+    const win = this._printWindow;
+    if (this._printWindowUrl !== url) {
+      await win.loadURL(url);
+      this._printWindowUrl = url;
+      // Let fonts/layout settle before rasterizing to PDF.
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    return win.webContents;
+  }
+
+  async _renderPrintPdf(tab, options) {
+    const mapped = mapPrintOptions(options);
+    const wc = await this._printSourceContents(tab);
+    const cacheKey = `${tab._printSourceUrl}|${JSON.stringify(mapped.pdf)}`;
+    if (!this._printPdfCache) this._printPdfCache = new Map();
+    const hit = this._printPdfCache.get(cacheKey);
+    if (hit) return { buffer: hit, pages: countPdfPages(hit), cached: true };
+    const buffer = await wc.printToPDF(mapped.pdf);
+    this._printPdfCache.set(cacheKey, buffer);
+    while (this._printPdfCache.size > 4) {
+      this._printPdfCache.delete(this._printPdfCache.keys().next().value);
+    }
+    return { buffer, pages: countPdfPages(buffer), cached: false };
   }
 
   async savePage() {
@@ -9166,6 +9210,77 @@ class BrowserWindowController {
         }
         break;
       }
+      case 'print.source': {
+        let printers = [];
+        try {
+          if (senderTab && senderTab.wc && !senderTab.wc.isDestroyed()) {
+            printers = await senderTab.wc.getPrintersAsync();
+          }
+        } catch { printers = []; }
+        actionResult = senderTab && senderTab._printSourceUrl
+          ? {
+              url: senderTab._printSourceUrl,
+              title: senderTab._printSourceTitle || '',
+              printers: printers.map((p) => ({ name: p.name, isDefault: Boolean(p.isDefault) })),
+            }
+          : { expired: true };
+        break;
+      }
+      case 'print.preview': {
+        try {
+          const rendered = await this._renderPrintPdf(senderTab, (payload && payload.options) || {});
+          actionResult = { pdfBase64: rendered.buffer.toString('base64'), pages: rendered.pages };
+        } catch (error) { actionError = error.message; }
+        break;
+      }
+      case 'print.run': {
+        try {
+          const destination = String((payload && payload.destination) || 'pdf');
+          const options = (payload && payload.options) || {};
+          if (destination === 'pdf') {
+            const rendered = await this._renderPrintPdf(senderTab, options);
+            const base = sanitizePrintFilename(senderTab && senderTab._printSourceTitle);
+            const downloadsDir = (store.settings && store.settings.downloadDirectory) || app.getPath('downloads');
+            const chosen = await dialog.showSaveDialog(this.win, {
+              title: 'Save as PDF',
+              defaultPath: path.join(downloadsDir, `${base}.pdf`),
+              filters: [{ name: 'PDF documents', extensions: ['pdf'] }],
+            });
+            if (chosen.canceled || !chosen.filePath) {
+              actionResult = { cancelled: true };
+            } else {
+              fs.writeFileSync(chosen.filePath, rendered.buffer);
+              actionResult = { saved: true, path: chosen.filePath };
+            }
+          } else {
+            const wc = await this._printSourceContents(senderTab);
+            const mapped = mapPrintOptions(options);
+            await new Promise((resolve, reject) => {
+              wc.print({ silent: true, deviceName: destination, ...mapped.print },
+                (success, reason) => (success ? resolve() : reject(new Error(reason || 'Printing failed'))));
+            });
+            actionResult = { printed: true };
+          }
+        } catch (error) { actionError = error.message; }
+        break;
+      }
+      case 'print.close': {
+        const tab = senderTab;
+        if (tab && tab.wc && !tab.wc.isDestroyed()) {
+          let wentBack = false;
+          try {
+            if (tab.wc.navigationHistory.canGoBack()) {
+              rattleExpectBackForward(tab);
+              tab.wc.navigationHistory.goBack();
+              wentBack = true;
+            }
+          } catch { /* fall through to close */ }
+          if (!wentBack) this.closeTab(tab.id);
+        } else if (tab) {
+          this.closeTab(tab.id);
+        }
+        break;
+      }
       case 'downloads.open':
       case 'downloads.show':
       case 'downloads.remove':
@@ -10043,6 +10158,62 @@ function internalPageHost(tab) {
   } catch {
     return '';
   }
+}
+
+// --- Print preview helpers -------------------------------------------------
+function parsePrintRanges(text) {
+  const out = [];
+  for (const part of String(text || '').split(',')) {
+    const m = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(part);
+    if (!m) continue;
+    const from = Math.max(1, Number(m[1]));
+    const to = Math.max(from, Number(m[2] || m[1]));
+    out.push({ from: from - 1, to: to - 1 });
+  }
+  return out.length ? out : null;
+}
+
+function mapPrintOptions(options) {
+  const o = options && typeof options === 'object' ? options : {};
+  const landscape = o.orientation === 'landscape';
+  const color = o.color !== 'bw';
+  const background = o.background !== false;
+  const pageSize = o.paper === 'A4' ? 'A4' : 'Letter';
+  const copies = Math.max(1, Math.min(999, Number(o.copies) || 1));
+  const ranges = o.pagesMode === 'range' ? parsePrintRanges(o.pageRange) : null;
+  const preset = o.margins === 'none' || o.margins === 'minimum' ? o.margins : 'default';
+  const pdfMargins = preset === 'none'
+    ? { marginType: 'none' }
+    : preset === 'minimum'
+      ? { marginType: 'custom', top: 0.2, bottom: 0.2, left: 0.2, right: 0.2 }
+      : { marginType: 'default' };
+  const printMargins = preset === 'none'
+    ? { marginType: 'none' }
+    : preset === 'minimum'
+      ? { marginType: 'custom', top: 19, bottom: 19, left: 19, right: 19 }
+      : { marginType: 'default' };
+  const pdf = { landscape, color, printBackground: background, pageSize, margins: pdfMargins };
+  if (ranges) pdf.pageRanges = ranges;
+  const print = { landscape, color, printBackground: background, copies, margins: printMargins };
+  if (ranges) print.pageRanges = ranges;
+  return { pdf, print };
+}
+
+function countPdfPages(buffer) {
+  try {
+    const text = Buffer.from(buffer).toString('latin1');
+    const direct = (text.match(/\/Count\s+(\d+)/g) || [])
+      .map((m) => Number(/\d+/.exec(m)[0]))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (direct.length) return Math.max(...direct);
+    const pages = (text.match(/\/Type\s*\/Page(?![a-zA-Z])/g) || []).length;
+    return pages > 0 ? pages : 0;
+  } catch { return 0; }
+}
+
+function sanitizePrintFilename(title) {
+  const clean = String(title || 'page').replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return clean || 'page';
 }
 
 // Canonical page kind for rattle:// host aliases (for example
