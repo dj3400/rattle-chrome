@@ -198,11 +198,71 @@
 
   customizeBtn.addEventListener('click', () => openUrl('rattle://settings/'));
 
-  document.getElementById('ntpMic').addEventListener('click', () => {
+  // Voice search: use the platform SpeechRecognition when this Chromium
+  // build provides it (Chrome's server-based recognition needs Google's
+  // embedded API key, which this runtime may not include). Any failure
+  // surfaces a plain-language note instead of silently doing nothing.
+  const micBtn = document.getElementById('ntpMic');
+  let recognition = null;
+  function micNote(text, ms = 3500) {
+    const previous = input.placeholder;
+    input.placeholder = text;
     input.focus();
+    setTimeout(() => { if (input.placeholder === text) input.placeholder = previous; }, ms);
+  }
+  micBtn.addEventListener('click', () => {
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Ctor) {
+      micNote('Voice search is not available in this browser.');
+      return;
+    }
+    if (recognition) {
+      try { recognition.abort(); } catch { /* ignore */ }
+      recognition = null;
+      micBtn.classList.remove('listening');
+      return;
+    }
+    try {
+      recognition = new Ctor();
+      recognition.lang = document.documentElement.lang || 'en-US';
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.onresult = (event) => {
+        let transcript = '';
+        let finalText = '';
+        for (const result of event.results) {
+          const text = result[0] && result[0].transcript ? result[0].transcript : '';
+          transcript += text;
+          if (result.isFinal) finalText += text;
+        }
+        if (transcript) input.value = transcript;
+        if (finalText.trim()) {
+          form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        }
+      };
+      recognition.onerror = (event) => {
+        micBtn.classList.remove('listening');
+        recognition = null;
+        const reason = event.error === 'not-allowed' || event.error === 'service-not-allowed'
+          ? 'Microphone access was denied for voice search.'
+          : 'Voice search is not available right now.';
+        micNote(reason);
+      };
+      recognition.onend = () => {
+        micBtn.classList.remove('listening');
+        recognition = null;
+      };
+      micBtn.classList.add('listening');
+      micNote('Listening…', 8000);
+      recognition.start();
+    } catch {
+      recognition = null;
+      micBtn.classList.remove('listening');
+      micNote('Voice search is not available in this browser.');
+    }
   });
   document.getElementById('ntpLens').addEventListener('click', () => {
-    input.focus();
+    P.openLink('https://lens.google.com/', false);
   });
 
   shortcutCancel.addEventListener('click', () => {
