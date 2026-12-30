@@ -121,6 +121,31 @@ user-configurable per-extension permission policy.
   degrades loudly (`[core] RATTLE UNAVAILABLE …`) to JS fallback ids —
   visible in logs, never silent.
 
+## Chrome profile migration
+
+Import from an installed Chrome profile (Settings -> Import from Google
+Chrome) is user-initiated and read-only:
+
+- Every Chrome file (Bookmarks, AccountBookmarks, Preferences, History,
+  Login Data, Local State) is first copied — with SQLite sidecars — into a
+  temporary snapshot directory (`chrome-snapshot.js`). Live files are never
+  opened writable, and the temp copies are deleted after use. Chrome keeps
+  running untouched throughout.
+- Bookmarks/history/reading-list/settings flow through the same
+  dedupe/cap rules as local data; history is merged by URL (max visits,
+  latest time) under the 5000-entry cap and replayed into the Rattle core.
+- Passwords are OFF unless the user ticks the separate opt-in. The Chrome
+  v10/v11 AES-256-GCM key is unprotected locally via Windows DPAPI
+  (current-user context, PowerShell `ProtectedData` over a stdin pipe);
+  plaintext exists only in main-process memory and is written straight into
+  the safeStorage-backed vault. Passwords are never logged, returned to a
+  renderer, or included in import results. Chrome app-bound (v20) values
+  cannot be decrypted outside Chrome and are counted/reported, with a
+  pointer to Chrome's own password export.
+- The background Chrome sync reads the profile the same way (snapshots).
+  Writing Rattle bookmarks back into Chrome's bookmark file is a separate
+  setting that defaults OFF; when off, sync is strictly Chrome -> Rattle.
+
 ## Known limitations (honest)
 
 - **No Google Safe Browsing API.** Protection is a local blocklist + public
