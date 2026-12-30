@@ -1276,6 +1276,24 @@ async function main() {
     const shareResult = await shareTab.evaluate(`window.__shareResult`);
     assert(String(shareResult).startsWith('denied'), `getDisplayMedia resolves to a denial, not a silent capture (got ${shareResult})`);
     ok('screen-share permission chip then picker opens on getDisplayMedia and cancel denies the request', `result=${shareResult}`);
+    // --- Grant path: the same page re-requests the share. The display-capture
+    // permission is remembered as allowed, so the chip is skipped and the picker
+    // opens directly. The user picks a tab source, confirms, and the share
+    // starts — the page resolves granted and the picker shows the Stop state.
+    await trustedClick(shareTab, '#askShareBtn');
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#screenSharePicker').hidden === false`)) === true, { label: 'grant-path picker shown', timeout: 10000 });
+    const grantTabSource = await shell.evaluate(`[...document.querySelectorAll('#screenShareTabs .screen-share-source')].map((node) => node.dataset.id).pop() || null`);
+    assert(grantTabSource, 'grant path: picker lists a tab source');
+    await shell.evaluate(`document.querySelector('#screenShareTabs .screen-share-source').click(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#screenShareConfirm').disabled === false`)) === true, { label: 'grant-path confirm enabled', timeout: 5000 });
+    await shell.evaluate(`document.querySelector('#screenShareConfirm').click(); true`);
+    await waitFor(async () => (await shareTab.evaluate(`window.__shareResult`)) === 'granted', { label: 'grant-path getDisplayMedia resolved granted', timeout: 10000 });
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#screenShareStop').hidden === false`)) === true, { label: 'grant-path sharing state shown', timeout: 5000 });
+    const sharingTitle = await shell.evaluate(`document.querySelector('#screenShareTitle').textContent`);
+    assert(String(sharingTitle).includes('Screen sharing'), `grant-path sharing state title (${sharingTitle})`);
+    await shell.evaluate(`document.querySelector('#screenShareStop').click(); true`);
+    await waitFor(async () => (await shell.evaluate(`document.querySelector('#screenSharePicker').hidden`)) === true, { label: 'grant-path picker dismissed by Stop', timeout: 5000 });
+    ok('screen-share grant path: tab source picked, share started, Stop dismisses the picker', 'granted');
     // Close the test tab so the suite's later tab-count assertions stay exact.
     await shell.evaluate(`(() => { const tab = [...document.querySelectorAll('.tab')].find((node) => (node.dataset.url || '').endsWith('/api/screenshare')); if (tab) window.browserAPI.command({ type: 'tab:close', id: tab.dataset.id }); return true; })()`);
     await waitFor(async () => (await shell.evaluate(`[...document.querySelectorAll('.tab')].some((node) => (node.dataset.url || '').endsWith('/api/screenshare'))`)) === false, { label: 'screen-share test tab closed', timeout: 8000 });
