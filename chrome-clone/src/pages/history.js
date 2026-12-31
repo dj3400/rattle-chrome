@@ -23,6 +23,46 @@
   // (and their favicons) on every keystroke.
   const rowCache = new Map();
 
+  // Windowed rendering: profiles can hold thousands of history entries and
+  // building a DOM row for every one blocked the page for hundreds of ms
+  // (measured 674ms longtask with 8000 entries). Render the first chunk,
+  // then append more as the sentinel nears the viewport while scrolling —
+  // the same lazy pattern Chrome uses. Filtering still runs over the full
+  // set; only DOM construction is windowed.
+  const PAGE_SIZE = 100;
+  let visibleEntries = [];
+  let renderedCount = 0;
+  let currentDayKey = '';
+  let currentCard = null;
+  const sentinel = P.el('div', 'history-sentinel');
+  sentinel.setAttribute('aria-hidden', 'true');
+  if (listEl.parentNode) listEl.after(sentinel);
+  const sentinelObserver = typeof IntersectionObserver !== 'undefined'
+    ? new IntersectionObserver((observed) => {
+        if (observed.some((entry) => entry.isIntersecting)) renderMore();
+      }, { rootMargin: '800px 0px' })
+    : null;
+  if (sentinelObserver) sentinelObserver.observe(sentinel);
+
+  function renderMore() {
+    if (renderedCount >= visibleEntries.length) return;
+    const end = Math.min(visibleEntries.length, renderedCount + PAGE_SIZE);
+    const fragment = document.createDocumentFragment();
+    for (let i = renderedCount; i < end; i++) {
+      const entry = visibleEntries[i];
+      const key = P.dayKey(entry.lastVisitTime);
+      if (key !== currentDayKey) {
+        currentDayKey = key;
+        currentCard = P.el('div', 'card');
+        currentCard.appendChild(P.el('div', 'card-title', P.dayLabel(entry.lastVisitTime)));
+        fragment.appendChild(currentCard);
+      }
+      currentCard.appendChild(historyRow(entry));
+    }
+    listEl.appendChild(fragment);
+    renderedCount = end;
+  }
+
   function historyRow(entry) {
     const fav = P.faviconData(entry.url, data.favicons);
     const signature = `${entry.id}|${entry.title || ''}|${entry.url || ''}|${entry.lastVisitTime || 0}|${entry.visitCount || 0}|${fav ? `${fav.length}:${fav.slice(0, 24)}` : ''}`;
@@ -177,21 +217,14 @@
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    let currentKey = '';
-    let card = null;
-    for (const entry of entries) {
-      const key = P.dayKey(entry.lastVisitTime);
-      if (key !== currentKey) {
-        currentKey = key;
-        // Chrome groups visits under a card-title header inside the card.
-        card = P.el('div', 'card');
-        card.appendChild(P.el('div', 'card-title', P.dayLabel(entry.lastVisitTime)));
-        fragment.appendChild(card);
-      }
-      card.appendChild(historyRow(entry));
-    }
-    listEl.appendChild(fragment);
+    // Chrome groups visits under a card-title header inside the card.
+    // Only the first window is built now; renderMore() appends the rest
+    // as the user scrolls (see sentinel above).
+    visibleEntries = entries;
+    renderedCount = 0;
+    currentDayKey = '';
+    currentCard = null;
+    renderMore();
     // Drop cached rows that no longer exist (history cleared/trimmed).
     if (rowCache.size > all.length * 2 + 32) {
       const live = new Set(all.map((entry) => entry.id));

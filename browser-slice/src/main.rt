@@ -176,25 +176,38 @@ struct HistoryEntry {
 
 struct History {
     entries: Vec<HistoryEntry>,
+    // URL -> position in entries. record/seed used to linear-scan the
+    // Vec per insert, making boot seeding O(n^2): 8000 history entries
+    // took ~7s of blocked startup. The map keeps inserts/lookups O(1)
+    // while the Vec preserves insertion order for list().
+    index: std::collections::HashMap<String, usize>,
 }
 
 impl History {
     fn new() -> Self {
-        History { entries: Vec::new() }
+        History { entries: Vec::new(), index: std::collections::HashMap::new() }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (i, entry) in self.entries.iter().enumerate() {
+            self.index.insert(entry.url.clone(), i);
+        }
     }
 
     fn record(&mut self, url: String, title: String) -> bool {
         // Dedup by URL: a re-visit increments the counter and refreshes the
         // title, and returns false. A first visit returns true.
-        for entry in self.entries.iter_mut() {
-            if entry.url == url {
-                entry.visits = entry.visits + 1;
-                if !title.is_empty() {
-                    entry.title = title;
-                }
-                return false;
+        if let Some(&pos) = self.index.get(&url) {
+            let entry = &mut self.entries[pos];
+            entry.visits = entry.visits + 1;
+            if !title.is_empty() {
+                entry.title = title;
             }
+            return false;
         }
+        let pos = self.entries.len();
+        self.index.insert(url.clone(), pos);
         self.entries.push(HistoryEntry { url: url, title: title, visits: 1 });
         true
     }
@@ -203,26 +216,30 @@ impl History {
         // Startup restore from the persisted projection: counts are restored
         // exactly, not incremented. Returns false when an entry was updated.
         let count = if visits == 0 { 1 } else { visits };
-        for entry in self.entries.iter_mut() {
-            if entry.url == url {
-                entry.visits = count;
-                entry.title = title;
-                return false;
-            }
+        if let Some(&pos) = self.index.get(&url) {
+            let entry = &mut self.entries[pos];
+            entry.visits = count;
+            entry.title = title;
+            return false;
         }
+        let pos = self.entries.len();
+        self.index.insert(url.clone(), pos);
         self.entries.push(HistoryEntry { url: url, title: title, visits: count });
         true
     }
 
     fn remove(&mut self, url: &str) -> bool {
-        let before = self.entries.len();
+        if self.index.remove(url).is_none() {
+            return false;
+        }
         self.entries.retain(|e| e.url != url);
-        self.entries.len() != before
+        self.rebuild_index();
+        true
     }
 
     fn rename(&mut self, url: String, title: String) -> bool {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.url == url) {
-            entry.title = title;
+        if let Some(&pos) = self.index.get(&url) {
+            self.entries[pos].title = title;
             true
         } else {
             false
@@ -230,16 +247,15 @@ impl History {
     }
 
     fn has(&self, url: &str) -> bool {
-        self.entries.iter().any(|e| e.url == url)
+        self.index.contains_key(url)
     }
 
     fn visits(&self, url: &str) -> u32 {
-        for entry in self.entries.iter() {
-            if entry.url == url {
-                return entry.visits;
-            }
+        if let Some(&pos) = self.index.get(url) {
+            self.entries[pos].visits
+        } else {
+            0
         }
-        0
     }
 
     fn count(&self) -> usize {
@@ -252,34 +268,49 @@ impl History {
 
     fn clear(&mut self) {
         self.entries = Vec::new();
+        self.index.clear();
     }
 }
 
 struct Bookmarks {
     items: Vec<Bookmark>,
+    // URL -> position in items (same O(n^2) seeding hazard as History).
+    index: std::collections::HashMap<String, usize>,
 }
 
 impl Bookmarks {
     fn new() -> Self {
-        Bookmarks { items: Vec::new() }
+        Bookmarks { items: Vec::new(), index: std::collections::HashMap::new() }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (i, item) in self.items.iter().enumerate() {
+            self.index.insert(item.url.clone(), i);
+        }
     }
 
     fn add(&mut self, url: String, title: String) -> bool {
-        if self.items.iter().any(|b| b.url == url) {
+        if self.index.contains_key(&url) {
             return false;
         }
+        let pos = self.items.len();
+        self.index.insert(url.clone(), pos);
         self.items.push(Bookmark { url: url, title: title });
         true
     }
 
     fn remove(&mut self, url: &str) -> bool {
-        let before = self.items.len();
+        if self.index.remove(url).is_none() {
+            return false;
+        }
         self.items.retain(|b| b.url != url);
-        self.items.len() != before
+        self.rebuild_index();
+        true
     }
 
     fn has(&self, url: &str) -> bool {
-        self.items.iter().any(|b| b.url == url)
+        self.index.contains_key(url)
     }
 
     fn count(&self) -> usize {
@@ -1290,6 +1321,31 @@ fn seed_tab_history_restores_stack() {
     let text = b.tab_state(1).unwrap();
     assert!(text.contains("true|true"));
     assert!(!b.seed_tab_history(99, Vec::new(), 0));
+}
+
+#[test]
+fn history_index_stays_consistent_after_remove() {
+    let mut b = Browser::new();
+    for i in 0..50 {
+        assert!(b.history.seed(format!("https://example-{}.com/", i), format!("T{}", i), i + 1));
+    }
+    // Re-seed updates in place (false) and restores the exact count.
+    assert!(!b.history.seed(String::from("https://example-25.com/"), String::from("T25-new"), 99));
+    assert!(b.history.visits("https://example-25.com/") == 99);
+    // Remove a middle entry; neighbours must still resolve via the index.
+    assert!(b.history.remove("https://example-25.com/"));
+    assert!(!b.history.remove("https://example-25.com/"));
+    assert!(!b.history.has("https://example-25.com/"));
+    assert!(b.history.visits("https://example-26.com/") == 27);
+    assert!(b.history.rename(String::from("https://example-26.com/"), String::from("T26-renamed")));
+    // Recording a removed URL is a fresh entry again (true, visits 1).
+    assert!(b.history.record(String::from("https://example-25.com/"), String::from("T25-back")));
+    assert!(b.history.visits("https://example-25.com/") == 1);
+    assert!(b.history.count() == 50);
+    assert!(b.history.list().contains("https://example-26.com/|T26-renamed|27"));
+    b.history.clear();
+    assert!(b.history.count() == 0);
+    assert!(!b.history.has("https://example-26.com/"));
 }
 
 #[test]

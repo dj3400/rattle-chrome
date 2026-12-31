@@ -172,6 +172,30 @@ class RattleBrowserCore {
     });
   }
 
+  //All commands in one pipe write. Boot seeding used to fire one
+  // stdin.write per bookmark/history entry (~1ms each on Windows:
+  // 8400 entries = ~8s of blocked startup). The core is strictly
+  // sequential, so one batched write preserves order and semantics
+  // while collapsing the write overhead. Replies still resolve in
+  // FIFO order via the shared pending queue. Resolves with the reply
+  // lines (errors reject the whole batch, matching Promise.all).
+  sendBatch(commands) {
+    const list = (Array.isArray(commands) ? commands : []).map((c) => String(c || '').trim()).filter(Boolean);
+    if (!list.length) return Promise.resolve([]);
+    if (!this.process || this._stopping) return Promise.reject(new Error('Rattle browser core not running'));
+    const replies = list.map(() => new Promise((resolve, reject) => {
+      this.pending.set(++this.nextId, { resolve, reject });
+    }));
+    try {
+      this.process.stdin.write(list.map((c) => oneLine(c)).join('\n') + '\n');
+    } catch (error) {
+      // Writes are queued in order; a synchronous throw here means the
+      // pipe is broken — pending entries reject on process exit/error.
+      return Promise.reject(error);
+    }
+    return Promise.all(replies);
+  }
+
   // --- id allocation (Rattle owns tab identity) ---
 
   async allocIds(n) {
@@ -296,6 +320,22 @@ class RattleBrowserCore {
 
   async recordHistory(url, title) {
     return this.send(`history_record ${oneLine(url)} ${oneLine(title)}`.trimEnd());
+  }
+
+  // Batched boot seed: one pipe write for the whole bookmark+history
+  // projection instead of one round-trip per entry (see sendBatch).
+  async seedCollections(bookmarks, history) {
+    const commands = [];
+    for (const b of (Array.isArray(bookmarks) ? bookmarks : [])) {
+      if (!b || !b.url) continue;
+      commands.push(`bookmark_add ${oneLine(b.url)} ${oneLine(b.title || '')}`.trimEnd());
+    }
+    for (const h of (Array.isArray(history) ? history : [])) {
+      if (!h || !h.url) continue;
+      const count = Math.max(1, Math.floor(Number(h.visitCount) || 1));
+      commands.push(`history_seed ${oneLine(h.url)} ${count} ${oneLine(h.title || '')}`.trimEnd());
+    }
+    return this.sendBatch(commands);
   }
 
   async seedHistory(url, title, visits) {

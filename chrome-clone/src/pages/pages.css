@@ -471,6 +471,11 @@ body.history-page .card {
   border-radius: 8px;
 }
 
+/* Scroll sentinel for windowed history rendering (see history.js). */
+.history-sentinel {
+  height: 1px;
+}
+
 body.history-page .card-title {
   padding: 20px 24px 14px;
   font-size: 16px;

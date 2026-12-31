@@ -2402,10 +2402,11 @@ async function seedCoreFromStore(core) {
   const t0 = Date.now();
   const seedBookmarks = ((store.data && store.data.bookmarks) || []).filter((b) => b && b.url);
   const seedHistory = ((store.data && store.data.history) || []).filter((h) => h && h.url);
-  const jobs = [];
-  for (const b of seedBookmarks) jobs.push(core.addBookmark(b.url, b.title || '').catch(() => {}));
-  for (const h of seedHistory) jobs.push(core.seedHistory(h.url, h.title || '', h.visitCount || 1).catch(() => {}));
-  await Promise.all(jobs);
+  // One batched pipe write for the whole projection: per-entry writes
+  // cost ~1ms each on Windows, which blocked startup for seconds on
+  // real profiles (thousands of history entries). Order is preserved
+  // because the core is strictly sequential.
+  await core.seedCollections(seedBookmarks, seedHistory).catch(() => {});
   const reserved = await tabIdPool.refill(512);
   if (reserved > 0) {
     console.log(`[core] Rattle authoritative: seeded ${seedBookmarks.length} bookmarks + ${seedHistory.length} history entries, reserved ${reserved} tab ids (${Date.now() - t0}ms)`);
@@ -5525,9 +5526,11 @@ class BrowserWindowController {
       if (rattleRunning()) browserCore.windowClose(this.id).catch(() => {});
       controllerByShell.delete(this.shellWebContentsId);
       controllerByWindow.delete(this.win.id);
-      for (const timer of [this._sessionTimer, this._notifyTimer, this._omniboxReclaimTimer]) {
+      for (const timer of [this._sessionTimer, this._notifyTimer, this._omniboxReclaimTimer, this._collectionsFlushTimer]) {
         if (timer) clearTimeout(timer);
       }
+      this._collectionsFlushTimer = null;
+      this._lastCollectionsSentAt = 0;
       if (this._memoryTimer) clearInterval(this._memoryTimer);
       if (this._gpuGuardTimer) clearInterval(this._gpuGuardTimer);
       this._sessionTimer = null;
@@ -6624,7 +6627,7 @@ class BrowserWindowController {
       if (host && host.id === this.activeTabId && this.splitPartnerFor(host)) {
         this.splitFocusedId = tab.id;
         this.layout();
-        this.notifyState();
+        this.notifyStateNow();
       }
       return;
     }
@@ -6696,7 +6699,7 @@ class BrowserWindowController {
       }
     }
 
-    this.notifyState();
+    this.notifyStateNow();
     // Refresh any permission prompt so it only appears on its own tab.
     this.sendPermissionPrompt();
     if (options.focusOmnibox) {
@@ -6794,7 +6797,7 @@ class BrowserWindowController {
         this.activateTab(jsSuccessorId, { focusOmnibox: false });
       }
     } else {
-      this.notifyState();
+      this.notifyStateNow();
     }
     this.scheduleSessionSave();
   }
@@ -9169,8 +9172,31 @@ class BrowserWindowController {
   shellState() {
     const theme = currentTheme(this);
     const active = this.activeTab();
-    const includeCollections = this._sentCollectionsVersion !== store.collectionsVersion
+    // Collections (bookmarks + favicon data URLs) can be the biggest part
+    // of the state payload, and every newly fetched favicon bumps
+    // faviconsVersion — so a page load used to re-serialize and re-send
+    // the whole map (and force a bookmarks-bar re-render) once per icon.
+    // Throttle full collections sends to at most 4/s: between sends the
+    // renderer keeps its previous copies (existing applyState fallback),
+    // and a deferred flush lands the latest versions right after the
+    // window. First send of a window is always immediate. While
+    // throttled, the state advertises the last-sent versions (below) so
+    // the renderer's version-keyed bookmarks cache stays consistent
+    // with the payload it actually holds.
+    let includeCollections = this._sentCollectionsVersion !== store.collectionsVersion
       || this._sentFaviconsVersion !== store.faviconsVersion;
+    if (includeCollections && this._lastCollectionsSentAt > 0) {
+      const waitMs = 250 - (Date.now() - this._lastCollectionsSentAt);
+      if (waitMs > 0) {
+        includeCollections = false;
+        if (!this._collectionsFlushTimer) {
+          this._collectionsFlushTimer = setTimeout(() => {
+            this._collectionsFlushTimer = null;
+            this.flushNotifyState();
+          }, waitMs);
+        }
+      }
+    }
     const allDownloads = this.allDownloads();
     const state = {
       windowId: this.id,
@@ -9185,8 +9211,13 @@ class BrowserWindowController {
       canRestoreTabs: this.restorableTabCount() > 0,
       restoreTabsCount: this.restorableTabCount(),
       bookmarksBar: Boolean(store.settings.bookmarksBar),
-      collectionsVersion: store.collectionsVersion,
-      faviconsVersion: store.faviconsVersion,
+      // When a collections send is throttled (above), advertise the last
+      // SENT versions, not the store's current ones: the renderer keys
+      // its bookmarks-bar signature/cache on these versions, so bumping
+      // them without the payload would make it cache the stale list
+      // under the new signature and never re-render when the payload lands.
+      collectionsVersion: includeCollections ? store.collectionsVersion : (this._sentCollectionsVersion ?? store.collectionsVersion),
+      faviconsVersion: includeCollections ? store.faviconsVersion : (this._sentFaviconsVersion ?? store.faviconsVersion),
       downloads: allDownloads.slice(0, 6),
       activeDownloads: allDownloads.filter((item) => item.state === 'progressing').length,
       settings: { ...store.settings },
@@ -9226,12 +9257,28 @@ class BrowserWindowController {
       state.favicons = store.faviconMap();
       this._sentCollectionsVersion = store.collectionsVersion;
       this._sentFaviconsVersion = store.faviconsVersion;
+      this._lastCollectionsSentAt = Date.now();
     }
     return state;
   }
 
   notifyState() {
     this.scheduleNotify();
+    scheduleRattleTripwire();
+  }
+
+  // Immediate flush for user-driven tab operations (activate/create/
+  // close). The 16ms coalesce in scheduleNotify exists to absorb load
+  // spam, but on a deliberate tab switch it adds a full frame+ of dead
+  // time before the strip/view change (measured 31-33ms click-to-active;
+  // Chrome switches within a frame). Flushing now still dedupes via
+  // _lastShellStateJson, and cancels any pending coalesced flush.
+  notifyStateNow() {
+    if (this._notifyTimer) {
+      clearTimeout(this._notifyTimer);
+      this._notifyTimer = null;
+    }
+    this.flushNotifyState();
     scheduleRattleTripwire();
   }
 
