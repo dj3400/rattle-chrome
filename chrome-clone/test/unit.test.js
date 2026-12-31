@@ -1783,6 +1783,22 @@ test('screen-share picker: preload and IPC expose decision and stop controls', (
   assert.match(src, /shell:stop-screen-share/);
 });
 
+test('pointer lock: silently granted like Chrome (no chip kills transient activation)', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const start = src.indexOf('const silentPermissions = new Set([');
+  assert.ok(start > 0, 'silentPermissions set exists');
+  const block = src.slice(start, start + 1200);
+  assert.match(block, /'pointerLock'/);
+  // decidePermission must short-circuit silent permissions before any chip.
+  const decideStart = src.indexOf('const decidePermission =');
+  assert.ok(decideStart > 0, 'decidePermission exists');
+  const decide = src.slice(decideStart, decideStart + 500);
+  assert.match(decide, /silentPermissions\.has\(permission\)/);
+  assert.match(decide, /callback\(true\)/);
+});
+
 test('screen-share picker: renderer wires the picker into the command dispatch', () => {
   const fs = require('node:fs');
   const path = require('node:path');

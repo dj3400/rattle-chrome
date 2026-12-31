@@ -3619,6 +3619,12 @@ function ensureSession(partition) {
     'clipboard-sanitized-write',
     'storage-access',
     'top-level-storage-access',
+    // Pointer lock (games/3D viewers): Chrome never prompts for it — the
+    // request must arrive with transient user activation, which Chromium
+    // enforces itself. Showing our chip held the Electron callback until
+    // the answer arrived, by which time the activation had expired, so
+    // the first post-Allow lock always failed with pointerlockerror.
+    'pointerLock',
   ]);
   // Chrome's default notification setting is quiet: sites do not get a big
   // permission prompt just for calling Notification.requestPermission() and
@@ -3681,6 +3687,14 @@ function ensureSession(partition) {
     // toggle) wins over the quiet default-deny for notifications.
     const remembered = key ? permissionDecisions.get(key) : null;
     if (remembered) {
+      // A carried-over deny from the broken chip era must not lock the user
+      // out of pointer lock forever — Chrome allows it with a fresh gesture
+      // every time, and decidePermission's silent grant already handles the
+      // allow path. Re-prompting here would just recreate the dead chip.
+      if (permission === 'pointerLock' && remembered !== 'allow') {
+        callback(true);
+        return;
+      }
       callback(remembered === 'allow');
       return;
     }
@@ -3722,7 +3736,7 @@ function ensureSession(partition) {
   };
   ses.setPermissionRequestHandler((wc, permission, callback, details) => decidePermission(wc, permission, details, callback));
   ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
-    if (silentPermissions.has(permission)) return true;
+    if (silentPermissions.has(permission) || permission === 'pointerLock') return true;
     const origin = normalizePermissionOrigin(requestingOrigin || (wc && wc.getURL()) || '');
     if (!origin) return false;
     const remembered = permissionDecisions.get(`${partitionKey}|${origin}|${permission}`);
@@ -6747,7 +6761,6 @@ class BrowserWindowController {
     if (tab.wc) {
       cancelPermissionRequests((req) => req.wcId === tab.wc.id);
       cancelDisplayMediaRequests((req) => req.wcId === tab.wc.id);
-      cancelDangerousDownloads((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
     }
 
@@ -7126,7 +7139,6 @@ class BrowserWindowController {
     if (tab.wc) {
       cancelPermissionRequests((req) => req.wcId === tab.wc.id);
       cancelDisplayMediaRequests((req) => req.wcId === tab.wc.id);
-      cancelDangerousDownloads((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
     }
   }
@@ -8058,7 +8070,6 @@ class BrowserWindowController {
     wc.on('destroyed', () => {
       cancelPermissionRequests((req) => req.wcId === wc.id);
       cancelDisplayMediaRequests((req) => req.wcId === wc.id);
-      cancelDangerousDownloads((req) => req.wcId === wc.id);
       activeScreenShares.delete(wc.id);
     });
 
