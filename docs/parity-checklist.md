@@ -67,3 +67,13 @@ These require Google proprietary services or Chromium components that are not av
 - CRX signature verification for Web Store installs.
 
 Rattle-specific functionality that is preserved: Rattle omnibox resolver, ad blocking (DNR + blocklists), AI Mode, password vault, translation, existing optimizations.
+
+## Performance / leak audit (2026-12-20, `fd1aafc`)
+
+- Autoplay policy is fully async now: the tab preload no longer does a `sendSync` round-trip at document start on every navigation (a main-thread stall per page load). The gate installs in a held `pending` mode and the main-process answer patches the live mode (`allow`/`defer`/`gesture`/`block`) in place; held plays flush or reject exactly as the old synchronous policy did (smoke autoplay suite green).
+- Permission chip: a prompt raised by a background tab is now surfaced when that tab becomes active (`sendPermissionPrompt` on activation); previously the page's permission promise hung forever and the site looked frozen.
+- Pending-request leaks closed: screen-share (display-media) requests settle (deny) on tab close / window close / navigation / destroy, with a 5-minute backstop timer; dangerous-download prompts settle when their tab closes (entry carries the requesting `webContents` id); `activeScreenShares` entries are dropped on webContents destroy.
+- Extension shell icon cache is bounded (pruned to live extensions once it exceeds 256 entries; data-URL icons were retained for the whole session otherwise).
+- Chrome profile watcher: the slow periodic full reconciliation (5 min) is deferred while any Rattle window is focused (runs when unfocused, or unconditionally after 15 min), removing periodic main-process hitches mid-browse. Signature-change syncs remain throttled at 8 s.
+- Cold start (fresh throwaway profile, RTX 3090 test machine): process spawn → shell target ≈ 430–460 ms, → interactive shell ≈ 590–640 ms, → first tab created ≈ 610–660 ms (two runs).
+- Streaming login QA (throwaway profile, no credentials submitted): Disney+ (`/identity/login/enter-email`), Spotify (`accounts.spotify.com/login`) and Prime Video (signed-out home + Sign In) all render fully with working email controls, cookie writes and localStorage; zero page JS errors attributable to Rattle (Prime's one console entry is Amazon's own Track&Report of a React warning). Netflix login re-verified identical to Chrome 159 for a nonexistent address (`AUTHENTICATION_LINK_SENT`, test 88082 cell 2); the code-vs-link choice for a real account is server-side (existing account → code) and needs a fresh submit on the fixed build to confirm end-to-end.
