@@ -162,165 +162,213 @@ try {
 // tabs (session restore, extension-created) defer until visible. Unfamiliar
 // sites still get Chrome's NotAllowedError until a gesture.
 if (/^https?:$/.test(window.location.protocol)) {
-  let autoplayMode = 'block';
+  // Async autoplay policy: the gate installs immediately in a 'pending'
+  // mode (plays held for the few ms until main answers) reading a LIVE
+  // mode object, then main's answer patches the mode in place. A sendSync
+  // round-trip during document start stalls
+  // the renderer's main thread on every navigation (jank on every page)
+  // and previously broke tab layout when the main process was busy — the
+  // same reason the permissions shim below is async.
   try {
-    if (typeof ipcRenderer.sendSync === 'function') {
-      const policy = ipcRenderer.sendSync('tab:autoplay-engaged', window.location.href);
-      if (policy && typeof policy === 'object') {
-        if (policy.engaged) {
-          if (policy.blockUntilGesture) autoplayMode = 'gesture';
-          else autoplayMode = policy.active ? 'allow' : 'defer';
-        }
-      } else if (policy === true) {
-        autoplayMode = 'allow';
-      }
-    }
-  } catch { /* treat as not engaged */ }
-  if (autoplayMode !== 'allow') {
-    try {
-      contextBridge.executeInMainWorld({
-        func: (mode) => {
-          const deferUntilVisible = mode === 'defer';
-          const deferUntilGesture = mode === 'gesture';
-          let unlocked = false;
-          const isMuted = (media) => {
-            try { return Boolean(media.muted) || Number(media.volume) === 0; } catch { return false; }
-          };
-          const isHidden = () => {
-            try { return document.visibilityState === 'hidden' || document.hidden === true; } catch { return false; }
-          };
-          let nativePlay = null;
-          let becameVisible = !isHidden();
-          const pendingPlays = new Map();
-          const pendingAuto = new Set();
-          const runPlay = (media, args) => {
-            try {
-              const result = nativePlay.apply(media, args);
-              return Promise.resolve(result);
-            } catch (error) {
-              return Promise.reject(error);
-            }
-          };
-          const deferPending = () => (deferUntilVisible && !becameVisible)
-            || (deferUntilGesture && !unlocked);
-          const flushDeferred = (force = false) => {
-            if (!deferUntilVisible && !deferUntilGesture) return;
-            if (!force && deferPending()) return;
-            const queued = [...pendingPlays.entries()];
-            pendingPlays.clear();
-            for (const [media, waiters] of queued) {
-              const args = waiters[waiters.length - 1].args || [];
-              runPlay(media, args).then(
-                () => { for (const waiter of waiters) waiter.resolve(); },
-                (error) => { for (const waiter of waiters) waiter.reject(error); }
-              );
-            }
-            const autos = [...pendingAuto];
-            pendingAuto.clear();
-            for (const media of autos) {
-              runPlay(media, []).catch(() => {});
-            }
-          };
-          const unlock = () => {
-            unlocked = true;
-            for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
-              window.removeEventListener(type, onGesture, true);
-            }
-            flushDeferred(true);
-          };
-          const onGesture = (event) => {
-            // Only trusted browser input counts. Extension content-script
-            // injection (executeJavaScript with userGesture) and synthetic
-            // page events must not unlock audible autoplay.
-            if (event && event.isTrusted === false) return;
-            unlock();
-          };
-          for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
-            window.addEventListener(type, onGesture, { capture: true, passive: true });
-          }
+    contextBridge.executeInMainWorld({
+      func: () => {
+        if (window.__rattleAutoplayGateInstalled) return;
+        window.__rattleAutoplayGateInstalled = true;
+        // Live mode, patched async by the preload once main answers:
+        // 'block' | 'defer' (engaged, background tab) | 'gesture'
+        // (engaged but opened by link/new-tab: wait for first gesture) |
+        // 'allow' (engaged + active: Chrome plays freely).
+        const state = { mode: 'pending' };
+        try { Object.defineProperty(window, '__rattleAutoplayState', { value: state, configurable: true }); } catch { /* ignore */ }
+        let unlocked = false;
+        const isMuted = (media) => {
+          try { return Boolean(media.muted) || Number(media.volume) === 0; } catch { return false; }
+        };
+        const isHidden = () => {
+          try { return document.visibilityState === 'hidden' || document.hidden === true; } catch { return false; }
+        };
+        let nativePlay = null;
+        let becameVisible = !isHidden();
+        const pendingPlays = new Map();
+        const pendingAuto = new Set();
+        const runPlay = (media, args) => {
           try {
-            nativePlay = HTMLMediaElement.prototype.play;
-            HTMLMediaElement.prototype.play = function patchedPlay(...args) {
-              if (isMuted(this) || unlocked) {
-                return nativePlay.apply(this, args);
-              }
-              if (deferUntilVisible) {
-                if (!isHidden()) becameVisible = true;
-                if (!deferPending()) return nativePlay.apply(this, args);
-                // Engaged site opened in a new tab: remember the play request
-                // and resolve it when the user first interacts with the page
-                // (never automatically on arrival or on tab activation).
-                return new Promise((resolve, reject) => {
-                  // Bound the deferred queue so a hidden page cycling through
-                  // many detached media elements cannot retain them forever.
-                  if (!pendingPlays.has(this) && pendingPlays.size >= 32) {
-                    const oldest = pendingPlays.keys().next().value;
-                    const stale = pendingPlays.get(oldest) || [];
-                    pendingPlays.delete(oldest);
-                    for (const waiter of stale) {
-                      try { waiter.reject(new DOMException('The play request was superseded.', 'AbortError')); } catch { /* ignore */ }
-                    }
+            return Promise.resolve(nativePlay.apply(media, args));
+          } catch (error) {
+            return Promise.reject(error);
+          }
+        };
+        const deferUntilVisible = () => state.mode === 'defer';
+        const deferUntilGesture = () => state.mode === 'gesture';
+        // 'pending' (main has not answered yet) always holds: the answer
+        // lands within milliseconds and then flushes (allow/defer/gesture)
+        // or rejects (block) exactly as the old synchronous policy did.
+        const deferPending = () => (deferUntilVisible() && !becameVisible)
+          || (deferUntilGesture() && !unlocked);
+        const rejectPending = () => {
+          const queued = [...pendingPlays.entries()];
+          pendingPlays.clear();
+          pendingAuto.clear();
+          for (const [, waiters] of queued) {
+            for (const waiter of waiters) {
+              try { waiter.reject(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError')); } catch { /* ignore */ }
+            }
+          }
+        };
+        const flushDeferred = (force = false) => {
+          // 'block' and 'gesture' both reject play() immediately in Chrome;
+          // any play held during the brief 'pending' window must reject now
+          // that the real mode is known (after a gesture, unlocked pages
+          // bypass the gate entirely, so this never eats a legit play).
+          if (state.mode === 'block' || state.mode === 'gesture') {
+            if (!unlocked) rejectPending();
+            return;
+          }
+          if (state.mode === 'pending' && !force) return;
+          if (!force && deferPending()) return;
+          const queued = [...pendingPlays.entries()];
+          pendingPlays.clear();
+          for (const [media, waiters] of queued) {
+            const args = waiters[waiters.length - 1].args || [];
+            runPlay(media, args).then(
+              () => { for (const waiter of waiters) waiter.resolve(); },
+              (error) => { for (const waiter of waiters) waiter.reject(error); }
+            );
+          }
+          const autos = [...pendingAuto];
+          pendingAuto.clear();
+          for (const media of autos) {
+            runPlay(media, []).catch(() => {});
+          }
+        };
+        try { Object.defineProperty(window, '__rattleAutoplayFlush', { value: flushDeferred, configurable: true }); } catch { /* ignore */ }
+        const unlock = () => {
+          unlocked = true;
+          for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+            window.removeEventListener(type, onGesture, true);
+          }
+          flushDeferred(true);
+        };
+        const onGesture = (event) => {
+          // Only trusted browser input counts. Extension content-script
+          // injection (executeJavaScript with userGesture) and synthetic
+          // page events must not unlock audible autoplay.
+          if (event && event.isTrusted === false) return;
+          unlock();
+        };
+        for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+          window.addEventListener(type, onGesture, { capture: true, passive: true });
+        }
+        try {
+          nativePlay = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function patchedPlay(...args) {
+            if (state.mode === 'allow' || isMuted(this) || unlocked) {
+              return nativePlay.apply(this, args);
+            }
+            if (state.mode === 'pending' || deferUntilVisible()) {
+              if (state.mode !== 'pending' && !deferPending()) return nativePlay.apply(this, args);
+              // Engaged site whose playback must wait (background tab or
+              // link-opened tab): hold the play request and resolve it
+              // when the tab becomes visible / first gesture happens.
+              return new Promise((resolve, reject) => {
+                // Bound the deferred queue so a hidden page cycling through
+                // many detached media elements cannot retain them forever.
+                if (!pendingPlays.has(this) && pendingPlays.size >= 32) {
+                  const oldest = pendingPlays.keys().next().value;
+                  const stale = pendingPlays.get(oldest) || [];
+                  pendingPlays.delete(oldest);
+                  for (const waiter of stale) {
+                    try { waiter.reject(new DOMException('The play request was superseded.', 'AbortError')); } catch { /* ignore */ }
                   }
-                  const waiters = pendingPlays.get(this) || [];
-                  waiters.push({ args, resolve, reject });
-                  pendingPlays.set(this, waiters);
-                });
-              }
-              // Same as Chrome without a user gesture: pause and reject. Holding
-              // the call pending made site players (YouTube) think they were
-              // already playing, so their own click handler paused the video.
-              try { this.pause(); } catch { /* ignore */ }
-              return Promise.reject(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError'));
-            };
-          } catch { /* prototype frozen */ }
-          const stopMedia = (event) => {
-            const media = event.target;
-            if (!media || typeof media.pause !== 'function' || isMuted(media) || unlocked) return;
-            if (deferUntilVisible) {
-              if (!isHidden()) becameVisible = true;
-              if (!deferPending()) return;
-              // Autoplay attribute/site script started before activation or
-              // before the first gesture: hold it instead of showing a paused
-              // state so playback can start when the user is ready.
+                }
+                const waiters = pendingPlays.get(this) || [];
+                waiters.push({ args, resolve, reject });
+                pendingPlays.set(this, waiters);
+              });
+            }
+            // Same as Chrome without a user gesture: pause and reject. Holding
+            // the call pending made site players (YouTube) think they were
+            // already playing, so their own click handler paused the video.
+            try { this.pause(); } catch { /* ignore */ }
+            return Promise.reject(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError'));
+          };
+        } catch { /* prototype frozen */ }
+        const stopMedia = (event) => {
+          const media = event.target;
+          if (!media || typeof media.pause !== 'function' || isMuted(media) || unlocked) return;
+          if (state.mode === 'allow') return;
+          if (state.mode === 'pending' || deferUntilVisible()) {
+            if (!isHidden()) becameVisible = true;
+            if (state.mode !== 'pending' && !deferPending()) return;
+            // Autoplay attribute/site script started before activation or
+            // before the first gesture: hold it instead of showing a paused
+            // state so playback can start when the user is ready.
+            if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
+              pendingAuto.delete(pendingAuto.values().next().value);
+            }
+            pendingAuto.add(media);
+            try { media.pause(); } catch { /* ignore */ }
+            return;
+          }
+          try { media.pause(); } catch { /* ignore */ }
+        };
+        document.addEventListener('play', stopMedia, true);
+        document.addEventListener('playing', stopMedia, true);
+        document.addEventListener('visibilitychange', () => {
+          if (!isHidden()) {
+            becameVisible = true;
+            flushDeferred();
+          }
+        }, true);
+        document.addEventListener('DOMContentLoaded', () => {
+          if (unlocked) return;
+          if (state.mode === 'allow') return;
+          if (deferUntilVisible() && !deferPending()) return;
+          for (const media of document.querySelectorAll('video,audio')) {
+            if (isMuted(media)) continue;
+            if ((state.mode === 'pending' || deferUntilVisible()) && (state.mode === 'pending' || deferPending())) {
               if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
                 pendingAuto.delete(pendingAuto.values().next().value);
               }
               pendingAuto.add(media);
-              try { media.pause(); } catch { /* ignore */ }
-              return;
             }
             try { media.pause(); } catch { /* ignore */ }
-          };
-          document.addEventListener('play', stopMedia, true);
-          document.addEventListener('playing', stopMedia, true);
-          if (deferUntilVisible) {
-            document.addEventListener('visibilitychange', () => {
-              if (!isHidden()) {
-                becameVisible = true;
-                flushDeferred();
-              }
-            }, true);
-            if (becameVisible) flushDeferred();
           }
-          document.addEventListener('DOMContentLoaded', () => {
-            if (unlocked) return;
-            if (deferUntilVisible && !deferPending()) return;
-            for (const media of document.querySelectorAll('video,audio')) {
-              if (isMuted(media)) continue;
-              if (deferUntilVisible && deferPending()) {
-                if (!pendingAuto.has(media) && pendingAuto.size >= 32) {
-                  pendingAuto.delete(pendingAuto.values().next().value);
-                }
-                pendingAuto.add(media);
-              }
-              try { media.pause(); } catch { /* ignore */ }
+        }, true);
+      },
+      args: [],
+    });
+  } catch { /* executeInMainWorld unavailable */ }
+  try {
+    if (ipcRenderer && typeof ipcRenderer.invoke === 'function') {
+      ipcRenderer.invoke('tab:autoplay-engaged', window.location.href).then((policy) => {
+        try {
+          let nextMode = 'block';
+          if (policy && typeof policy === 'object') {
+            if (policy.engaged) {
+              nextMode = policy.blockUntilGesture ? 'gesture'
+                : (policy.active ? 'allow' : 'defer');
             }
-          }, true);
-        },
-        args: [autoplayMode],
-      });
-    } catch { /* executeInMainWorld unavailable */ }
-  }
+          } else if (policy === true) {
+            nextMode = 'allow';
+          }
+          contextBridge.executeInMainWorld({
+            func: (mode) => {
+              try {
+                const state = window.__rattleAutoplayState;
+                if (!state) return;
+                state.mode = mode;
+                if (typeof window.__rattleAutoplayFlush === 'function') {
+                  window.__rattleAutoplayFlush(mode === 'allow');
+                }
+              } catch { /* ignore */ }
+            },
+            args: [nextMode],
+          });
+        } catch { /* keep block default */ }
+      }).catch(() => { /* keep block default */ });
+    }
+  } catch { /* keep block default */ }
 }
 
 // Present a normal desktop Chrome identity to web pages before any of their

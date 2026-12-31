@@ -2600,6 +2600,14 @@ function showDisplayMediaPicker(request, callback) {
   const wcId = requestingTab && requestingTab.wc ? requestingTab.wc.id : null;
   const req = { id, request, callback, controller, wcId, settled: false };
   pendingDisplayMediaRequests.set(id, req);
+  // If the requesting tab/window goes away while the picker is open, the
+  // request must settle (deny) instead of leaking the pending entry and
+  // the Electron callback forever. The settled flag makes this safe if
+  // the user answers first; the 5-minute timer is a backstop.
+  req._timeout = setTimeout(() => {
+    if (!req.settled) settleDisplayMediaRequest(req, null);
+  }, 5 * 60 * 1000);
+  if (req._timeout.unref) req._timeout.unref();
   const origin = request.securityOrigin || '';
   const audioRequested = Boolean(request.audioRequested);
   const tabs = Array.from((controller.tabs || new Map()).values())
@@ -2631,6 +2639,7 @@ function settleDisplayMediaRequest(req, choice) {
   if (!req || req.settled) return;
   req.settled = true;
   pendingDisplayMediaRequests.delete(req.id);
+  if (req._timeout) { clearTimeout(req._timeout); req._timeout = null; }
   const controller = req.controller;
   if (controller && controller.activeDisplayMediaRequest === req) {
     if (choice) {
@@ -2692,6 +2701,14 @@ function settleDisplayMediaRequest(req, choice) {
     }
   } catch {
     try { callback(null); } catch { /* ignore */ }
+  }
+}
+
+function cancelDisplayMediaRequests(predicate) {
+  for (const req of [...pendingDisplayMediaRequests.values()]) {
+    try {
+      if (predicate(req)) settleDisplayMediaRequest(req, null);
+    } catch { /* ignore */ }
   }
 }
 
@@ -3859,6 +3876,7 @@ function handleWillDownload(ses, event, item, webContents) {
         });
         const req = {
           id,
+          wcId: webContents ? webContents.id : null,
           filename: path.basename(finalPath),
           controller,
           record,
@@ -4295,6 +4313,15 @@ function extensionShellList() {
   const signature = extensionShellSignature(extensions);
   currentExtensionShellSignature = signature;
   if (signature === extensionShellCacheSignature) return extensionShellCacheList;
+  // Bound the per-entry cache: extensionIconDataUrl embeds data URLs, and
+  // every install/update/uninstall otherwise kept its entry (icon bytes
+  // included) alive for the whole session.
+  if (extensionEntryCache.size > 256) {
+    const keep = new Set(extensions.filter(Boolean).map((ext) => extensionEntryKey(ext)));
+    for (const key of extensionEntryCache.keys()) {
+      if (!keep.has(key)) extensionEntryCache.delete(key);
+    }
+  }
   const list = extensions.map((ext) => {
     if (!ext) return ext;
     const entryKey = extensionEntryKey(ext);
@@ -4541,7 +4568,16 @@ function startChromeWatcher() {
       // Nothing relevant in Chrome's profile changed. Re-check a pending
       // Rattle -> Chrome write at a low rate, and do a slow full reconciliation
       // every few minutes to pick up Preference-only changes/favicon updates.
-      const periodicDue = now - chromeWatcherLastFullSyncAt >= CHROME_WATCH_PERIODIC_SYNC_MS;
+      let periodicDue = now - chromeWatcherLastFullSyncAt >= CHROME_WATCH_PERIODIC_SYNC_MS;
+      // Defer the slow periodic full reconciliation while the user is
+      // actively browsing in Rattle (a focused window): it reads/parses
+      // Chrome profile files on the main process and caused periodic
+      // hitches mid-session. It runs as soon as no window is focused, or
+      // unconditionally after 15 minutes.
+      if (periodicDue && now - chromeWatcherLastFullSyncAt < 15 * 60 * 1000) {
+        const anyFocused = [...controllers].some((c) => c && c.win && !c.win.isDestroyed() && c.win.isFocused());
+        if (anyFocused) periodicDue = false;
+      }
       const pendingDue = pending && now - chromePendingPolledAt >= 5000;
       if (!periodicDue && !pendingDue) return;
       if (periodicDue) chromeWatcherLastFullSyncAt = now;
@@ -5468,6 +5504,7 @@ class BrowserWindowController {
     });
     this.win.on('closed', () => {
       cancelPermissionRequests((req) => req.controller === this);
+      cancelDisplayMediaRequests((req) => req.controller === this);
       cancelDangerousDownloads((req) => req.controller === this);
       controllers.delete(this);
       // The core cascades: closing the window drops its tabs from core state.
@@ -6611,6 +6648,11 @@ class BrowserWindowController {
     this.splitFocusedId = id;
     tab.lastActiveAt = Date.now();
     tab.discarded = false;
+    // A permission prompt raised by this tab while it was in the background
+    // was deliberately not shown (Chrome anchors prompts to the requesting
+    // tab). Now that this tab is active, surface it; otherwise the page's
+    // permission promise hung forever and the site looked frozen.
+    try { this.sendPermissionPrompt(); } catch { /* ignore */ }
     this.applyTabThrottling();
     if (this._blurRafCapTabId != null && tab.wc && !tab.wc.isDestroyed()) {
       const capped = this.tabs.get(this._blurRafCapTabId);
@@ -6704,6 +6746,8 @@ class BrowserWindowController {
     if (wasActive) this.activeTabId = null;
     if (tab.wc) {
       cancelPermissionRequests((req) => req.wcId === tab.wc.id);
+      cancelDisplayMediaRequests((req) => req.wcId === tab.wc.id);
+      cancelDangerousDownloads((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
     }
 
@@ -7081,6 +7125,8 @@ class BrowserWindowController {
     if (wasActive) this.activeTabId = null;
     if (tab.wc) {
       cancelPermissionRequests((req) => req.wcId === tab.wc.id);
+      cancelDisplayMediaRequests((req) => req.wcId === tab.wc.id);
+      cancelDangerousDownloads((req) => req.wcId === tab.wc.id);
       try { tab.wc.close(); } catch { /* ignore */ }
     }
   }
@@ -7837,6 +7883,7 @@ class BrowserWindowController {
       if (HITCH_DEBUG) hitchLog('did-navigate', { url: String(url || '').slice(0, 70) });
       // A navigation invalidates any permission chip raised by this tab's old page.
       cancelPermissionRequests((req) => req.wcId === wc.id);
+      cancelDisplayMediaRequests((req) => req.wcId === wc.id);
       if (/^rattle:\/\/safe-browsing\//i.test(url)) {
         tab.showingSafety = true;
         tab.showingError = false;
@@ -8010,6 +8057,9 @@ class BrowserWindowController {
 
     wc.on('destroyed', () => {
       cancelPermissionRequests((req) => req.wcId === wc.id);
+      cancelDisplayMediaRequests((req) => req.wcId === wc.id);
+      cancelDangerousDownloads((req) => req.wcId === wc.id);
+      activeScreenShares.delete(wc.id);
     });
 
     wc.on('found-in-page', (_event, result) => {
@@ -11911,7 +11961,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.on('tab:autoplay-engaged', (event, pageUrl) => {
+  ipcMain.handle('tab:autoplay-engaged', (event, pageUrl) => {
     let engaged = false;
     let active = true;
     let blockUntilGesture = false;
@@ -11922,8 +11972,7 @@ function registerIpc() {
         : controllerByWindow.get(BrowserWindow.fromWebContents(event.sender)?.id);
       if (controller && controller.incognito) {
         // Incognito windows have no media engagement history.
-        event.returnValue = { engaged: false, active: true, blockUntilGesture: false };
-        return;
+        return { engaged: false, active: true, blockUntilGesture: false };
       }
       if (entry && entry.controller && entry.tab) {
         active = entry.controller.activeTabId === entry.tab.id;
@@ -11936,7 +11985,7 @@ function registerIpc() {
       const base = host.split('.').slice(-2).join('.');
       engaged = Boolean(store && store.isMediaEngagedBase(base));
     } catch { /* ignore */ }
-    event.returnValue = { engaged, active, blockUntilGesture };
+    return { engaged, active, blockUntilGesture };
   });
 
   ipcMain.on('tab:live-connections', (event, live) => {

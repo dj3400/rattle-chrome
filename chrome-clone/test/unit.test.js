@@ -1743,7 +1743,7 @@ test('screen-share picker: picker requests thumbnails and tabs, never silently s
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
   const start = src.indexOf('function showDisplayMediaPicker');
   assert.ok(start > 0, 'showDisplayMediaPicker exists');
-  const body = src.slice(start, start + 2000);
+  const body = src.slice(start, start + 3200);
   assert.match(body, /desktopCapturer\.getSources/);
   assert.match(body, /thumbnailSize/);
   assert.match(body, /types:\s*\['screen',\s*'window'\]/);
